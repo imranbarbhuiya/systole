@@ -1,0 +1,59 @@
+// Pure functions: these need no server.
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { test } from "node:test";
+import { EventParser } from "../src/events.ts";
+import { WebhookVerificationError, verifyWebhook } from "../src/index.ts";
+
+test("events parse the same however the chunks fall", () => {
+  const stream = ': hi\n\nevent: ready\r\ndata: {"queue":"mail"}\r\n\r\nevent: job\ndata: {"id":"1",\ndata: "state":"ready"}\n\ndata: broken\n\n';
+  const expected = [
+    { event: "ready", data: { queue: "mail" } },
+    { event: "job", data: { id: "1", state: "ready" } },
+  ];
+  for (let size = 1; size <= stream.length; size++) {
+    const parser = new EventParser();
+    const events = [];
+    for (let i = 0; i < stream.length; i += size) events.push(...parser.push(stream.slice(i, i + size)));
+    assert.deepEqual(events, expected, `chunks of ${size}`);
+  }
+});
+
+test("webhooks need the right secret, body, id and time", async () => {
+  const key = Buffer.from("a very secret key of some length");
+  const secret = `whsec_${key.toString("base64")}`;
+  const body = JSON.stringify({ id: "42", queue: "mail", name: "welcome", attempt: 1, payload: { to: "ada é" } });
+  const now = Math.floor(Date.now() / 1000);
+  const headers = (timestamp = now, text = body) => ({
+    "webhook-id": "42",
+    "webhook-timestamp": String(timestamp),
+    "webhook-signature": `v1,bm90IGl0 v1a,xx v1,${createHmac("sha256", key).update(`42.${timestamp}.${text}`).digest("base64")}`,
+  });
+  const expected = { id: "42", queue: "mail", name: "welcome", attempt: 1, payload: { to: "ada é" } };
+  assert.deepEqual(await verifyWebhook({ secret, headers: headers(), body }), expected);
+  assert.deepEqual(await verifyWebhook({ secret: ["whsec_b2xk", secret], headers: new Headers(headers()), body: Buffer.from(body) }), expected);
+
+  const refused = (options: Parameters<typeof verifyWebhook>[0]) => assert.rejects(verifyWebhook(options), WebhookVerificationError);
+  await refused({ secret: "whsec_b2xk", headers: headers(), body });
+  await refused({ secret, headers: headers(), body: `${body} ` });
+  await refused({ secret, headers: { ...headers(), "webhook-id": "43" }, body });
+  await refused({ secret, headers: headers(now - 400), body });
+  await refused({ secret, headers: headers(now + 400), body });
+  await refused({ secret, headers: { ...headers(), "webhook-timestamp": "NaN" }, body });
+  await refused({ secret, headers: {}, body });
+  await refused({ secret, headers: headers(now, "[]"), body: "[]" });
+  await assert.rejects(verifyWebhook({ secret: "whsec_", headers: headers(), body }), TypeError);
+});
+
+// The example that the Standard Webhooks libraries test with. Its body is no job, which only a
+// request with a good signature gets to hear.
+test("webhooks match a known signature", async () => {
+  const headers = {
+    "webhook-id": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+    "webhook-timestamp": "1614265330",
+    "webhook-signature": "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=",
+  };
+  const options = { secret: "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", headers, toleranceSeconds: Infinity };
+  await assert.rejects(verifyWebhook({ ...options, body: '{"test": 2432232314}' }), /the body is not a job/);
+  await assert.rejects(verifyWebhook({ ...options, body: '{"test": 2432232315}' }), /No signature matches/);
+});

@@ -72,6 +72,8 @@ try {
   await filtered;
   await page.locator('[data-k="j:' + delayed.id + '"]').waitFor();
   assert.equal(await page.locator("tr.job").count(), 1);
+  await api("POST", "jobs/batch", { jobs: Array(65).fill({ queue, delay_ms: 60000 }) });
+  await page.getByRole("button", { name: /Show .* newer jobs/ }).waitFor();
   assert.deepEqual(errors, []);
   console.log("ok authenticated Chromium, live updates, pause, resume, retry, signal, scheduled filter, console and CSP");
 } finally {

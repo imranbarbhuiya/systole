@@ -75,6 +75,27 @@ test("an idle worker waits for events, and survives a cut stream", async (t) => 
   assert.equal(network.count("/v1/events"), 2);
 });
 
+test("a refresh hint wakes an idle worker", async (t) => {
+  const network = new Network();
+  let refresh!: () => void;
+  const client = new Systole({
+    url, token,
+    fetch: async (address, init) => {
+      if (!address.includes("/v1/events")) return network.fetch(address, init);
+      return new Response(new ReadableStream({
+        start(controller) {
+          refresh = () => controller.enqueue(new TextEncoder().encode("event: refresh\ndata: {}\n\n"));
+          init.signal?.addEventListener("abort", () => controller.close(), { once: true });
+        },
+      }));
+    },
+  });
+  work(t, client, { queues: [newQueue()], handlers: { job: () => "done" } });
+  await until("open", () => network.count("/v1/claim") === 2);
+  refresh();
+  await until("claim after refresh", () => network.count("/v1/claim") === 3, 1500);
+});
+
 test("backs off while the stream keeps failing, and still claims now and then", async (t) => {
   const network = new Network();
   const client = connect(network);

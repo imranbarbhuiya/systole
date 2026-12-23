@@ -142,7 +142,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   }
 
   #onEvent({ event, data }: ServerEvent): void {
-    if (event === "ready") return this.#look();
+    if (event === "ready" || event === "refresh") return this.#look();
     if (event !== "cancelled") return;
     try {
       const id = new Fields(data).string("id");

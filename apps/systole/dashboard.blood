@@ -476,7 +476,7 @@ function onEvent(type, data) {
 		else if (e.state === 'failed') ring.bad[i]++;
 		if (view?.wants && changed.size < 5000) changed.set(String(e.id), e.state);
 	}
-	if (!view?.wants || view.wants(type, e)) poke();
+	if (type === 'refresh' || !view?.wants || view.wants(type, e)) poke();
 }
 
 // ---- refreshing, throttled
@@ -1107,6 +1107,6 @@ listen();
 </html>
 "##)
         .with_content_type("text/html; charset=utf-8")
-        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-52+osfLKOxfF5hjTXIyQ/ON0rj0McePSWDSFABstoOg='; style-src 'sha256-2+BmHh7Sm8SOVz8Mh7f4p4E/wNW8nMqxQ7DDuQ5DEdU='"#)
+        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-VIM98VfU/euOUC6KV+7ilTiF16UjLfJCzh5vLp6Pa4g='; style-src 'sha256-2+BmHh7Sm8SOVz8Mh7f4p4E/wNW8nMqxQ7DDuQ5DEdU='"#)
         .with_header("X-Content-Type-Options", "nosniff")
 }

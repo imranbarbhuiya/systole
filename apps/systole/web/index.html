@@ -472,7 +472,7 @@ function onEvent(type, data) {
 		else if (e.state === 'failed') ring.bad[i]++;
 		if (view?.wants && changed.size < 5000) changed.set(String(e.id), e.state);
 	}
-	if (!view?.wants || view.wants(type, e)) poke();
+	if (type === 'refresh' || !view?.wants || view.wants(type, e)) poke();
 }
 
 // ---- refreshing, throttled

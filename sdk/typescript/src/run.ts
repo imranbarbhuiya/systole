@@ -31,7 +31,7 @@ export interface JobContext extends JobInfo {
    */
   readonly signal: AbortSignal;
 
-  /** Shows a whole number, such as a percentage, on the job. */
+  /** Shows how far the job is, as a whole number from 0 to 100. */
   progress(value: number): Promise<void>;
 
   /**
@@ -124,7 +124,7 @@ export class Run implements JobInfo {
   // For the handler
 
   async #progress(value: number): Promise<void> {
-    if (!Number.isInteger(value)) throw new TypeError(`Progress must be a whole number, not ${value}`);
+    if (!Number.isInteger(value) || value < 0 || value > 100) throw new TypeError(`Progress must be a whole number from 0 to 100, not ${value}`);
     this.#lease.signal.throwIfAborted();
     try {
       await this.#leased(() => this.#api.heartbeat(this.lease, this.id, this.#leaseMs, { signal: this.#lease.signal, progress: value }));

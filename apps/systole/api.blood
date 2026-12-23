@@ -136,15 +136,17 @@ priv fn events(conn: http.ConnId, req: http.Request) -> http.Outcome needs { htt
     .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000, write_timeout_ms: 30_000 } }
 }
 
-priv layer Api(token: str, port: u16): http.Exchange needs { http.SseHub } {
+priv layer Api(token: str, port: u16, pool: http.WorkerPool): http.Exchange needs { http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register(mut b)? }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        if meta.route_id != HEALTH && meta.route_id != ROOT &&
+        let public = !token.is_empty() && (meta.route_id == HEALTH || meta.route_id == ROOT)
+        if !public &&
             !authorized(token,port,req.header("Host") ?? "",req.header("Origin"),req.header("Authorization") ?? "") {
             return .Reply(response(error(401,"unauthorized","Invalid credentials or origin")))
         }
         if req.head().content_length > limit(meta.route_id) { return .Reply(response(too_large())) }
+        if meta.body_plan is .Worker && pool.in_flight() >= 512 { return .Reply(response(overloaded())) }
         .Proceed
     }
 

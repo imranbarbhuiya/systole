@@ -117,7 +117,9 @@ priv fn job_fields(mut out: str, j: systole.core.Job, now: i64) {
     let state = if j.state is .Ready && j.run_at > now { "scheduled" } else { state_name(j.state) }
     out.push("{\"id\":\"${j.id}\",\"queue\":${json(j.queue)},\"name\":${json(j.name)},\"state\":\"$state\",")
     out.push("\"priority\":${j.priority},\"run_at\":${j.run_at},\"attempt\":${j.attempt},\"max_attempts\":${j.max_attempts},")
-    out.push("\"worker\":${json(j.worker)},\"lease_until\":${j.lease_until},\"backoff\":${backoff_json(j.backoff)},")
+    let worker = if j.worker.is_empty() && j.started_at.is_none() { "null" } else { json(j.worker) }
+    let lease = if j.state is .Active { json(j.lease_until) } else { "null" }
+    out.push("\"worker\":$worker,\"lease_until\":$lease,\"backoff\":${backoff_json(j.backoff)},")
     out.push("\"unique_key\":${json(j.unique_key)},\"schedule\":${json(j.schedule)},\"created_at\":${j.created_at},")
     out.push("\"started_at\":${json(j.started_at)},\"finished_at\":${json(j.finished_at)},\"progress\":${j.progress},\"error\":${json(j.error)}")
 }

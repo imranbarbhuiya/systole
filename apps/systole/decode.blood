@@ -16,17 +16,14 @@ priv fn fields(c: std.json.Cursor, allowed: [str]) fails { std.json.Bad } {
     let iter = c
     let seen: u64 = 0
     while iter.next_field()? is .Some(f) {
-        let found = false
         for i in 0..allowed.len() {
             if f.key_eq(allowed[i]) {
                 let bit: u64 = 1 << i
                 if seen & bit != 0 { fail bad("no duplicate fields") }
                 seen |= bit
-                found = true
                 break
             }
-        }
-        if !found { fail bad("known fields only") }
+        } else { fail bad("known fields only") }
     }
 }
 

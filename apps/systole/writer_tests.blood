@@ -9,6 +9,10 @@ priv fn pending(id: i64, answer: std.sync.Channel<systole.core.Reply>) -> Reques
     Request { op: .Cancel(id), answer: answer.sink() }
 }
 
+priv fn enqueue_for_test(answer: std.sync.Channel<systole.core.Reply>) -> Request {
+    Request { op: .Enqueue([systole.core.NewJob { queue: "q" }]), answer: answer.sink() }
+}
+
 priv fn add_pending(ch: std.sync.Channel<Request>, move item: Request) {
     match ch.try_send(move item) {
         .Ok(_) => (),
@@ -22,9 +26,11 @@ priv fn add_pending(ch: std.sync.Channel<Request>, move item: Request) {
     }
 }
 
-test "a group answers both requests, even when refused" {
+test "a refusal leaves the other request committed and each gets its own answer" {
     provide { std.sys.Host, sql.sqlite.Memory, SystemZones, http.SseHub.None } {
         systole.core.migrate()?
+        let wake = std.sync.Channel.new<bool>(1)
+        defer wake.release()
         let ch = std.sync.Channel.new<Request>(2)
         defer { ch.close_drain { move x => reject(move x) } }
         let a = std.sync.Channel.new<systole.core.Reply>(1)
@@ -32,8 +38,10 @@ test "a group answers both requests, even when refused" {
         let b = std.sync.Channel.new<systole.core.Reply>(1)
         defer b.release()
         add_pending(ch, pending(2, b))
-        commit_group(ch, pending(1, a), 123)?
-        assert a.try_recv() is .Ok(.Refused(.NotFound))
+        commit_group(wake, ch, enqueue_for_test(a), 123)?
+        assert a.try_recv() is .Ok(.Enqueued)
+        assert systole.core.find_job(1)?.is_some()
+        assert wake.try_recv() is .Ok(false)
         assert b.try_recv() is .Ok(.Refused(.NotFound))
     }
 }
@@ -41,6 +49,8 @@ test "a group answers both requests, even when refused" {
 test "a failed commit withholds every reply and closes admission" {
     provide { std.sys.Host, sql.sqlite.Memory, SystemZones, http.SseHub.None } {
         systole.core.migrate()?
+        let wake = std.sync.Channel.new<bool>(1)
+        defer wake.release()
         let ch = std.sync.Channel.new<Request>(1)
         defer { ch.close_drain { move x => reject(move x) } }
         let a = std.sync.Channel.new<systole.core.Reply>(1)
@@ -50,8 +60,10 @@ test "a failed commit withholds every reply and closes admission" {
         add_pending(ch, pending(2, b))
         assert (try submit(ch, .Cancel(3))) is .Err(.Overloaded)
         provide { FailCommit } {
-            assert (try commit_group(ch, pending(1, a), 123)) is .Err(.Transaction)
+            assert (try commit_group(wake, ch, enqueue_for_test(a), 123)) is .Err(.Transaction)
         }
+        assert systole.core.find_job(1)?.is_none()
+        assert wake.try_recv() is .Err(.Empty)
         assert a.try_recv() is .Err(.Closed)
         assert b.try_recv() is .Err(.Closed)
         add_pending(ch, pending(4, a))

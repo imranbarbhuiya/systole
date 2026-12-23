@@ -35,38 +35,53 @@ priv fn push_result(lease: systole.core.Lease, res: http.ClientResponse) -> syst
 priv fn deliver(ch: std.sync.Channel<Request>, push: systole.core.Push, j: systole.core.Claimed)
     needs { http.Client, std.sys.Clock }
 {
-    let op = try {
-        let request = push_request(push,j,now_ms())?
-        push_result(j.lease,http.Client.execute(request)?)
-    } catch {
-        _ => systole.core.Op.Fail { lease: j.lease, error: "Webhook delivery failed", retry: .Policy },
+    let failed = systole.core.Op.Fail { lease: j.lease, error: "Webhook delivery failed", retry: .Policy }
+    let request: Option<http.ClientRequest> = try push_request(push,j,now_ms())
+    let op = match request {
+        .None => move failed,
+        .Some(req) => match (try http.Client.execute(req)) {
+            .Ok(res) => push_result(j.lease,res),
+            .Err(_) => move failed,
+        },
     }
     // If shutdown or a full channel prevents the acknowledgement, the lease will expire.
-    let _ = try submit(ch,move op)
+    if (try submit(ch,move op)).is_err() { return }
 }
 
-priv fn push_loop(ch: std.sync.Channel<Request>, handle: http.ServerHandle, tls: bool)
+priv fn push_loop(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: http.ServerHandle, tls: bool)
     needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots }
 {
     provide { http.DnsLookup, SafeLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
+        let scan = true
+        let configured = false
         while !handle.is_stopping() && !ch.is_closed() {
-            let delivered = false
-            let queues = systole.core.list_queues() ?? []
+            // A queue patch invalidates the configuration even when no push queues
+            // existed before. Check periodically in case a bounded hint was dropped.
+            if !scan {
+                match wake.recv_timeout(15_000_000_000) {
+                    .Err(.Closed) => return,
+                    .Ok(changed) => if !changed && !configured { continue },
+                    .Err(.Timeout) => (),
+                }
+            }
+            scan = false
+            let queues = systole.core.list_queues() ?? continue
+            configured = false
             for q in queues {
                 if handle.is_stopping() || ch.is_closed() { return }
-                if q.paused || q.counts.ready == 0 { continue }
                 let .Some(push) = q.push else { continue }
+                configured = true
+                if q.paused || q.counts.ready == 0 { continue }
                 if !valid_push(push,tls) { continue }
                 let op = systole.core.Op.Claim { queues: [q.name.clone()], limit: 1, worker: "systole-push", lease_ms: 30_000 }
                 let reply = submit(ch,move op) ?? continue
                 if reply is .Claimed(jobs) {
                     for j in jobs {
-                        delivered = true
+                        scan = true
                         deliver(ch,push,j)
                     }
                 }
             }
-            if !delivered { std.sys.Clock.sleep(std.time.millis(250)) }
         }
     }
 }

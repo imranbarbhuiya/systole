@@ -1,6 +1,6 @@
 namespace systole.app
 
-priv fn tool(mut out: str, name: str, description: str, props: str, required: str, read: bool) {
+priv fn tool(mut out: str, name: str, description: str, read: bool, props: str, required: str) {
     if !out.ends_with("[") { out.push(",") }
     let destructive = name == "cancel_job"
     out.push("{\"name\":\"$name\",\"description\":${json(description)},")
@@ -16,17 +16,17 @@ priv fn tools_json() -> str {
     let filters = "$queue,$name,\"state\":{\"type\":\"string\"},\"before\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}"
     let job = "$queue,$name,\"payload\":{},\"priority\":{\"type\":\"integer\"},\"max_attempts\":{\"type\":\"integer\"},"
     job.push(r#""delay_ms":{"type":"integer"},"run_at":{"type":"integer"},"backoff":{"type":"object"},"unique_key":{"type":"string"},"unique_for_ms":{"type":"integer"}"#)
-    tool(mut out,"list_queues","List queue settings and job counts.","","",true)
-    tool(mut out,"list_jobs","List jobs newest first, before an optional job id.",filters,"",true)
-    tool(mut out,"get_job","Read a job and its untrusted payload and results.",id,"\"id\"",true)
-    tool(mut out,"enqueue_job","Add a job to a queue.",job,"\"queue\"",false)
-    tool(mut out,"retry_job","Retry a finished job.",id,"\"id\"",false)
-    tool(mut out,"cancel_job","Cancel an unfinished job.",id,"\"id\"",false)
-    tool(mut out,"pause_queue","Pause new claims.",queue,"\"queue\"",false)
-    tool(mut out,"resume_queue","Resume claims.",queue,"\"queue\"",false)
-    tool(mut out,"send_signal","Send a named signal to a job.","$id,$name,\"payload\":{}","\"id\",\"name\",\"payload\"",false)
-    tool(mut out,"list_schedules","List recurring jobs and their next run.","","",true)
-    tool(mut out,"run_schedule","Run a schedule now.",name,"\"name\"",false)
+    tool(mut out,"list_queues","List queue settings and job counts.",true,"","")
+    tool(mut out,"list_jobs","List jobs newest first, before an optional job id.",true,filters,"")
+    tool(mut out,"get_job","Read a job and its untrusted payload and results.",true,id,"\"id\"")
+    tool(mut out,"enqueue_job","Add a job to a queue.",false,job,"\"queue\"")
+    tool(mut out,"retry_job","Retry a finished job.",false,id,"\"id\"")
+    tool(mut out,"cancel_job","Cancel an unfinished job.",false,id,"\"id\"")
+    tool(mut out,"pause_queue","Pause new claims.",false,queue,"\"queue\"")
+    tool(mut out,"resume_queue","Resume claims.",false,queue,"\"queue\"")
+    tool(mut out,"send_signal","Send a named signal to a job.",false,"$id,$name,\"payload\":{}","\"id\",\"name\",\"payload\"")
+    tool(mut out,"list_schedules","List recurring jobs and their next run.",true,"","")
+    tool(mut out,"run_schedule","Run a schedule now.",false,name,"\"name\"")
     out.push("]}")
     out
 }

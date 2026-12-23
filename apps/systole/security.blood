@@ -71,3 +71,12 @@ test "bind and authorization policy" {
     assert link_local("fe80::42")
     assert !link_local("127.0.0.1")
 }
+
+test "the resolver refuses link-local addresses in a mixed DNS answer" {
+    provide { std.sys.Dns.Memory, http.DnsLookup, SafeLookup } {
+        std.sys.DnsTable.set("hook.test", ["127.0.0.1","169.254.169.254"])
+        assert (try http.HostLookup.resolve("hook.test")) is .Err(.PrivateAddress { .. })
+        std.sys.DnsTable.set("hook.test", ["10.0.0.1"])
+        assert http.HostLookup.resolve("hook.test")? == ["10.0.0.1"]
+    }
+}

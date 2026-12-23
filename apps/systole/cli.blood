@@ -45,7 +45,7 @@ priv fn server_config(args: Vec<str>) -> Config fails { Stop } {
     c
 }
 
-priv fn call_server(move req: http.ClientRequest, token: str) -> str needs { http.Client, std.sys.Stdio } fails { Stop } {
+priv fn call_server(move req: http.ClientRequest, token: str) -> str needs { http.Client } fails { Stop } {
     let request = if token.is_empty() { move req } else {
         req.with_bearer(token) ?? fail Stop { message: "Invalid SYSTOLE_TOKEN" }
     }

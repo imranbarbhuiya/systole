@@ -29,13 +29,16 @@ priv fn read_request(reads: std.sync.Channel<Read>, route: u32, move arg: str, m
     }
 }
 
-priv fn reader(reads: std.sync.Channel<Read>) needs { sql.Db, std.sys.Clock } {
+priv fn reader(reads: std.sync.Channel<Read>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     while true {
         let item = reads.recv() ?? break
         let Read { route, arg, pairs, answer } = move item
         let value = read_api(route,arg,pairs,now_ms()) catch {
             std.json.Bad { expected, .. } => invalid("Expected $expected"),
-            _ => overloaded(),
+            err => {
+                std.sys.Stdio.eprintln("Read failed ($err)")
+                overloaded()
+            },
         }
         let _ = answer.send(move value)
         answer.release()

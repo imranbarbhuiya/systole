@@ -67,7 +67,7 @@ Medians of five runs on one GitHub Linux machine, with 16 clients or workers:
 
 | | Enqueue/s | Complete/s | Pickup p50 | Server memory, peak | Download | Confirmed jobs lost after `kill -9` |
 |---|---:|---:|---:|---:|---:|---:|
-| **Systole 0.1.0** | 5,337 | 4,990 | 1.7 ms | 87 MiB | 3.9 MiB | 0 |
+| **Systole 0.1.0** | 5,337 | 4,990 | 1.7 ms | 87 MiB | 4.1 MiB | 0 |
 | BullMQ, Redis flushing every write | 11,842 | 6,114 | 1.2 ms | 135 MiB | 56 MiB | 0 |
 | BullMQ, Redis defaults | 22,141 | 12,773 | 0.6 ms | 92 MiB | 56 MiB | all |
 | Faktory | 22,960 | 7,170 | 0.4 ms | 59 MiB | 13 MiB | all |

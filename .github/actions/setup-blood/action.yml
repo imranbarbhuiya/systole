@@ -22,7 +22,7 @@ runs:
           curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-$host.tar.gz"
           echo "$sum  $archive" | shasum -a 256 -c -
           mkdir -p "$HOME/.local/blood"
-          tar -xzf "$archive" -C "$HOME/.local/blood" --strip-components=1
+          tar -xzf "$archive" -C "$HOME/.local/blood"
         fi
         echo "$HOME/.local/blood" >> "$GITHUB_PATH"
         "$HOME/.local/blood/blood" pkg fetch

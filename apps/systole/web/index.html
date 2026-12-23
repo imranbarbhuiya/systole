@@ -1,0 +1,1103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Systole</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23008574'/%3E%3Cpath d='M3 13h5l2-6 3.5 11 2.5-7 1 2h4' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#f4f2ee,#121110);--card:light-dark(#fff,#1b1a18);--ink:light-dark(#1c1a18,#efece8);--mute:light-dark(#625d57,#a39d96);
+--line:light-dark(#e3dfd8,#2e2c29);--edge:light-dark(#c4bdb3,#4a4742);--acc:light-dark(#008574,#2fae9f);--acct:light-dark(#00695c,#5ccdbf);
+--on:light-dark(#fff,#06201d);--bad:light-dark(#cf3a36,#f0706b);--badt:light-dark(#b3261e,#f58b86);--warn:light-dark(#b8860b,#d9a441);
+--warnt:light-dark(#7d5a00,#e3b65c);--idle:light-dark(#8d867d,#7d776f);--wash:light-dark(#00857414,#2fae9f1f);--badwash:light-dark(#cf3a3612,#f0706b1c);
+--warnwash:light-dark(#b8860b1a,#d9a44122);--hover:light-dark(#1c1a180a,#efece80d);--focus:light-dark(#0b57d0,#8ab4ff);
+--sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*,::before,::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 var(--sans);min-height:100vh;overflow-wrap:break-word}
+bdi,pre,.errline,h1{overflow-wrap:anywhere}
+a{color:inherit;text-underline-offset:.18em;text-decoration-color:var(--edge)}
+a:hover{text-decoration-color:currentColor}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:3px}
+main:focus{outline:0}
+h1,h2,h3,p,dl,dd,figure{margin:0}
+h1{font-size:1.45rem;font-weight:650;letter-spacing:-.01em;line-height:1.2}
+h2{font-size:.72rem;font-weight:650;letter-spacing:.09em;text-transform:uppercase;color:var(--mute)}
+[hidden]{display:none!important}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.skip{position:absolute;left:.5rem;top:-4rem;background:var(--card);padding:.5rem .8rem;border:1px solid var(--edge);border-radius:6px;z-index:9}
+.skip:focus{top:.5rem}
+.mono,.num{font-family:var(--mono);font-size:.9em}
+.num{font-variant-numeric:tabular-nums}
+.mute{color:var(--mute)}
+.one{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:left}
+
+.top{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;align-items:center;gap:.3rem 1.1rem;padding:.55rem max(1rem,calc(50vw - 37rem));background:var(--card);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:.45rem;font-weight:700;letter-spacing:-.01em;text-decoration:none;font-size:1.05rem}
+.brand svg{width:30px;height:20px;fill:none;stroke:var(--acc);stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.brand .flat,body[data-conn=down] .brand .wave{display:none}
+body[data-conn=down] .brand .flat{display:inline;stroke:var(--idle)}
+nav{display:flex;gap:.15rem;flex:1}
+nav a{padding:.35rem .65rem;border-radius:6px;text-decoration:none;color:var(--mute);font-weight:550}
+nav a:hover{background:var(--hover);color:var(--ink)}
+nav a[aria-current]{color:var(--ink);box-shadow:inset 0 -2px var(--acc);border-radius:6px 6px 0 0}
+.tools{display:flex;align-items:center;gap:.5rem}
+.conn{display:flex;align-items:center;gap:.55rem;font-size:.86rem;color:var(--mute);white-space:nowrap}
+.dot{width:9px;height:9px;border-radius:50%;border:2px solid var(--idle);flex:none}
+[data-conn=live] .dot{background:var(--acc);border-color:var(--acc)}
+[data-conn=down] .dot,[data-conn=locked] .dot{border-color:var(--bad)}
+[data-conn=down] .conn,[data-conn=locked] .conn{color:var(--badt)}
+.dot.beat{animation:beat .8s ease-out}
+@keyframes beat{0%{box-shadow:0 0 0 0 var(--acc)}12%{transform:scale(1.35)}24%{transform:scale(1)}36%{transform:scale(1.25)}100%{box-shadow:0 0 0 6px transparent;transform:scale(1)}}
+
+.btn{font:inherit;font-size:.86rem;font-weight:550;color:var(--ink);background:var(--card);border:1px solid var(--edge);border-radius:6px;padding:.32rem .7rem;cursor:pointer;white-space:nowrap;min-height:2rem}
+.btn:hover{background:var(--hover)}
+.btn.go{background:var(--ink);color:var(--card);border-color:var(--ink)}
+.btn.go:hover{opacity:.86}
+.btn.danger{color:var(--badt);border-color:var(--bad)}
+.btn.go.danger{background:var(--bad);color:var(--on);border-color:var(--bad)}
+.btn.sm{padding:.12rem .5rem;min-height:1.7rem;font-size:.8rem}
+.btn:disabled{opacity:.5;cursor:default}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}
+.row.end{justify-content:flex-end}
+.pair{display:flex;gap:.4rem}.pair input{flex:1;min-width:0;width:0}
+.grow{flex:1}
+
+main{max-width:76rem;margin:0 auto;padding:1.4rem 1rem 4rem;display:block}
+.view>*+*{margin-top:1.3rem}
+.head{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem 1rem}
+.head h1{flex:1;min-width:0}
+.crumb{font-size:.86rem;color:var(--mute);margin-bottom:.3rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px}
+.card>h2,.card>.row>h2{padding:.75rem 1rem 0}
+.pad{padding:.9rem 1rem}
+.sec>h2{margin-bottom:.5rem}
+.sec>.row{margin-bottom:.5rem}
+.notice{margin-bottom:1rem;padding:.55rem .9rem;border:1px solid var(--warn);background:var(--warnwash);border-radius:8px;display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
+.state{padding:2.2rem 1rem;text-align:center;color:var(--mute)}
+.state b{display:block;color:var(--ink);font-size:1.05rem;margin-bottom:.25rem}
+.state .btn{margin-top:.9rem}
+.wait{animation:late 0s .35s both}
+@keyframes late{from{visibility:hidden}to{visibility:visible}}
+
+.st{display:inline-flex;align-items:center;gap:.35em;font-size:.8rem;font-weight:600;padding:.08rem .5rem .08rem .4rem;border-radius:99px;border:1px solid var(--line);white-space:nowrap;color:var(--mute)}
+.st::before{content:"○";font-size:.85em}
+.st-scheduled::before{content:"◔"}
+.st-active{color:var(--acct);border-color:var(--acc);background:var(--wash)}.st-active::before{content:"●"}
+.st-waiting,.st-paused{color:var(--warnt);border-color:var(--warn);background:var(--warnwash)}.st-waiting::before{content:"◐"}.st-paused::before{content:"❙❙";font-size:.6em}
+.st-completed{color:var(--ink)}.st-completed::before{content:"✓"}
+.st-failed{color:var(--badt);border-color:var(--bad);background:var(--badwash)}.st-failed::before{content:"✕"}
+.st-cancelled::before{content:"⊘"}
+.st-push::before{content:"→"}
+
+.verdict{display:flex;align-items:baseline;flex-wrap:wrap;gap:.3rem .8rem}
+.verdict p{color:var(--mute)}
+.pulse{display:grid;grid-template-columns:minmax(11rem,15rem) 1fr;gap:.5rem 1.5rem;padding:1rem}
+.hero{font-size:3.4rem;font-weight:650;line-height:1;letter-spacing:-.03em}
+.pulse .cap{margin-top:.35rem}
+.pulse small{display:block;color:var(--mute);margin-top:.6rem;font-size:.8rem}
+.chart{min-width:0}
+.legend{display:flex;flex-wrap:wrap;gap:.2rem 1rem;font-size:.82rem;color:var(--mute);min-height:1.3rem}
+.legend b{color:var(--ink);font-weight:600}
+.key{display:inline-block;width:14px;height:0;border-top:2px solid var(--acc);vertical-align:middle;margin-right:.35rem}
+.key.bad{border-color:var(--bad)}
+.sw{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:.3rem;background:var(--idle)}
+.plot{display:block;width:100%;height:150px;margin-top:.3rem;border-radius:4px;touch-action:pan-y}
+.plot text{font:11px var(--sans);fill:var(--mute)}
+.grid{stroke:var(--line)}.axis{stroke:var(--edge)}
+.l-ok{fill:none;stroke:var(--acc);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.a-ok{fill:var(--acc);opacity:.1}
+.l-bad{fill:none;stroke:var(--bad);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.cross{stroke:var(--mute)}
+.gap{fill:var(--hover)}
+.f-ready{fill:var(--idle);background:var(--idle)}.f-active{fill:var(--acc);background:var(--acc)}.f-waiting{fill:var(--warn);background:var(--warn)}.f-failed{fill:var(--bad);background:var(--bad)}
+details.tbl{margin-top:.4rem;font-size:.82rem;color:var(--mute)}
+summary{cursor:pointer;width:fit-content}
+
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:.7rem}
+.tile{padding:.7rem .9rem;text-decoration:none;display:block;border-left-width:3px}
+.tile:hover{border-color:var(--edge)}
+.tile b{display:block;font-size:1.6rem;font-weight:650;line-height:1.15;letter-spacing:-.02em}
+.tile span{font-size:.82rem;color:var(--mute)}
+.tile.t-active{border-left-color:var(--acc)}.tile.t-waiting{border-left-color:var(--warn)}.tile.t-failed{border-left-color:var(--bad)}.tile.t-ready{border-left-color:var(--idle)}
+.tile.zero{border-left-color:var(--line)}
+
+table{border-collapse:collapse;width:100%}
+th{font-size:.72rem;font-weight:650;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);text-align:left;padding:.55rem .6rem;white-space:nowrap;border-bottom:1px solid var(--line)}
+td{padding:.5rem .6rem;border-top:1px solid var(--line);vertical-align:top}
+tbody tr:first-child td{border-top:0}
+tbody tr:hover{background:var(--hover)}
+th:first-child,td:first-child{padding-left:1rem}th:last-child,td:last-child{padding-right:1rem}
+.r{text-align:right}
+td.w{max-width:0;width:40%}td.wide{width:62%}td.id,td.lim{white-space:nowrap}table:has(.q) th:first-child{width:99%}td.c-q{max-width:13rem}
+td.act{white-space:nowrap;text-align:right}
+td.act .btn+.btn{margin-left:.35rem}
+.errline{color:var(--badt);font-size:.86rem}.errline.mute{color:var(--mute)}
+input[type=checkbox]{width:1.05rem;height:1.05rem;accent-color:var(--acc);margin:.15rem 0 0;vertical-align:top}
+.bar{display:block;width:120px;height:8px;margin-top:.45rem}
+.filters{display:flex;flex-wrap:wrap;gap:.6rem;align-items:end}.filters select{max-width:15rem}
+label.f{display:grid;gap:.2rem;font-size:.8rem;color:var(--mute);font-weight:550}
+input:not([type=checkbox]),select,textarea{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--edge);border-radius:6px;padding:.32rem .55rem;min-height:2rem;max-width:100%}
+textarea{font:13px/1.45 var(--mono);width:100%;resize:vertical;min-height:5.5rem}
+.bulk{position:sticky;bottom:.6rem;z-index:3;padding:.5rem .8rem;border-color:var(--edge);box-shadow:0 4px 18px #0003}
+.more{padding:.8rem;text-align:center;border-top:1px solid var(--line)}
+
+dl.kv{display:grid;grid-template-columns:minmax(7rem,max-content) 1fr;gap:.4rem 1.2rem}
+dl.kv dt{color:var(--mute);font-size:.86rem}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:1.3rem;align-items:start}
+.cols>*{min-width:0}
+pre.code{margin:0;font:12.5px/1.5 var(--mono);white-space:pre-wrap;overflow:auto;max-height:26rem;padding:.7rem .8rem;background:var(--bg);border:1px solid var(--line);border-radius:6px;tab-size:2}
+pre.err{color:var(--badt);unicode-bidi:plaintext;background:var(--badwash);max-height:15rem}
+td pre.code{max-height:9.5rem}
+.blk>.row{margin-top:.4rem}
+progress{width:100%;height:.5rem;accent-color:var(--acc);vertical-align:middle}
+.callout{border-color:var(--warn);border-left-width:3px}
+.callout h3{font-size:1rem}
+.stack>*+*{margin-top:.7rem}
+
+dialog{border:1px solid var(--edge);border-radius:10px;background:var(--card);color:var(--ink);padding:1.2rem;width:min(30rem,calc(100vw - 2rem));max-height:calc(100dvh - 2rem);box-shadow:0 18px 60px #0005}
+dialog::backdrop{background:#0b0a0980}
+dialog h2{font-size:1.1rem;letter-spacing:0;text-transform:none;color:var(--ink)}
+dialog form>*+*{margin-top:.85rem}
+dialog label.f>input,dialog label.f>select{width:100%}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:.7rem}
+.problem{color:var(--badt);font-weight:550}
+.check{display:flex;gap:.5rem;align-items:center}
+#toasts{position:fixed;right:1rem;bottom:1rem;z-index:20;display:grid;gap:.5rem;width:min(24rem,calc(100vw - 2rem))}
+.toast{padding:.6rem .8rem;display:flex;gap:.6rem;align-items:center;border-color:var(--edge);box-shadow:0 6px 24px #0003}
+.toast.bad{border-color:var(--bad)}
+.toast p{flex:1}
+footer{max-width:76rem;margin:0 auto;padding:0 1rem 2rem;color:var(--mute);font-size:.8rem}
+
+@media(max-width:760px){
+.top{padding:.5rem .8rem}
+nav{order:3;flex-basis:100%;overflow-x:auto;margin:0 -.4rem}
+.tools{margin-left:auto}
+.conn .long{display:none}
+main{padding:1rem .8rem 4rem}
+.pulse,.cols{grid-template-columns:1fr}
+.tiles{grid-template-columns:1fr 1fr}
+.hero{font-size:2.8rem}
+thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+table,tbody,tr,td{display:block}
+thead:has(input){position:static;width:auto;height:auto;clip-path:none;display:block;border-bottom:1px solid var(--line)}
+thead:has(input) th{display:none}
+thead:has(input) th:first-child{display:block;border:0;padding:0}
+thead:has(input) th:first-child::after{content:"Select all shown";margin-left:.6rem;vertical-align:top}
+tr{padding:.6rem .9rem;border-top:1px solid var(--line);position:relative}
+tbody tr:first-child{border-top:0}
+td,td:first-child,td:last-child,td.w,td.c-q,td.lim{white-space:normal;border:0;padding:.12rem 0;max-width:100%;width:auto;text-align:left}
+td[data-l]{display:flex;gap:.8rem;justify-content:space-between}
+td[data-l]::before{content:attr(data-l);color:var(--mute);font-size:.82rem;flex:none}
+td.act{padding-top:.45rem}
+tr.job,tr.q{display:flex;flex-wrap:wrap;align-items:center;gap:.2rem .8rem}
+tr.job td{padding:0}
+tr.q td{flex-basis:100%}
+tr.q td.num{flex:none;gap:.35rem}
+tr.job td.id{flex:1}
+tr.job td.w{flex-basis:100%;order:2;min-width:0}
+tr.job td.meta{order:3;color:var(--mute);font-size:.84rem;max-width:100%;min-width:0}
+.bar{width:100%}
+.two{grid-template-columns:1fr}
+}
+@media(prefers-reduced-motion:reduce){*,::before,::after{animation-duration:0s!important;transition:none!important;scroll-behavior:auto!important}.dot.beat{animation:none}}
+@media(forced-colors:active){.st,.btn,.card{border:1px solid CanvasText}.dot{forced-color-adjust:none}}
+</style>
+</head>
+<body data-conn="connecting">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+<a class="brand" href="#/" aria-label="Systole, overview"><svg viewBox="0 0 30 20" aria-hidden="true"><path class="wave" d="M1 11h7l2.5-7 4 14 3-9 1.5 2h10"/><path class="flat" d="M1 11h28"/></svg>Systole</a>
+<nav aria-label="Sections"><a href="#/">Overview</a><a href="#/jobs">Jobs</a><a href="#/queues">Queues</a><a href="#/schedules">Schedules</a></nav>
+<div class="tools">
+<div class="conn"><span class="dot" id="dot"></span><span id="conn" role="status">Connecting</span><span class="long" id="left" aria-hidden="true"></span><button class="btn sm" id="redo" type="button" hidden>Retry</button></div>
+<button class="btn go" id="add" type="button">Enqueue</button>
+<button class="btn" id="theme" type="button"></button>
+</div>
+</header>
+<main id="main" tabindex="-1"><noscript><p class="state"><b>The dashboard needs JavaScript.</b></p></noscript></main>
+<footer class="row"><span class="grow">Times are shown in this browser's time zone.</span><button class="btn sm" id="forget" type="button" hidden>Forget token</button></footer>
+<div id="toasts" role="status"></div>
+<script>
+'use strict';
+const D = document, $ = (q, r = D) => r.querySelector(q);
+
+// ---- DOM: everything from the server goes in as text, never as markup
+// h('td.r.num', { 'data-l': 'Ready' }, kids): a tag with classes, optional attributes, then children.
+function make(create, spec, kids) {
+	const [tag, ...cls] = spec.split('.'), e = create(tag), a = kids[0]?.constructor === Object ? kids.shift() : {};
+	if (a.class) cls.push(a.class);
+	if (cls.length) e.setAttribute('class', cls.join(' '));
+	e.append(...kids.flat(9).filter((x) => x != null && x !== false && x !== ''));
+	for (const k in a) {
+		const v = a[k];
+		if (v == null || v === false || k === 'class') continue;
+		if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+		else if (k === 'value' || k === 'checked') e[k] = v;
+		else e.setAttribute(k, v === true ? '' : v);
+	}
+	return e;
+}
+const h = (spec, ...kids) => make((tag) => D.createElement(tag), spec, kids);
+const s = (spec, ...kids) => make((tag) => D.createElementNS('http://www.w3.org/2000/svg', tag), spec, kids);
+// A table from its headings and rows. '>' right-aligns a heading, '' is the column of buttons.
+const table = (heads, rows) => h('table', h('thead', h('tr', heads.map((x) => (x?.nodeType ? h('th', x) : x[0] === '>' ? h('th.r', x.slice(1)) : h('th', x || h('span.sr', 'Actions')))))), h('tbody', rows));
+const btn = (text, onclick, cls = '', k) => h('button', { class: 'btn ' + cls, type: 'button', onclick, 'data-k': k }, text);
+
+// Replaces a region's content and keeps keyboard focus on the control that had it.
+// Sets a region's content. Nodes that are already there stay put, so they keep their scroll
+// position, and keyboard focus returns to the control that had it.
+function swap(el, ...kids) {
+	const a = D.activeElement, k = el.contains(a) && a.dataset.k;
+	let at = el.firstChild;
+	for (const kid of kids.flat(9).filter((x) => x != null && x !== false && x !== '')) {
+		if (kid === at) at = at.nextSibling;
+		else el.insertBefore(typeof kid === 'object' ? kid : D.createTextNode(kid), at);
+	}
+	while (at) { const next = at.nextSibling; at.remove(); at = next; }
+	if (k && !el.contains(D.activeElement)) [...el.querySelectorAll('[data-k]')].find((x) => x.dataset.k === k)?.focus({ preventScroll: true });
+}
+
+// ---- formatting
+const nf = new Intl.NumberFormat(), cf = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+const df = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+const tf = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' });
+const num = (n) => (typeof n === 'number' ? nf.format(n) : '–');
+const big = (n) => (n >= 1e4 ? cf.format(n) : num(n));
+const plural = (n, word) => `${num(n)} ${word}${n === 1 ? '' : 's'}`;
+const okTime = (t) => typeof t === 'number' && t > 0 && t < 8e15;
+function dur(ms) {
+	ms = Math.abs(ms);
+	if (ms < 1000) return Math.round(ms) + ' ms';
+	const sec = ms / 1000, m = Math.floor(sec / 60), hr = Math.floor(m / 60);
+	if (sec < 60) return (sec < 10 ? Number(sec.toFixed(1)) : Math.round(sec)) + ' s';
+	if (m < 60) return m + ' min' + (m < 10 && Math.floor(sec % 60) ? ' ' + Math.floor(sec % 60) + ' s' : '');
+	if (hr < 48) return hr + ' h' + (m % 60 ? ' ' + (m % 60) + ' min' : '');
+	return num(Math.floor(hr / 24)) + ' d';
+}
+const rel = (t) => { const d = t - Date.now(); return Math.abs(d) < 1500 ? 'now' : d > 0 ? 'in ' + dur(d) : dur(d) + ' ago'; };
+const time = (t) => (okTime(t) ? h('time', { datetime: new Date(t).toISOString(), title: df.format(t), 'data-t': t }, rel(t)) : '–');
+const stamp = (t) => (okTime(t) ? [df.format(t), ' ', h('span.mute', '(', time(t), ')')] : '–');
+// JSON for display. Direction marks are written as escapes so they cannot reorder what is shown.
+const json = (v) => (JSON.stringify(v, null, 2) ?? 'null').replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+const bdi = (text, cls) => h('bdi', { class: cls }, text);
+const STATES = ['scheduled', 'ready', 'active', 'waiting', 'completed', 'failed', 'cancelled'];
+const badge = (state) => h('span', { class: 'st' + (STATES.includes(state) || state === 'paused' || state === 'push' ? ' st-' + state : '') }, String(state));
+
+// ---- storage, theme
+const keep = (box, k, v) => { try { return v === undefined ? box.getItem(k) : v ? box.setItem(k, v) : box.removeItem(k); } catch { return null; } };
+let token = keep(sessionStorage, 'systole.token') || '';
+function theme(next) {
+	const order = ['', 'light', 'dark'];
+	let t = keep(localStorage, 'systole.theme') || '';
+	if (next) keep(localStorage, 'systole.theme', (t = order[(order.indexOf(t) + 1) % 3]));
+	if (t) D.documentElement.dataset.theme = t; else delete D.documentElement.dataset.theme;
+	$('#theme').textContent = t ? t[0].toUpperCase() + t.slice(1) : 'Auto';
+	$('#theme').setAttribute('aria-label', `Colours: ${t || 'follow the system'}. Change`);
+	drawPulse();
+}
+
+// ---- dialogs, toasts
+let dialogs = 0;
+// Resolves with what `run` returns once it succeeds, or undefined when the dialog is dismissed.
+function dialog({ title, body, ok = 'Save', danger, run }) {
+	return new Promise((done) => {
+		const id = 'dlg' + ++dialogs;
+		const problem = h('p.problem', { role: 'alert', hidden: true });
+		const go = h('button', { class: 'btn go' + (danger ? ' danger' : ''), type: 'submit' }, ok);
+		const form = h('form', { method: 'dialog' }, h('h2', { id }, title), body, problem,
+			h('div.row.end', btn('Cancel', () => d.close()), go));
+		const d = h('dialog', { 'aria-labelledby': id }, form);
+		let result;
+		form.addEventListener('submit', async (e) => {
+			e.preventDefault();
+			go.disabled = problem.hidden = true;
+			try {
+				result = (await run?.(form)) ?? true;
+				d.close();
+			} catch (err) {
+				problem.textContent = err.message;
+				problem.hidden = false;
+				go.disabled = false;
+			}
+		});
+		d.addEventListener('close', () => { d.remove(); done(result); });
+		D.body.append(d);
+		d.showModal();
+	});
+}
+const confirmBox = (title, text, ok, danger = true) => dialog({ title, body: h('p', text), ok, danger });
+const field = (label, control) => h('label.f', label, control);
+
+function toast(text, { bad, link, sticky, action } = {}) {
+	const p = h('p', text, link && [' ', h('a', { href: link[1] }, link[0])]);
+	const el = h('div', { class: 'card toast' + (bad ? ' bad' : ''), role: bad ? 'alert' : null }, p,
+		action ? btn(action[0], action[1], 'sm') : btn('Dismiss', () => el.remove(), 'sm'));
+	$('#toasts').append(el);
+	if (!sticky && !bad) setTimeout(() => el.remove(), 7000);
+	return { set: (t) => (p.textContent = t), close: () => el.remove() };
+}
+const fail = (e) => toast(e.message, { bad: true });
+// Runs a user action and shows its refusal instead of losing it.
+const act = (fn) => async (...a) => { try { await fn(...a); } catch (e) { fail(e); } };
+
+// ---- API
+class ApiError extends Error {
+	constructor(code, message, status) { super(message); this.code = code; this.status = status; }
+}
+let asking = null, declined = false;
+function needToken() {
+	if (declined) return Promise.reject(new ApiError('unauthorized', 'This server needs a token.', 401));
+	if (asking) return asking;
+	const input = h('input', { type: 'password', name: 'token', required: true, autocomplete: 'off', autofocus: true });
+	asking = dialog({
+		title: 'Token needed', ok: 'Continue',
+		body: [h('p', token ? 'The server refused that token. ' : '', 'Enter the value of SYSTOLE_TOKEN. It is kept for this tab only.'), field('Token', input)],
+		run: () => { keep(sessionStorage, 'systole.token', (token = input.value.trim())); },
+	}).then((v) => {
+		asking = null;
+		$('#forget').hidden = !token;
+		if (!v) { declined = true; conn('locked'); throw new ApiError('unauthorized', 'This server needs a token.', 401); }
+	});
+	return asking;
+}
+async function api(method, path, body) {
+	for (;;) {
+		const used = token, headers = { Accept: 'application/json' };
+		if (used) headers.Authorization = 'Bearer ' + used;
+		if (body !== undefined) headers['Content-Type'] = 'application/json';
+		let res;
+		try {
+			res = await fetch(path, { method, headers, cache: 'no-store', body: body === undefined ? undefined : JSON.stringify(body) });
+		} catch {
+			throw new ApiError('network', 'The server did not answer.');
+		}
+		if (res.status === 401) {
+			if (used === token) await needToken();
+			continue;
+		}
+		const data = await res.json().catch(() => null);
+		if (!res.ok) throw new ApiError(data?.error?.code || 'http', data?.error?.message || `The server answered ${res.status}.`, res.status);
+		return data;
+	}
+}
+const path = (...seg) => '/v1/' + seg.map(encodeURIComponent).join('/');
+const link = (...seg) => '#/' + seg.map(encodeURIComponent).join('/');
+function query(o) {
+	const p = new URLSearchParams();
+	for (const k in o) if (o[k] != null && o[k] !== '') p.set(k, o[k]);
+	const text = p.toString();
+	return text ? '?' + text : '';
+}
+const jobsLink = (f) => '#/jobs' + query(f);
+
+// ---- live events and the pulse
+// One slot per second. The page only knows what it saw on the stream, so seconds without a
+// connection are gaps, not zeroes.
+const N = 300, SPAN = 120;
+const ring = { sec: new Float64Array(N), ok: new Uint32Array(N), bad: new Uint32Array(N), up: new Uint8Array(N) };
+function slot(t) {
+	const i = t % N;
+	if (ring.sec[i] !== t) { ring.sec[i] = t; ring.ok[i] = ring.bad[i] = ring.up[i] = 0; }
+	return i;
+}
+const second = () => Math.floor(Date.now() / 1000);
+const live = { state: 'connecting', tries: 0, at: 0, heard: 0, mark: 0, ctl: null, timer: 0 };
+const changed = new Map();
+
+function conn(state) {
+	live.state = state;
+	D.body.dataset.conn = state;
+	const left = Math.max(0, Math.ceil((live.at - Date.now()) / 1000));
+	const word = { connecting: 'Connecting', live: 'Live', locked: 'Token needed', down: 'Disconnected' }[state];
+	if ($('#conn').textContent !== word) $('#conn').textContent = word;
+	$('#left').textContent = state !== 'down' ? '' : left ? `retrying in ${left} s` : 'retrying';
+	if (state === 'live') live.mark = second() - 1;
+	$('#redo').hidden = state !== 'down' && state !== 'locked';
+	$('#redo').textContent = state === 'locked' ? 'Enter token' : 'Retry';
+}
+
+async function listen() {
+	clearTimeout(live.timer);
+	live.ctl?.abort();
+	const ctl = (live.ctl = new AbortController());
+	if (live.state !== 'down') conn('connecting');
+	try {
+		const used = token;
+		const res = await fetch('/v1/events', { signal: ctl.signal, cache: 'no-store', headers: { Accept: 'text/event-stream', ...(used && { Authorization: 'Bearer ' + used }) } });
+		if (res.status === 401) {
+			if (used === token) await needToken().catch(() => {});
+			return declined ? undefined : listen();
+		}
+		if (!res.ok || !res.body) throw 0;
+		live.tries = 0;
+		live.heard = Date.now();
+		conn('live');
+		poke();
+		const reader = res.body.getReader(), text = new TextDecoder();
+		let buf = '', type = '', data = '';
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			live.heard = Date.now();
+			buf += text.decode(value, { stream: true });
+			let start = 0, end;
+			while ((end = buf.indexOf('\n', start)) >= 0) {
+				const line = buf.slice(start, buf[end - 1] === '\r' ? end - 1 : end);
+				start = end + 1;
+				if (!line) { if (data) onEvent(type, data); type = data = ''; }
+				else if (line.startsWith('event:')) type = line.slice(6).trim();
+				else if (line.startsWith('data:')) data += line.slice(5);
+			}
+			buf = buf.slice(start);
+		}
+		throw 0;
+	} catch {
+		if (live.ctl !== ctl) return;
+		const wait = Math.min(15, 2 ** live.tries++) * 1000 * (0.8 + Math.random() * 0.4);
+		live.at = Date.now() + wait;
+		conn('down');
+		live.timer = setTimeout(listen, wait);
+	}
+}
+function onEvent(type, data) {
+	let e;
+	try { e = JSON.parse(data); } catch { return; }
+	if (type === 'job' && e) {
+		const i = slot(second());
+		if (e.state === 'completed') ring.ok[i]++;
+		else if (e.state === 'failed') ring.bad[i]++;
+		if (view?.wants && changed.size < 5000) changed.set(String(e.id), e.state);
+	}
+	if (!view?.wants || view.wants(type, e)) poke();
+}
+
+// ---- refreshing, throttled
+// Events only mark the view as out of date. It is fetched again at most once per `gap`, and the
+// gap widens when the server is slow to answer, so a busy server is not asked more than it can give.
+let view = null, dirty = false, soon = false, busy = null, last = 0, gap = 1500, timer = 0;
+function poke(now) {
+	dirty = true;
+	soon ||= !!now;
+	if (busy === view || (D.hidden && !soon)) return;
+	if (soon) clearTimeout(timer);
+	if (soon || !timer) timer = setTimeout(refresh, soon ? 0 : Math.max(0, last + gap - performance.now()));
+}
+async function refresh() {
+	timer = 0;
+	const v = view, t0 = performance.now();
+	if (!dirty || busy === v) return;
+	dirty = soon = false;
+	busy = v;
+	try {
+		await v.refresh();
+		v.at = Date.now();
+		if (v === view) { notice(); if (!v.el.isConnected) $('#main').replaceChildren(v.el); }
+	} catch (e) {
+		if (v === view) v.at ? notice(e, v.at) : swap($('#main'), problem(e));
+	}
+	if (busy === v) busy = null;
+	last = performance.now();
+	gap = Math.min(15000, Math.max(1500, 4 * (last - t0)));
+	if (dirty) poke();
+}
+function problem(e) {
+	return h('div.card.state', { role: 'alert' }, h('b', e.status === 404 ? 'Not found' : "This couldn't be loaded"), h('p', { dir: 'auto' }, e.message),
+		e.status === 404 && h('p', 'Finished jobs are deleted once their keeping time has passed.'),
+		h('div', e.code === 'unauthorized' ? btn('Enter token', enterToken, 'go', 'retry') : btn('Try again', () => poke(true), '', 'retry')));
+}
+function notice(e, at) {
+	const el = $('#notice');
+	if (!e) return el?.remove();
+	const box = el || h('p.notice', { id: 'notice', role: 'status' });
+	const text = `Not updating: ${e.message} Showing what was loaded at ${tf.format(at)}.`;
+	if (box.firstChild?.textContent !== text) box.replaceChildren(h('span.grow', text), e.code === 'unauthorized' ? btn('Enter token', enterToken, 'sm') : btn('Try again', () => poke(true), 'sm'));
+	if (!el) $('#main').prepend(box);
+}
+const loading = () => h('p.state.wait', 'Loading…');
+const empty = (title, text, ...more) => h('div.state', h('b', title), text, more.length ? h('div', more) : null);
+function enterToken() {
+	declined = false;
+	needToken().then(() => { listen(); poke(true); }, () => {});
+}
+
+// ---- shared pieces
+let queues = [];
+async function loadQueues() {
+	queues = (await api('GET', '/v1/queues')).queues;
+	return queues;
+}
+const SHOWN = ['ready', 'active', 'waiting', 'failed'];
+
+function mix(c) {
+	const parts = SHOWN.filter((k) => c[k] > 0), total = parts.reduce((n, k) => n + c[k], 0), W = 120 - 2 * (parts.length - 1);
+	// Every part keeps at least 3 units so a single job stays visible, then all are scaled to fit.
+	const wide = parts.map((k) => Math.max(3, (W * c[k]) / total)), fit = W / wide.reduce((n, w) => n + w, 0);
+	let x = 0;
+	return s('svg.bar', { viewBox: '0 0 120 8', preserveAspectRatio: 'none', role: 'img', 'aria-label': parts.map((k) => `${num(c[k])} ${k}`).join(', ') || 'no open jobs' },
+		parts.map((k, i) => { const w = wide[i] * fit, r = s('rect', { class: 'f-' + k, x, y: 0, width: w, height: 8, rx: 3 }); x += w + 2; return r; }));
+}
+const limitsText = (q) => [q.max_active ? `at most ${num(q.max_active)} running` : null,
+	q.rate_limit ? `${num(q.rate_limit.limit)} claims per ${dur(q.rate_limit.per_ms)}` : null].filter(Boolean).join(', ') || 'none';
+
+function queueTable(list, full) {
+	const cell = (q, k) => h('td.r.num', { 'data-l': k[0].toUpperCase() + k.slice(1) },
+		q.counts[k] ? h('a', { href: jobsLink({ queue: q.name, state: k }) }, num(q.counts[k])) : h('span.mute', '0'));
+	return table(['Queue', ...SHOWN.map((k) => '>' + k), 'Open jobs', ...(full ? ['Limits', ''] : [])], list.map((q) => h('tr.q',
+		h('td', h('a', { href: link('queues', q.name), 'data-k': 'q:' + q.name }, bdi(q.name)), ' ', q.paused && badge('paused'), ' ', q.push && badge('push')),
+		SHOWN.map((k) => cell(q, k)), h('td', mix(q.counts)),
+		full && [h('td', { 'data-l': 'Limits', class: 'mute lim' }, limitsText(q)), h('td.act', queueButtons(q))])));
+}
+const queueButtons = (q) => [
+	btn(q.paused ? 'Resume' : 'Pause', act(() => pauseQueue(q)), 'sm', 'pause:' + q.name),
+	btn('Limits', act(() => editLimits(q)), 'sm', 'limits:' + q.name)];
+const LABEL = { ready: 'Ready or scheduled', active: 'Running', waiting: 'Waiting for a signal or timer', failed: 'Failed for good' };
+const tiles = (c, queue) => h('div.tiles', SHOWN.map((k) => h('a', { class: `card tile t-${k}${c[k] ? '' : ' zero'}`, href: jobsLink({ queue, state: k }), 'data-k': 't:' + k }, h('b', big(c[k])), h('span', LABEL[k]))));
+const mixLegend = () => h('p.legend', SHOWN.map((k) => h('span', h('i', { class: 'sw f-' + k }), k)));
+
+function whenCell(j) {
+	const st = j.state;
+	return st === 'scheduled' ? ['runs ', time(j.run_at)] : st === 'active' ? ['started ', time(j.started_at)]
+		: st === 'ready' || st === 'waiting' ? ['created ', time(j.created_at)] : [time(j.finished_at ?? j.created_at)];
+}
+function jobRow(j, pick) {
+	return h('tr.job',
+		pick && h('td', h('input', { type: 'checkbox', 'aria-label': 'Select job ' + j.id, checked: pick.has(j.id), 'data-k': 'c:' + j.id,
+			onchange(e) { e.target.checked ? pick.add(j.id) : pick.delete(j.id); pick.changed(); } })),
+		h('td.id', h('a.num', { href: link('jobs', j.id), 'data-k': 'j:' + j.id }, j.id)),
+		h('td.w', j.name ? bdi(j.name, 'one') : h('span.mute', 'unnamed'),
+			j.error != null && j.error !== '' && h('span', { class: 'one errline' + (j.state === 'failed' ? '' : ' mute'), dir: 'auto' }, String(j.error).slice(0, 300))),
+		h('td.meta.c-q', h('a', { href: link('queues', j.queue) }, bdi(j.queue, 'one'))),
+		h('td', badge(j.state)),
+		h('td.meta.num', `${num(j.attempt)}/${num(j.max_attempts)}`),
+		h('td.meta', whenCell(j)));
+}
+const jobTable = (list, pick) => table([...(pick ? [pick.all] : []), 'Id', 'Name', 'Queue', 'State', 'Tries', 'When'], list.map((j) => jobRow(j, pick)));
+
+function block(label, text, cls = '') {
+	const CUT = 4000;
+	let open = text.length <= CUT;
+	const pre = h('pre', { class: 'code ' + cls, tabindex: 0, role: 'region', 'aria-label': label, dir: cls ? 'auto' : 'ltr' });
+	const more = btn('', () => { open = !open; paint(); }, 'sm');
+	const paint = () => {
+		pre.textContent = open ? text : text.slice(0, CUT) + ' …';
+		more.textContent = open ? 'Show less' : `Show all ${num(text.length)} characters`;
+	};
+	paint();
+	const copy = navigator.clipboard && text.length > 80 && btn('Copy', act(async () => { await navigator.clipboard.writeText(text); toast(label + ' copied'); }), 'sm');
+	return h('div.blk', pre, h('div.row', text.length > CUT && more, copy));
+}
+
+// Runs `fn` over batches of ids, six at a time, with a count and a way to stop.
+async function many(verb, batches, fn) {
+	let ok = 0, refused = 0, stop = false, why = '';
+	const t = toast(verb + '…', { sticky: true, action: ['Stop', () => (stop = true)] });
+	try {
+		for await (const ids of batches) {
+			let i = 0;
+			await Promise.all(Array.from({ length: 6 }, async () => {
+				while (i < ids.length && !stop) {
+					try { await fn(ids[i++]); ok++; } catch (e) { refused++; why = e.message; if (!e.status || e.status === 401) stop = true; }
+					t.set(`${verb}: ${num(ok + refused)} so far`);
+				}
+			}));
+			if (stop) break;
+		}
+	} catch (e) { why = e.message; stop = true; }
+	t.close();
+	toast(`${verb}: ${num(ok)} done` + (refused ? `, ${num(refused)} refused (${why})` : '') + (stop ? ', stopped early' : ''), { bad: refused > 0 });
+	poke(true);
+}
+const post = (id, what) => api('POST', path('jobs', id, what));
+
+// ---- actions
+async function pauseQueue(q) {
+	if (!q.paused && !(await confirmBox('Pause this queue?', `Workers stop claiming jobs from “${q.name}”. Jobs that are already running finish.`, 'Pause queue'))) return;
+	await api('PUT', path('queues', q.name), { paused: !q.paused });
+	toast(`${q.name} ${q.paused ? 'resumed' : 'paused'}`);
+	poke(true);
+}
+function editLimits(q) {
+	const units = [['second', 1000], ['minute', 60000], ['hour', 3600000]];
+	const rl = q.rate_limit, unit = rl ? [...units].reverse().find((u) => rl.per_ms % u[1] === 0) || ['ms', 1] : units[0];
+	const max = h('input', { type: 'number', min: 0, step: 1, required: true, value: q.max_active ?? 0 });
+	const on = h('input', { type: 'checkbox', checked: !!rl, onchange: () => (box.hidden = !on.checked) });
+	const limit = h('input', { type: 'number', min: 1, step: 1, value: rl?.limit ?? 10 });
+	const per = h('input', { type: 'number', min: 1, step: 1, value: rl ? rl.per_ms / unit[1] : 1 });
+	const sel = h('select', { value: unit[1], 'aria-label': 'Unit of time' }, [...units, ...(unit[1] === 1 ? [unit] : [])].map((u) => h('option', { value: u[1] }, u[0] + 's')));
+	const box = h('div.two', { hidden: !rl }, field('Claims', limit), field('Every', h('span.pair', per, sel)));
+	return dialog({
+		title: `Limits for ${q.name}`,
+		body: [field('Jobs running at once (0 for no cap)', max), h('label.check', on, 'Limit how fast jobs are claimed'), box],
+		async run() {
+			const body = { max_active: Number(max.value), rate_limit: on.checked ? { limit: Number(limit.value), per_ms: Number(per.value) * Number(sel.value) } : null };
+			if (on.checked && !(body.rate_limit.limit >= 1 && body.rate_limit.per_ms >= 1)) throw new Error('Give a number of claims and a time, both at least 1.');
+			await api('PUT', path('queues', q.name), body);
+			toast(`Limits saved for ${q.name}`);
+			poke(true);
+		},
+	});
+}
+function parseJson(text, what) {
+	if (!text.trim()) return null;
+	try { return JSON.parse(text); } catch (e) { throw new Error(`${what} is not valid JSON: ${e.message}`); }
+}
+function enqueueForm() {
+	const hint = view?.queue || '';
+	const q = h('input', { name: 'queue', required: true, maxlength: 200, list: 'qs', value: hint, autocomplete: 'off' });
+	const name = h('input', { maxlength: 200, autocomplete: 'off' });
+	const payload = h('textarea', { rows: 5, spellcheck: 'false', value: '{}' });
+	const delay = h('input', { type: 'number', min: 0, step: 'any', value: 0 });
+	const unit = h('select', { 'aria-label': 'Unit of time' }, [['seconds', 1000], ['minutes', 60000], ['hours', 3600000]].map((u) => h('option', { value: u[1] }, u[0])));
+	const prio = h('input', { type: 'number', min: -100, max: 100, step: 1, value: 0 });
+	const tries = h('input', { type: 'number', min: 1, step: 1, value: 5 });
+	const key = h('input', { maxlength: 200, autocomplete: 'off' });
+	return dialog({
+		title: 'Enqueue a job', ok: 'Enqueue',
+		body: [h('datalist', { id: 'qs' }, queues.map((x) => h('option', { value: x.name }))),
+			h('div.two', field('Queue', q), field('Name (optional)', name)), field('Payload, as JSON', payload),
+			h('div.two', field('Start after', h('span.pair', delay, unit)), field('Priority, -100 to 100', prio)),
+			h('div.two', field('Attempts allowed', tries), field('Unique key (optional)', key))],
+		async run() {
+			const body = { queue: q.value, payload: parseJson(payload.value, 'The payload') };
+			if (name.value) body.name = name.value;
+			if (Number(delay.value)) body.delay_ms = Math.round(Number(delay.value) * Number(unit.value));
+			if (Number(prio.value)) body.priority = Number(prio.value);
+			if (Number(tries.value) !== 5) body.max_attempts = Number(tries.value);
+			if (key.value) body.unique_key = key.value;
+			const r = await api('POST', '/v1/jobs', body);
+			toast(r.duplicate ? 'A job with that key already exists:' : 'Enqueued', { link: ['job ' + r.id, link('jobs', r.id)] });
+			poke(true);
+		},
+	});
+}
+
+// ---- overview
+let hover = -1;
+function series() {
+	const end = second() - 1, pts = [];
+	for (let k = 0; k < SPAN; k++) {
+		const t = end - (SPAN - 1 - k), i = t % N, has = ring.sec[i] === t && ring.up[i] === 1;
+		pts.push({ t, up: has, ok: has ? ring.ok[i] : 0, bad: has ? ring.bad[i] : 0 });
+	}
+	return pts;
+}
+function minute(pts) {
+	const m = pts.slice(-60).filter((p) => p.up);
+	return { secs: m.length, ok: m.reduce((n, p) => n + p.ok, 0), bad: m.reduce((n, p) => n + p.bad, 0) };
+}
+function drawPulse() {
+	const box = $('#pulse');
+	if (!box) return;
+	const pts = series(), m = minute(pts), on = live.state === 'live' && m.secs > 0;
+	$('#rate').textContent = on ? big(m.ok) : '–';
+	$('#ratecap').textContent = !on ? (live.state === 'live' ? 'Connected. Counting starts now' : 'Not connected, so nothing is being counted') : `${m.ok === 1 ? 'job' : 'jobs'} completed in the ${m.secs < 60 ? m.secs + ' s watched of the last minute' : 'last minute'}`;
+	$('#ratebad').textContent = on ? `${num(m.bad)} failed for good in that time` : '';
+	const W = Math.max(260, box.clientWidth), H = 150, L = 30, R = 6, T = 8, B = 20;
+	const top = pts.reduce((n, p) => Math.max(n, p.ok, p.bad), 2), pow = 10 ** Math.floor(Math.log10(top)), f = top / pow;
+	const max = (f <= 2 ? 2 : f <= 4 ? 4 : 10) * pow;
+	const x = (k) => L + (k * (W - L - R)) / (SPAN - 1), y = (v) => T + (H - T - B) * (1 - v / max);
+	const kids = [];
+	for (const v of [0, max / 2, max]) {
+		kids.push(s('line', { class: v ? 'grid' : 'axis', x1: L, x2: W - R, y1: y(v), y2: y(v) }), s('text', { x: L - 6, y: y(v) + 4, 'text-anchor': 'end' }, cf.format(v)));
+	}
+	kids.push(s('text', { x: L, y: H - 4 }, '2 min ago'), s('text', { x: x(SPAN / 2), y: H - 4, 'text-anchor': 'middle' }, '1 min ago'), s('text', { x: W - R, y: H - 4, 'text-anchor': 'end' }, 'now'));
+	// Runs of connected seconds become line segments. Disconnected runs are shaded and left empty.
+	for (let k = 0; k < SPAN;) {
+		let e = k;
+		while (e < SPAN && pts[e].up === pts[k].up) e++;
+		if (!pts[k].up) kids.push(s('rect.gap', { x: x(k), y: T, width: Math.max(1, x(e - 1) - x(k)), height: H - T - B }));
+		else {
+			const run = pts.slice(k, e), d = (key) => run.map((p, i) => `${i ? 'L' : 'M'}${x(k + i).toFixed(1)} ${y(p[key]).toFixed(1)}`).join('');
+			kids.push(s('path.a-ok', { d: `${d('ok')}L${x(e - 1).toFixed(1)} ${y(0)}L${x(k).toFixed(1)} ${y(0)}Z` }), s('path.l-ok', { d: d('ok') }));
+			if (run.some((p) => p.bad)) kids.push(s('path.l-bad', { d: d('bad') }));
+		}
+		k = e;
+	}
+	const p = pts[hover >= 0 ? hover : SPAN - 1];
+	if (hover >= 0) kids.push(s('line.cross', { x1: x(hover), x2: x(hover), y1: T, y2: H - B }));
+	box.setAttribute('viewBox', `0 0 ${W} ${H}`);
+	box.replaceChildren(...kids);
+	box.onpointermove = (e) => { hover = Math.max(0, Math.min(SPAN - 1, Math.round(((e.clientX - box.getBoundingClientRect().left - L) / (W - L - R)) * (SPAN - 1)))); drawPulse(); };
+	$('#read').replaceChildren(h('span', hover >= 0 ? tf.format(p.t * 1000) : 'Last second'),
+		...(p.up ? [h('span', h('i.key'), h('b', num(p.ok)), ' completed'), h('span', h('i.key.bad'), h('b', num(p.bad)), ' failed')] : [h('span', 'not connected')]));
+	const tb = $('#pulsetable');
+	if (tb.closest('details').open) {
+		const rows = [];
+		for (let k = SPAN - 10; k >= 0; k -= 10) {
+			const c = pts.slice(k, k + 10), up = c.some((q) => q.up);
+			rows.push(h('tr', h('td', tf.format(c[0].t * 1000)), h('td.r.num', up ? num(c.reduce((n, q) => n + q.ok, 0)) : '–'), h('td.r.num', up ? num(c.reduce((n, q) => n + q.bad, 0)) : '–')));
+		}
+		tb.replaceChildren(...rows);
+	}
+}
+function pulseCard() {
+	const say = h('p.sr', { 'aria-live': 'polite' });
+	const plot = s('svg.plot', { id: 'pulse', tabindex: 0, role: 'group', 'aria-label': 'Jobs finished each second over the last two minutes. Use the left and right arrow keys to read a second.',
+		onpointerleave() { hover = -1; drawPulse(); },
+		onblur() { hover = -1; drawPulse(); },
+		onkeydown(e) {
+			const step = { ArrowLeft: -1, ArrowRight: 1, Home: -SPAN, End: SPAN }[e.key];
+			if (e.key === 'Escape') hover = -1;
+			else if (step) hover = Math.max(0, Math.min(SPAN - 1, (hover < 0 ? SPAN - 1 : hover) + step));
+			else return;
+			e.preventDefault();
+			drawPulse();
+			say.textContent = hover < 0 ? '' : $('#read').textContent;
+		} });
+	return h('section.card.pulse', { 'aria-label': 'Throughput' },
+		h('div', h('h2', 'Pulse'), h('p.hero', { id: 'rate' }, '–'), h('p.cap', { id: 'ratecap' }), h('p.mute', { id: 'ratebad' }),
+			h('small', 'Counted from the live event stream since this page connected. Events are hints, so treat it as a reading, not a ledger. Shaded time was not observed.')),
+		h('figure.chart', h('p.legend', { id: 'read' }), plot, say,
+			h('details.tbl', { ontoggle: drawPulse }, h('summary', 'Show as a table'),
+				h('table', h('thead', h('tr', h('th', '10 s from'), h('th.r', 'Completed'), h('th.r', 'Failed'))), h('tbody', { id: 'pulsetable' })))));
+}
+function overview() {
+	const body = h('div.view', loading()), el = h('div.view', h('div.verdict', h('h1', { id: 'verdict' }, 'Overview'), h('p', { id: 'because' })), pulseCard(), body);
+	return {
+		el, title: 'Overview',
+		async refresh() {
+			const [qs, failed] = await Promise.all([loadQueues(), api('GET', '/v1/jobs?state=failed&limit=5')]);
+			const sum = (k) => qs.reduce((n, q) => n + q.counts[k], 0), m = minute(series());
+			const stuck = qs.filter((q) => q.paused && q.counts.ready), ready = sum('ready'), running = sum('active');
+			const [title, why] = !qs.length ? ['Nothing here yet', 'No queue has had a job.']
+				: running || m.ok ? ['Work is flowing', `${plural(running, 'job')} running across ${plural(qs.length, 'queue')}.`]
+				: ready ? ['Work is waiting', `${plural(ready, 'job')} ready or scheduled, and none running.`]
+				: ['All quiet', 'Nothing is queued or running.'];
+			$('#verdict', el).textContent = title;
+			$('#because', el).textContent = why + (stuck.length ? ` ${plural(stuck.length, 'paused queue')} ${stuck.length === 1 ? 'is' : 'are'} holding jobs.` : '');
+			swap(body,
+				tiles(Object.fromEntries(SHOWN.map((k) => [k, sum(k)]))),
+				h('section.sec', h('div.row', h('h2.grow', 'Queues'), qs.length ? mixLegend() : null),
+					h('div.card', qs.length ? queueTable(qs) : empty('No queues yet', 'A queue appears when its first job is enqueued.', btn('Enqueue a test job', enqueueForm, 'go', 'add')))),
+				h('section.sec', h('div.row', h('h2.grow', 'Latest failures'), failed.jobs.length ? h('a', { href: jobsLink({ state: 'failed' }) }, 'All failed jobs') : null),
+					h('div.card', failed.jobs.length ? jobTable(failed.jobs) : empty('No failed jobs', 'Jobs that run out of attempts are listed here.'))));
+			drawPulse();
+		},
+	};
+}
+
+// ---- jobs
+const LIMIT = 100;
+function jobsView(_, q) {
+	const f = { queue: q.get('queue') || '', state: q.get('state') || '', name: q.get('name') || '' };
+	let rows = null, held = [], more = false, loadingMore = false;
+	const pick = new Set();
+	pick.changed = () => paintBulk();
+	pick.all = h('input', { type: 'checkbox', 'aria-label': 'Select every job shown', 'data-k': 'all',
+		onchange() { for (const j of rows) pick.all.checked ? pick.add(j.id) : pick.delete(j.id); paint(); } });
+	const url = (before, limit = LIMIT, state = f.state) => '/v1/jobs' + query({ queue: f.queue, state, name: f.name, before, limit });
+	const set = (k, v) => { location.hash = jobsLink({ ...f, [k]: v }); };
+	const qsel = h('select', { onchange: () => set('queue', qsel.value) });
+	const ssel = h('select', { value: f.state, onchange: () => set('state', ssel.value) },
+		h('option', { value: '' }, 'Any state'), STATES.slice(1).map((x) => h('option', { value: x }, x === 'ready' ? 'ready or scheduled' : x)));
+	const name = h('input', { type: 'search', value: f.name, placeholder: 'exact name', onchange: () => set('name', name.value.trim()) });
+	const list = h('div', loading()), bulk = h('div.card.bulk.row', { hidden: true }), fresh = h('div');
+	const el = h('div.view',
+		h('div.head', h('h1', 'Jobs'), f.state === 'failed' && btn('Retry all failed…', act(retryAll), '', 'retryall')),
+		h('form.filters', { role: 'search', 'aria-label': 'Filter jobs', onsubmit: (e) => { e.preventDefault(); set('name', name.value.trim()); } },
+			field('Queue', qsel), field('State', ssel), field('Name', name),
+			(f.queue || f.state || f.name) && h('a.btn', { href: '#/jobs' }, 'Clear filters')),
+		fresh, h('div.card', list), bulk);
+
+	const count = () => {
+		if (f.name || !queues.length) return null;
+		const of = queues.filter((x) => !f.queue || x.name === f.queue);
+		return of.reduce((n, x) => n + (f.state ? x.counts[f.state] ?? 0 : Object.values(x.counts).reduce((a, b) => a + b, 0)), 0);
+	};
+	function paintBulk() {
+		const ids = rows.filter((j) => pick.has(j.id));
+		pick.all.checked = rows.length > 0 && ids.length === rows.length;
+		pick.all.indeterminate = ids.length > 0 && ids.length < rows.length;
+		const can = (states) => ids.filter((j) => states.includes(j.state)).map((j) => j.id);
+		const again = can(['failed', 'cancelled', 'completed']), stop = can(['scheduled', 'ready', 'waiting', 'active']);
+		bulk.hidden = !ids.length;
+		swap(bulk, h('span.grow', `${num(ids.length)} selected`),
+			btn(`Retry ${num(again.length)}`, act(async () => {
+				if (await confirmBox(`Retry ${plural(again.length, 'job')}?`, 'Each one goes back to its queue and runs again from its first attempt.', 'Retry', false)) { pick.clear(); many('Retrying', [again], (id) => post(id, 'retry')); }
+			}), '', 'b:retry'),
+			btn(`Cancel ${num(stop.length)}`, act(async () => {
+				if (await confirmBox(`Cancel ${plural(stop.length, 'job')}?`, 'Cancelled jobs do not run. A job that is running is told to stop at its next heartbeat.', 'Cancel jobs')) { pick.clear(); many('Cancelling', [stop], (id) => post(id, 'cancel')); }
+			}), 'danger', 'b:cancel'),
+			btn('Clear', () => { pick.clear(); paint(); }, '', 'b:clear'));
+		bulk.children[1].disabled = !again.length;
+		bulk.children[2].disabled = !stop.length;
+	}
+	function paint() {
+		if (!rows.length) {
+			swap(list, empty(f.queue || f.state || f.name ? 'No jobs match' : 'No jobs yet', f.queue || f.state || f.name ? 'Try a wider filter.' : 'Jobs appear here as soon as one is enqueued.',
+				btn('Enqueue a test job', enqueueForm, 'go', 'add')));
+		} else {
+			const n = count();
+			swap(list, jobTable(rows, pick), h('div.more.row',
+				h('span.mute.grow', `Showing ${num(rows.length)}` + (n != null && n >= rows.length ? ` of ${num(n)}` : '') + (more ? '' : ', the end of the list')),
+				more && btn(loadingMore ? 'Loading…' : `Load ${LIMIT} more`, act(older), '', 'more')));
+		}
+		swap(fresh, held.length ? btn(`Show ${held.length >= LIMIT ? LIMIT + '+' : held.length} newer ${held.length === 1 ? 'job' : 'jobs'}`, () => {
+			if (held.length >= LIMIT) { rows = null; held = []; return poke(true); }
+			rows = [...held, ...rows].sort((a, b) => b.id - a.id);
+			held = [];
+			paint();
+		}, '', 'fresh') : []);
+		paintBulk();
+	}
+	async function older() {
+		loadingMore = true;
+		paint();
+		try {
+			const page = (await api('GET', url(rows.at(-1).id))).jobs;
+			rows.push(...page);
+			more = page.length === LIMIT;
+		} finally {
+			loadingMore = false;
+			paint();
+		}
+	}
+	async function retryAll() {
+		const n = count();
+		if (!(await confirmBox('Retry every failed job?', `${n == null ? 'Every failed job that matches' : plural(n, 'failed job')}${f.queue ? ` in “${f.queue}”` : ''} will run again from the first attempt.`, 'Retry all', false))) return;
+		many('Retrying', (async function* () {
+			for (let before; ;) {
+				const page = (await api('GET', url(before, 200, 'failed'))).jobs;
+				if (page.length) yield page.map((j) => j.id);
+				if (page.length < 200) return;
+				before = page.at(-1).id;
+			}
+		})(), (id) => post(id, 'retry'));
+	}
+	return {
+		el, title: 'Jobs', queue: f.queue,
+		wants: (type, e) => type === 'job' && (!f.queue || e.queue === f.queue),
+		async refresh() {
+			const [page] = await Promise.all([api('GET', url()), loadQueues().catch(() => queues)]);
+			swap(qsel, h('option', { value: '' }, 'All queues'), [...new Set([...queues.map((x) => x.name), f.queue].filter(Boolean))].map((x) => h('option', { value: x }, x)));
+			qsel.value = f.queue;
+			if (!rows) {
+				rows = page.jobs;
+				more = rows.length === LIMIT;
+			} else {
+				// Rows already on screen are updated in place. Newer ones wait behind a button, so the
+				// list never moves under the pointer.
+				const got = new Map(page.jobs.map((j) => [j.id, j])), floor = rows.length ? Number(rows.at(-1).id) : 0;
+				rows = rows.map((j) => got.get(j.id) || (changed.has(j.id) ? { ...j, state: changed.get(j.id) } : j));
+				const have = new Set(rows.map((j) => j.id));
+				held = page.jobs.filter((j) => !have.has(j.id) && Number(j.id) > floor);
+				if (!rows.length) { rows = held; held = []; more = rows.length === LIMIT; }
+			}
+			changed.clear();
+			paint();
+		},
+	};
+}
+
+// ---- one job
+function jobView(id) {
+	const parts = new Map(), el = h('div.view', loading()), cols = h('div.cols'), side = h('div.view');
+	// Each part is rebuilt only when its own data changed, so an expanded payload stays expanded.
+	const part = (key, data, build) => {
+		const text = JSON.stringify(data), old = parts.get(key);
+		if (old?.text === text) return old.el;
+		const node = build() || h('div', { hidden: true });
+		parts.set(key, { text, el: node });
+		return node;
+	};
+	const dd = (label, value) => (value == null || value === '' ? [] : [h('dt', label), h('dd', value)]);
+	async function sendSignal(j, name, text) {
+		const body = parseJson(text, 'The payload');
+		if (!name) throw new Error('Give the signal a name.');
+		if (!(await confirmBox(`Send “${name}” to job ${j.id}?`, 'The first signal with a name wins. It cannot be changed or taken back.', 'Send signal', false))) return;
+		const r = await api('POST', path('jobs', j.id, 'signals', name), body);
+		toast(`Signal sent. Job ${j.id} is now ${r.state}.`);
+		poke(true);
+	}
+	function signalForm(j, awaited) {
+		const name = h('input', { maxlength: 200, value: awaited[0]?.name ?? '', required: true, autocomplete: 'off', 'data-k': 'sig:name' });
+		const body = h('textarea', { rows: 3, spellcheck: 'false', placeholder: '{"approved": true}', 'data-k': 'sig:body' });
+		return h('form.stack', { onsubmit: act((e) => { e.preventDefault(); return sendSignal(j, name.value, body.value); }) },
+			h('div.two', field('Signal name', name), h('span')), field('Payload, as JSON (empty sends null)', body),
+			h('button.btn.go', { type: 'submit', 'data-k': 'sig:send' }, 'Send signal'));
+	}
+	return {
+		el, title: 'Job ' + id,
+		wants: (type, e) => type === 'job' && String(e.id) === id,
+		async refresh() {
+			const j = await api('GET', path('jobs', id));
+			const steps = j.steps || [], signals = j.signals || [], attempts = j.attempts || [], has = (n) => signals.some((x) => x.name === n);
+			// The client library records what a parked workflow is waiting for in steps named `$wait:` and `$sleep:`.
+			const awaited = steps.filter((x) => x.key.startsWith('$wait:')).map((x) => ({ name: x.key.slice(6), until: x.result }))
+				.filter((w) => !has(w.name) && !steps.some((x) => x.key === '$timeout:' + w.name));
+			const can = { retry: ['failed', 'cancelled', 'completed'].includes(j.state), cancel: ['scheduled', 'ready', 'waiting', 'active'].includes(j.state) };
+			const open = can.cancel;
+			swap(side,
+				part('payload', j.payload, () => h('section.sec', h('h2', 'Payload'), block('Payload', json(j.payload)))),
+				part('result', [j.result, j.state], () => (j.result != null || j.state === 'completed') && h('section.sec', h('h2', 'Result'),
+					j.result == null ? h('p.mute', 'Completed without a result.') : block('Result', json(j.result)))));
+			swap(cols,
+				part('facts', { ...j, payload: 0, result: 0, steps: 0, signals: 0, attempts: 0 }, () => h('section.sec', h('h2', 'Timing'),
+					h('dl.card.pad.kv',
+						dd('Created', stamp(j.created_at)),
+						dd('Runs at', j.state === 'scheduled' ? stamp(j.run_at) : null),
+						dd('Last started', okTime(j.started_at) ? [stamp(j.started_at), h('div.mute', dur(j.started_at - j.created_at) + ' after it was created')] : null),
+						dd('Finished', okTime(j.finished_at) ? [stamp(j.finished_at), okTime(j.started_at) && j.finished_at >= j.started_at ? h('div.mute', 'the last attempt took ' + dur(j.finished_at - j.started_at)) : null] : null),
+						dd('Progress', j.state === 'active' ? [h('progress', { max: 100, value: j.progress || 0, 'aria-label': 'Progress' }), ` ${num(j.progress || 0)}%`] : null),
+						dd('Worker', j.worker ? bdi(j.worker, 'mono') : null),
+						dd('Lease ends', j.state === 'active' ? time(j.lease_until) : null),
+						dd('Attempt', `${num(j.attempt)} of ${num(j.max_attempts)}`),
+						dd('Priority', num(j.priority)),
+						dd('Retry delay', j.backoff ? (j.backoff.kind === 'fixed' ? `fixed, ${dur(j.backoff.base_ms)}` : `doubling from ${dur(j.backoff.base_ms)} up to ${dur(j.backoff.max_ms)}`) : null),
+						dd('Unique key', j.unique_key != null ? bdi(j.unique_key, 'mono') : null),
+						dd('Schedule', j.schedule != null ? h('a', { href: '#/schedules' }, bdi(j.schedule)) : null)))),
+				side);
+			swap(el,
+				part('head', [j.id, j.name, j.queue, j.state], () => h('div',
+					h('p.crumb', h('a', { href: '#/jobs' }, 'Jobs'), ' / ', h('a', { href: link('queues', j.queue) }, bdi(j.queue))),
+					h('div.head', h('h1', h('span.num', j.id), ' ', j.name ? bdi(j.name) : h('span.mute', 'unnamed')), badge(j.state),
+						can.retry && btn('Retry', act(async () => {
+							if (await confirmBox(`Retry job ${j.id}?`, 'It goes back to its queue and runs again from its first attempt.', 'Retry', false)) { await post(j.id, 'retry'); toast(`Job ${j.id} is ready again`); poke(true); }
+						}), 'go', 'retry'),
+						can.cancel && btn('Cancel job', act(async () => {
+							if (await confirmBox(`Cancel job ${j.id}?`, j.state === 'active' ? 'It is running now. Its worker is told to stop at the next heartbeat.' : 'It will not run.', 'Cancel job')) { await post(j.id, 'cancel'); toast(`Job ${j.id} cancelled`); poke(true); }
+						}), 'danger', 'cancel')))),
+				part('wait', [j.state, awaited], () => j.state === 'waiting' && h('section.card.pad.callout.stack',
+					h('h3', awaited.length ? ['Waiting for the signal ', awaited.map((w, i) => [i ? ', ' : '', h('b', bdi(w.name))])] : 'Waiting'),
+					h('p.mute', awaited.length && okTime(awaited[0].until) ? ['It gives up ', time(awaited[0].until), '. '] : '',
+						'Send the signal to let the workflow continue. No worker is held while it waits.'),
+					signalForm(j, awaited))),
+				part('error', j.error, () => j.error != null && j.error !== '' && h('section.sec', h('h2', j.state === 'failed' ? 'Why it failed' : 'Last error'), block('Error', String(j.error), 'err'))),
+				cols,
+				part('attempts', attempts, () => attempts.length > 0 && h('section.sec', h('h2', `Failed attempts (${num(attempts.length)})`),
+					h('div.card', table(['#', 'Worker', 'Started', 'Took', 'Error'], attempts.map((a) => h('tr', h('td.num', { 'data-l': 'Attempt' }, num(a.attempt)), h('td', { 'data-l': 'Worker' }, bdi(a.worker || '–', 'mono')),
+							h('td', { 'data-l': 'Started' }, time(a.started_at)), h('td', { 'data-l': 'Took' }, dur(a.ended_at - a.started_at)),
+							h('td.w.wide', block('Error of attempt ' + a.attempt, String(a.error), 'err')))))))),
+				part('steps', steps, () => steps.length > 0 && h('section.sec', h('h2', `Workflow steps (${num(steps.length)})`),
+					h('div.card', table(['Step', 'Saved result'], steps.map((x) => h('tr', h('td', bdi(x.key, 'mono'), x.key[0] === '$' && h('div.mute', okTime(x.result) ? ['deadline ', time(x.result)] : 'kept by the client library')),
+							h('td.w.wide', block('Result of step ' + x.key, json(x.result))))))))),
+				part('signals', [signals, open, j.state], () => (signals.length > 0 || (open && j.state !== 'waiting')) && h('section.sec.stack', h('h2', `Signals (${num(signals.length)})`),
+					signals.length > 0 && h('div.card', table(['Signal', 'Payload'], signals.map((x) => h('tr', h('td', bdi(x.name, 'mono')), h('td.w.wide', block('Payload of signal ' + x.name, json(x.payload))))))),
+					open && j.state !== 'waiting' && h('details', h('summary', 'Send a signal before the job asks for it'), h('div.card.pad', signalForm(j, awaited))))));
+			if (j.state === 'active') setTimeout(() => view?.el === el && poke(), 2000);
+		},
+	};
+}
+
+// ---- queues
+function queuesView() {
+	const body = h('div.card', loading());
+	return {
+		el: h('div.view', h('div.head', h('h1', 'Queues'), mixLegend()), body), title: 'Queues',
+		async refresh() {
+			const qs = await loadQueues();
+			swap(body, qs.length ? queueTable(qs, true) : empty('No queues yet', 'A queue appears when its first job is enqueued.', btn('Enqueue a test job', enqueueForm, 'go', 'add')));
+		},
+	};
+}
+function queueView(name) {
+	const el = h('div.view', loading());
+	return {
+		el, title: name, queue: name,
+		wants: (type, e) => e?.queue === name,
+		async refresh() {
+			const [q, recent] = await Promise.all([api('GET', path('queues', name)), api('GET', '/v1/jobs' + query({ queue: name, limit: 10 }))]);
+			swap(el,
+				h('div', h('p.crumb', h('a', { href: '#/queues' }, 'Queues')),
+					h('div.head', h('h1', bdi(q.name)), q.paused && badge('paused'), queueButtons(q))),
+				q.paused && h('p.notice', 'This queue is paused. Its jobs are kept and nothing is claimed until it is resumed.'),
+				tiles(q.counts, name),
+				h('section.sec', h('h2', 'Settings'), h('dl.card.pad.kv',
+					h('dt', 'Delivery'), h('dd', q.push ? ['The server posts each job to ', bdi(q.push.url, 'mono')] : 'Workers claim jobs'),
+					h('dt', 'Running at once'), h('dd', q.max_active ? `at most ${num(q.max_active)}` : 'no cap'),
+					h('dt', 'Claim rate'), h('dd', q.rate_limit ? `${num(q.rate_limit.limit)} per ${dur(q.rate_limit.per_ms)}` : 'no limit'),
+					h('dt', 'Kept after finishing'), h('dd', h('a', { href: jobsLink({ queue: name, state: 'completed' }) }, `${num(q.counts.completed)} completed`), ', ',
+						h('a', { href: jobsLink({ queue: name, state: 'cancelled' }) }, `${num(q.counts.cancelled)} cancelled`)))),
+				h('section.sec', h('div.row', h('h2.grow', 'Newest jobs'), h('a', { href: jobsLink({ queue: name }) }, 'All jobs in this queue')),
+					h('div.card', recent.jobs.length ? jobTable(recent.jobs) : empty('No jobs in this queue', 'Enqueue one to see it here.'))));
+		},
+	};
+}
+
+// ---- schedules
+function schedulesView() {
+	const body = h('div.card', loading());
+	// The API replaces a schedule whole, so pausing sends back everything that was read.
+	const setPaused = async (x, paused) => {
+		if (paused && !(await confirmBox('Pause this schedule?', `“${x.name}” will not enqueue jobs until it is resumed.`, 'Pause schedule'))) return;
+		const body = { job: x.job, paused };
+		if (x.cron != null) { body.cron = x.cron; if (x.timezone != null) body.timezone = x.timezone; } else body.every_ms = x.every_ms;
+		await api('PUT', path('schedules', x.name), body);
+		toast(`${x.name} ${paused ? 'paused' : 'resumed'}`);
+		poke(true);
+	};
+	const runNow = async (x) => {
+		if (!(await confirmBox('Run this schedule now?', `One job is enqueued on “${x.job?.queue}” now. The next planned run does not move.`, 'Run now', false))) return;
+		await api('POST', path('schedules', x.name, 'run'));
+		toast(`${x.name} ran`, { link: ['Jobs in ' + x.job?.queue, jobsLink({ queue: x.job?.queue })] });
+		poke(true);
+	};
+	return {
+		el: h('div.view', h('div.head', h('h1', 'Schedules')), body), title: 'Schedules',
+		wants: () => false,
+		async refresh() {
+			const list = (await api('GET', '/v1/schedules')).schedules;
+			swap(body, !list.length ? empty('No schedules', 'Create one with PUT /v1/schedules/{name}. It will be listed here with its next run.')
+				: table(['Schedule', 'Runs', 'Enqueues', 'Next', 'Last', ''], list.map((x) => h('tr',
+						h('td', bdi(x.name), ' ', x.paused && badge('paused')),
+						h('td', { 'data-l': 'Runs' }, x.cron != null ? h('span', h('span.mono', x.cron), ' ', h('span.mute', x.timezone || 'UTC')) : 'every ' + dur(x.every_ms)),
+						h('td', { 'data-l': 'Enqueues' }, h('span', x.job?.name ? [bdi(x.job.name), ' on '] : 'a job on ', h('a', { href: link('queues', x.job?.queue ?? '') }, bdi(x.job?.queue ?? '')))),
+						h('td', { 'data-l': 'Next' }, x.paused ? h('span.mute', 'paused') : time(x.next_at)),
+						h('td', { 'data-l': 'Last' }, okTime(x.last_at) ? h('span', time(x.last_at), x.last_job != null && [', ', h('a', { href: link('jobs', x.last_job) }, 'job ' + x.last_job)]) : h('span.mute', 'never')),
+						h('td.act', btn(x.paused ? 'Resume' : 'Pause', act(() => setPaused(x, !x.paused)), 'sm', 'p:' + x.name), btn('Run now', act(() => runNow(x)), 'sm', 'r:' + x.name))))));
+		},
+	};
+}
+
+// ---- routing
+function route(first) {
+	const [where, qs] = (location.hash.slice(1) || '/').split('?');
+	let seg;
+	try { seg = where.split('/').filter(Boolean).map(decodeURIComponent); } catch { seg = ['?']; }
+	const [a, b] = seg, q = new URLSearchParams(qs || '');
+	const make = !a ? overview : seg.length > 2 ? null : a === 'jobs' ? (b ? jobView : jobsView) : a === 'queues' ? (b ? queueView : queuesView) : a === 'schedules' && !b ? schedulesView : null;
+	view = make ? make(b, q) : { el: h('div.view', empty('No such page', 'That link does not lead anywhere.', h('a.btn', { href: '#/' }, 'Go to the overview'))), title: 'Not found', refresh() {} };
+	D.title = view.title + ' · Systole';
+	for (const l of D.querySelectorAll('nav a')) l.getAttribute('href') === '#/' + (a || '') ? l.setAttribute('aria-current', 'page') : l.removeAttribute('aria-current');
+	hover = -1;
+	changed.clear();
+	$('#main').replaceChildren(view.el);
+	if (!first) { $('#main').focus({ preventScroll: true }); scrollTo(0, 0); }
+	drawPulse();
+	poke(true);
+}
+
+// ---- start
+addEventListener('hashchange', () => route());
+addEventListener('online', () => live.state === 'down' && listen());
+addEventListener('resize', drawPulse);
+D.addEventListener('visibilitychange', () => D.hidden || poke());
+$('#add').onclick = enqueueForm;
+$('#theme').onclick = () => theme(true);
+$('#redo').onclick = () => (live.state === 'locked' ? enterToken() : listen());
+$('#forget').hidden = !token;
+$('#forget').onclick = () => { keep(sessionStorage, 'systole.token', (token = '')); location.reload(); };
+setInterval(() => {
+	const t = second(), now = Date.now();
+	if (live.state === 'live') {
+		for (let u = Math.max(live.mark + 1, t - N + 1); u <= t; u++) ring.up[slot(u)] = 1;
+		live.mark = t;
+		// The server sends a comment every 15 s. Silence for much longer means the connection died quietly.
+		if (now - live.heard > 40000) listen();
+		const i = (t - 1) % N, dot = $('#dot');
+		if (ring.sec[i] === t - 1 && ring.ok[i]) { dot.classList.remove('beat'); void dot.offsetWidth; dot.classList.add('beat'); }
+	} else if (live.state === 'down') conn('down');
+	if (!D.hidden) drawPulse();
+	if (t % 5 === 0 && !D.hidden) for (const el of D.querySelectorAll('time[data-t]')) { const text = rel(Number(el.dataset.t)); if (el.textContent !== text) el.textContent = text; }
+	if (t % 10 === 0) poke();
+}, 1000);
+theme();
+route(true);
+listen();
+</script>
+</body>
+</html>

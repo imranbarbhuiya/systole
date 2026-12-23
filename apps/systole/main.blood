@@ -113,6 +113,9 @@ priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks,
     let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(config.data), .ReadWriteCreate, 0o600)?
     defer { std.sys.Fs.close_quiet(move file) }
     let path = std.path.resolve(config.data)?
+    // Check before creating a companion for an unknown database. Recheck
+    // under the lock in case another process initialized it meanwhile.
+    if !std.sys.Fs.exists("$path.lock")? && std.sys.Fs.stat_fd(file)?.len != 0 { check_database(path)? }
     let lock = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
     defer { std.sys.Fs.close_quiet(move lock) }
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking) ?? fail Stop { message: "Data file is locked" }

@@ -1,13 +1,42 @@
 namespace systole.app
 
+// A snapshot may rebuild an abandoned WAL index, even on a reader. During
+// admission use the standalone WAL path, which requires an exclusive lock
+// before scanning a WAL and never opens or writes the shared index.
+priv layer Probe(index: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == index { fail std.sys.IoError { kind: .NotFound, path: path.clone() } }
+        std.sys.Fs.stat(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == index { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        std.sys.Fs.open(path,how)?
+    }
+    ..
+}
+
 // Opening the writer switches journal mode and can change the database even
 // if migration fails. Inspect the schema through a read-only snapshot first.
 priv fn check_database(path: str) needs { std.sys.Fs } fails { Stop } {
+    provide { Probe("$path-shm") } { inspect_schema(path)? }
+}
+
+priv fn inspect_schema(path: str) needs { std.sys.Fs } fails { Stop } {
     let foreign = Stop { message: "Expected a Systole database" }
-    let db = bsqlite.Database.open(path) ?? fail foreign
+    let db = bsqlite.Database.open(path) catch { e => fail Stop { message: "Expected a Systole database ($e)" } }
     defer db.close()
-    let tables = db.query("SELECT name FROM sqlite_schema WHERE type = 'table' LIMIT 1") ?? fail foreign
-    if tables.is_empty() { return }
+    let objects = db.query("SELECT type,name FROM sqlite_schema") ?? fail foreign
+    if objects.is_empty() { return }
+    let tables: Vec<str> = ["schema_migrations","sqlite_sequence","jobs","uniques","queues","schedules","steps","signals","attempts"]
+    let indexes: Vec<str> = ["jobs_ready","jobs_wake","uniques_key","uniques_expiry","queues_name","queues_wake","queues_push","schedules_name","schedules_due"]
+    for row in objects.rows {
+        if row.vals.len() != 2 { fail foreign }
+        let kind = row.vals[0].as_str() ?? fail foreign
+        let name = row.vals[1].as_str() ?? fail foreign
+        if kind == "table" && tables.contains(name) { continue }
+        if kind == "index" && indexes.contains(name) { continue }
+        fail foreign
+    }
     let version = db.query("SELECT checksum FROM schema_migrations WHERE version = 1 AND name = 'tables'") ?? fail foreign
     if version.is_empty() { fail foreign }
     let _ = db.query("SELECT queue,claim_no,rank,wake_at FROM jobs LIMIT 0") ?? fail foreign
@@ -43,6 +72,15 @@ priv fn check_flush() needs { sql.Db } fails { sql.Error } {
     if std.os.target() is .MacOs && sql.scalar<i64>("PRAGMA fullfsync",[])? != 1 { fail sql.Error.Usage }
 }
 
-priv fn checkpoint() needs { sql.sqlite.Sqlite } fails { sql.Error } {
-    if sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?.busy != 0 { fail sql.Error.Busy }
+priv fn checkpoint() needs { sql.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("busy_timeout = 50")?
+    for attempt in 0..4 {
+        if attempt > 0 { std.sys.Clock.sleep(std.time.millis(50)) }
+        match (try sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)) {
+            .Ok(status) => { if status.busy == 0 { return } },
+            .Err(.Busy) => (),
+            .Err(err) => fail err,
+        }
+    }
+    std.sys.Stdio.eprintln("Checkpoint busy. Keep the -wal file beside the database.")
 }

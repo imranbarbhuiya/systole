@@ -11,7 +11,7 @@ Systole is a background job server: one native program, one SQLite file, an HTTP
 3. **An old worker cannot overwrite a new one.** Every claim gets a new fencing number. Completing, failing or extending a job with an old one is refused with `lease_lost`.
 4. **When the disk misbehaves, the server stops.** After a failed commit or flush the result is unknown, so every waiting request gets `503 commit_unknown` and the process exits. It does not retry the flush.
 
-Before opening a writer, the server inspects an existing database through a read-only snapshot and rejects foreign schemas. The database, lock and SQLite sidecars are private to the owner (0600). Every group and timer tick verifies the flush settings inside the transaction, including after a connection replacement. A clean shutdown checkpoints and truncates the WAL so the main file is complete.
+Before creating a lock file or modifying a WAL index, the server inspects an existing database through a read-only snapshot. It refuses any object outside the Systole schema, including views. The database, lock and SQLite sidecars are private to the owner (0600). Every group and timer tick verifies the flush settings inside the transaction, including after a connection replacement. A clean shutdown checkpoints and truncates the WAL. If another reader still prevents truncation after a brief retry, shutdown succeeds with a warning. Keep the `-wal` file beside the database until the next successful checkpoint.
 
 ## Shape
 

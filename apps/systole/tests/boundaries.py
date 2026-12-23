@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import resource
 import select
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -37,6 +38,7 @@ def server(directory, limits=None):
                 yield int(line.rsplit(":", 1)[1]), log
                 p.terminate()
                 assert p.wait(timeout=8) == 0, p.stderr.read()
+                log.append(p.stderr.read().decode())
                 return
         raise RuntimeError(log)
     finally:
@@ -59,6 +61,49 @@ class Boundaries(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         self.db = self.dir / "systole.db"
+
+    def test_reader(self):
+        with contextlib.ExitStack() as stack:
+            with server(self.dir) as (port, log):
+                request(port,"POST","/v1/jobs",{"queue":"r"})
+                db = stack.enter_context(contextlib.closing(sqlite3.connect(self.db)))
+                db.execute("BEGIN")
+                self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 1)
+                self.assertEqual(request(port,"POST","/v1/jobs",{"queue":"r"})[0], 201)
+            self.assertIn("-wal", "".join(log))
+            self.assertTrue(Path(str(self.db) + "-wal").stat().st_size)
+            db.commit()
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 2)
+
+    def test_foreign(self):
+        def snapshot():
+            return {p.name:(p.stat().st_mode, p.read_bytes()) for p in self.dir.iterdir() if p.is_file()}
+        for case in ("view","wal","table","extra"):
+            with self.subTest(case=case):
+                target = self.dir / (case + ".db")
+                if case == "extra":
+                    with server(self.dir):
+                        pass
+                    shutil.copy(self.db, target)
+                with contextlib.closing(sqlite3.connect(target)) as db:
+                    if case == "wal":
+                        db.execute("PRAGMA journal_mode=WAL")
+                        db.execute("PRAGMA wal_autocheckpoint=0")
+                    db.execute("CREATE VIEW v AS SELECT 1" if case == "view" else "CREATE TABLE extra(x)")
+                    db.commit()
+                    before = snapshot()
+                    with subprocess.Popen([BINARY,"serve","--addr","127.0.0.1:0","--workers","2","--data",target],
+                                          stderr=subprocess.PIPE, cwd=self.dir) as p:
+                        try:
+                            self.assertTrue(select.select([p.stderr], [], [], 6)[0])
+                            self.assertNotIn(b"Listening",p.stderr.readline())
+                            self.assertEqual(p.wait(4), 1)
+                        finally:
+                            if p.poll() is None:
+                                p.kill()
+                                p.wait()
+                            after = snapshot()
+                            self.assertEqual([name for name in before.keys() | after.keys() if before.get(name) != after.get(name)], [])
 
     def test_permissions(self):
         with server(self.dir) as (port, _):

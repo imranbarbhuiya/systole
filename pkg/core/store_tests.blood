@@ -84,6 +84,8 @@ test "jobs are listed newest first without their payload and result" {
         assert ids(JobFilter { before: .Some(3) })? == [2, 1]
         assert ids(JobFilter { queue: .Some("a") })? == [4, 3, 1]
         assert ids(JobFilter { queue: .Some("a"), state: .Some(.Ready) })? == [4, 3]
+        assert ids(JobFilter { scheduled: true })? == [3]
+        assert ids(JobFilter { queue: .Some("b"), scheduled: true })?.is_empty()
         assert ids(JobFilter { state: .Some(.Completed) })? == [1]
         assert ids(JobFilter { name: .Some("x"), before: .Some(4), limit: 1 })? == [2]
         assert ids(JobFilter { queue: .Some("zzz") })?.is_empty()
@@ -91,6 +93,17 @@ test "jobs are listed newest first without their payload and result" {
         let one = list_jobs(JobFilter { state: .Some(.Completed) })?
         assert one[0].payload == "" && one[0].result is .None && one[0].finished_at == .Some(D)
         assert job(1)?.payload == "[1]" && job(1)?.result == .Some("7")
+    }
+}
+
+test "a listed job's error is cut to 1,000 characters" {
+    provide { TestDb } {
+        migrate()?
+        let _ = put(D, NewJob { queue: "a", max_attempts: 1 })?
+        let long = "é".repeat(1_500)
+        let _ = run(D, .Fail { lease: take(D, "a")?.lease, error: long.clone(), retry: .Never })?
+        assert list_jobs(.{})?[0].error == .Some("é".repeat(1_000))
+        assert job(1)?.error == .Some(long)
     }
 }
 

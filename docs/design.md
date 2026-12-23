@@ -93,7 +93,7 @@ The writer also wakes for the nearest of: next due job, next expiring lease, nex
 
 ## HTTP API
 
-JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. Codes: `invalid` 400, `unauthorized` 401, `not_found` 404, `conflict` 409, `lease_lost` 409, `too_large` 413, `overloaded` 503, `commit_unknown` 503. Ids are strings.
+JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. Codes: `invalid` 400, `unauthorized` 401, `not_found` 404, `conflict` 409, `lease_lost` 409, `too_large` 413, `overloaded` 503, `commit_unknown` 503. Ids are strings. Unknown query parameters are invalid, including on writes. JSON strings must contain paired UTF-16 surrogate escapes or none, including in nested payloads and object keys.
 
 | Route | Does |
 |---|---|
@@ -197,11 +197,11 @@ A queue with `push` needs no worker: the server claims its jobs and POSTs each t
 
 Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp`, and `webhook-signature: v1,<base64 HMAC-SHA256 of "id.timestamp.body">`. The secret is `whsec_` plus base64. The body is `{"id","queue","name","attempt","payload"}`.
 
-`http` URLs only, until Blood's TLS is audited. `https` needs `--allow-unaudited-tls`. Redirects are not followed. Private and loopback addresses are allowed, since the operator who holds the token sets the URL; link-local ones (cloud metadata) are refused after the name is resolved.
+`http` URLs only, until Blood's TLS is audited. `https` needs `--allow-unaudited-tls`. Redirects are not followed. Private and loopback addresses are allowed, since the operator who holds the token sets the URL; link-local ones (cloud metadata) are refused after the name is resolved, including IPv4-compatible, IPv4-mapped and well-known NAT64 representations. IPv6 literals are invalid in push URLs until the client can dial them.
 
 ## MCP
 
-`POST /mcp` (streamable HTTP, JSON replies, no sessions) and `systole mcp` (stdio, talks to a running server). Tools: `list_queues`, `list_jobs`, `get_job`, `enqueue_job`, `retry_job`, `cancel_job`, `pause_queue`, `resume_queue`, `send_signal`, `list_schedules`, `run_schedule`. Read tools carry `readOnlyHint`, `cancel_job` `destructiveHint`. Same auth as the API.
+`POST /mcp` (streamable HTTP, JSON replies, no sessions) and `systole mcp` (stdio, talks to a running server). Tools: `list_queues`, `list_jobs`, `get_job`, `enqueue_job`, `retry_job`, `cancel_job`, `pause_queue`, `resume_queue`, `send_signal`, `list_schedules`, `run_schedule`. Read tools carry `readOnlyHint`, `cancel_job` `destructiveHint`. Same auth as the API. JSON-RPC errors echo a readable string or number request id, otherwise the id is null.
 
 ## Command line
 

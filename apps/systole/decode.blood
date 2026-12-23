@@ -4,7 +4,31 @@ priv fn bad(expected: str) -> std.json.Bad {
     std.json.Bad { at: 0, expected: expected.clone(), found: .Other }
 }
 
+// Cursor accepts isolated UTF-16 surrogates and decodes them as U+FFFD.
+// Check escapes even in raw nested payloads before decoding any field names.
+priv fn check_pairs(src: [u8]) fails { std.json.Bad } {
+    let i: u64 = 0
+    while i < src.len() {
+        i = std.bytes.find_byte(src,i,src.len(),92)
+        if src.len() - i < 2 { break }
+        if src[i+1] != 117 || src.len() - i < 6 || (src[i+2] | 32) != 100 {
+            i += 2
+            continue
+        }
+        let digit = src[i+3] | 32
+        if digit >= 99 && digit <= 102 { fail bad("paired Unicode escapes") }
+        if digit == 56 || digit == 57 || digit == 97 || digit == 98 {
+            if src.len() - i < 12 || src[i+6] != 92 || src[i+7] != 117 ||
+                (src[i+8] | 32) != 100 || (src[i+9] | 32) < 99 || (src[i+9] | 32) > 102 {
+                fail bad("paired Unicode escapes")
+            }
+            i += 12
+        } else { i += 6 }
+    }
+}
+
 priv fn document(src: [u8]) -> std.json.Cursor fails { std.json.Bad } {
+    check_pairs(src)?
     let stream = std.json.Cursor.new(src)
     stream.skip_value()?
     if !stream.at_end() { fail bad("end of input") }

@@ -117,7 +117,14 @@ priv fn rpc_call(ch: std.sync.Channel<Request>, c: std.json.Cursor)
 
 priv fn rpc(ch: std.sync.Channel<Request>, bytes: [u8]) -> Answer needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     let c = document(bytes) ?? return rpc_error("null",-32700,"Parse error")
-    rpc_call(ch,c) ?? rpc_error("null",-32600,"Invalid request")
+    rpc_call(ch,c) catch {
+        std.json.Bad { .. } => {
+            let value = c.field("id") ?? return rpc_error("null",-32600,"Invalid request")
+            let kind = value.kind() ?? return rpc_error("null",-32600,"Invalid request")
+            let id = if kind is .Str | .Number { raw(value) ?? "null" } else { "null" }
+            rpc_error(id,-32600,"Invalid request")
+        },
+    }
 }
 
 test "MCP exposes eleven tools with annotations" {

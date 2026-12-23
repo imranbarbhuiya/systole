@@ -157,6 +157,9 @@ priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, 
             !authorized(token,port,req.header("Host") ?? "",req.header("Origin"),req.header("Authorization") ?? "") {
             return .Reply(response(error(401,"unauthorized","Invalid credentials or origin")))
         }
+        if meta.route_id != EVENTS && meta.route_id != JOBS && !req.query().is_empty() {
+            return .Reply(response(invalid("Unexpected query parameters")))
+        }
         if req.head().content_length > limit(meta.route_id) { return .Reply(response(too_large())) }
         if meta.body_plan is .Worker {
             if is_read(meta.route_id,req.method()) {

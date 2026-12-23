@@ -19,7 +19,7 @@ priv fn serve(config: Config, token: str, connections: u64)
     let signals = std.sys.Signals.open([.Int,.Term])?
     defer { signals.close() ?? () }
     if config.workers == 0 || config.workers > http.WorkerPool.max_workers() ||
-        config.workers + 5 > std.tasks.Tasks.carrier_limit() {
+        config.workers + 6 > std.tasks.Tasks.carrier_limit() {
         fail Stop { message: "Invalid worker count for this host" }
     }
     let mutations = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: CONNECTIONS + 512 })
@@ -28,6 +28,8 @@ priv fn serve(config: Config, token: str, connections: u64)
     defer queries.release()
     let writes = std.sync.Channel.new<Work>(512)
     defer { writes.close_drain { move x => cancel_work(move x) } }
+    let notices = std.sync.Channel.new<systole.core.Changes>(32)
+    defer notices.release()
     let wake = std.sync.Channel.new<bool>(512)
     defer wake.release()
     let reads = std.sync.Channel.new<Work>(64)
@@ -43,7 +45,10 @@ priv fn serve(config: Config, token: str, connections: u64)
     let host = std.sys.Ipv4Addr.from_bits(config.addr).text()
     std.sys.Stdio.eprintln("Listening on http://$host:$port")
     let ok = scope {
-        let writer_task = fork { writer(wake,ch,config.keep,handle) }
+        let publications = fork { publisher(notices,handle) }
+        let writer_task = fork {
+            provide { Outgoing(handle,notices) } { writer(wake,ch,config.keep,handle) }
+        }
         let r1 = fork { reader(reads,ch,handle) }
         let r2 = fork { reader(reads,ch,handle) }
         let workers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
@@ -74,6 +79,8 @@ priv fn serve(config: Config, token: str, connections: u64)
         r2.join_ok()
         ch.close()
         let committed = writer_task.join_ok()
+        notices.close()
+        publications.join_ok()
         clean && committed
     }
     if !ok { fail Stop { message: "Server stopped" } }
@@ -100,7 +107,7 @@ priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks,
     // on restart. Never point --data at a database supplied by a client.
     provide { sql.sqlite.Open(path, readers: 2, trusted: true) } {
         initialize()?
-        provide { SystemZones, http.SseHub.Memory(.{ max_pending_per_conn: 256, max_topics_per_conn: 256, max_topics: 65536 }) } {
+        provide { SystemZones, http.SseHub.Memory(.{ max_pending_per_conn: 256, max_topics_per_conn: 514, max_topics: 65536 }) } {
             serve(config,token,connections)?
         }
         if sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?.busy != 0 { fail Stop { message: "Checkpoint busy" } }

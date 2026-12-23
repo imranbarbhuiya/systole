@@ -1,5 +1,9 @@
 namespace systole.app
 
+priv layer IgnoreHints: Hints {
+    fn offer(move _changes: systole.core.Changes) {}
+}
+
 priv layer FailCommit: sql.Db needs { sql.Db } {
     fn commit(_id: u64) fails { sql.Error } { fail sql.Error.Transaction }
     ..
@@ -27,7 +31,7 @@ priv fn add_pending(ch: std.sync.Channel<Request>, move item: Request) {
 }
 
 test "a refusal leaves the other request committed and each gets its own answer" {
-    provide { std.sys.Host, sql.sqlite.Memory, SystemZones, http.SseHub.None } {
+    provide { std.sys.Host, sql.sqlite.Memory, SystemZones, IgnoreHints } {
         durable()?
         systole.core.migrate()?
         let wake = std.sync.Channel.new<bool>(1)
@@ -48,7 +52,7 @@ test "a refusal leaves the other request committed and each gets its own answer"
 }
 
 test "a failed commit withholds every reply and closes admission" {
-    provide { std.sys.Host, sql.sqlite.Memory, SystemZones, http.SseHub.None } {
+    provide { std.sys.Host, sql.sqlite.Memory, SystemZones, IgnoreHints } {
         durable()?
         systole.core.migrate()?
         let wake = std.sync.Channel.new<bool>(1)

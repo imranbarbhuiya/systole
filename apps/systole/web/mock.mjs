@@ -67,7 +67,10 @@ const shown = (j) => (j.state === 'ready' && j.run_at > now() ? 'scheduled' : j.
 
 function emit(event, data) {
   const text = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const s of streams) if (!s.only || s.only.has(data.queue)) s.res.write(text);
+  for (const s of streams) {
+    if (event === 'job' && !s.jobs) continue;
+    if (!s.only || s.only.has(data.queue)) s.res.write(text);
+  }
 }
 
 function move(j, state) {
@@ -79,6 +82,7 @@ function move(j, state) {
     j.finished_at = now();
     if (j.unique_key) uniques.delete(j.queue + '\n' + j.unique_key);
   }
+  if (state === 'cancelled') emit('cancelled', { id: String(j.id), queue: j.queue });
   emit('job', { id: String(j.id), queue: j.queue, state: shown(j) });
   if (state === 'ready' && j.run_at <= now() && !q.paused) emit('ready', { queue: j.queue });
 }
@@ -578,7 +582,7 @@ async function api(req, url) {
 
 function events(req, res, url) {
   const only = url.searchParams.get('queues');
-  const stream = { res, only: only ? new Set(only.split(',')) : null };
+  const stream = { res, jobs: url.searchParams.get('jobs') === 'true', only: only ? new Set(only.split(',')) : null };
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
   res.write(': connected\n\n');
   streams.add(stream);

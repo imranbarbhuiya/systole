@@ -6,10 +6,10 @@ import { EventParser } from "../src/events.ts";
 import { WebhookVerificationError, verifyWebhook } from "../src/index.ts";
 
 test("events parse the same however the chunks fall", () => {
-  const stream = ': hi\n\nevent: ready\r\ndata: {"queue":"mail"}\r\n\r\nevent: job\ndata: {"id":"1",\ndata: "state":"ready"}\n\ndata: broken\n\n';
+  const stream = ': hi\n\nevent: ready\r\ndata: {"queue":"mail"}\r\n\r\nevent: cancelled\ndata: {"id":"1",\ndata: "queue":"mail"}\n\ndata: broken\n\n';
   const expected = [
     { event: "ready", data: { queue: "mail" } },
-    { event: "job", data: { id: "1", state: "ready" } },
+    { event: "cancelled", data: { id: "1", queue: "mail" } },
   ];
   for (let size = 1; size <= stream.length; size++) {
     const parser = new EventParser();

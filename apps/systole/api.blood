@@ -131,24 +131,6 @@ priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, h
     }
 }
 
-priv fn events(conn: http.ConnId, req: http.Request) -> http.Outcome needs { http.SseHub } fails { std.json.Bad } {
-    let query = params(req)?
-    let topics: Vec<str> = []
-    if query.is_empty() { topics.push("") }
-    for pair in query {
-        if query.len() > 1 || pair.0 != "queues" { fail bad("queues=a,b") }
-        for q in pair.1.split(",") { topics.push(named(q.clone())?) }
-    }
-    topics.push("\n")
-    for q in topics {
-        if !http.SseHub.subscribe(conn,q) {
-            http.SseHub.unsubscribe_all(conn)
-            return .Reply(response(overloaded()))
-        }
-    }
-    .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000, write_timeout_ms: 30_000 } }
-}
-
 priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, max_streams: u64): http.Exchange needs { http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register(mut b)? }
 
@@ -174,8 +156,8 @@ priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, 
         if meta.route_id == HEALTH { return .Reply(response(Answer {})) }
         if meta.route_id == ROOT { return .Reply(dashboard()) }
         if meta.route_id == EVENTS {
-            if http.SseHub.subscriber_count("\n") >= max_streams { return .Reply(response(overloaded())) }
-            return events(meta.conn_id,req) ?? http.Outcome.Reply(response(invalid("Invalid queues")))
+            if http.SseHub.subscriber_count("streams") >= max_streams { return .Reply(response(overloaded())) }
+            return events(meta.conn_id,req) ?? http.Outcome.Reply(response(invalid("Invalid event filters")))
         }
         .Reply(response(missing()))
     }

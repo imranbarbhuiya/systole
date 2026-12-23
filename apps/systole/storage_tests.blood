@@ -37,7 +37,7 @@ test "compare file admission" {
 }
 
 test "the writer refuses a connection with default replacement settings" {
-    provide { std.sys.Host, SystemZones, http.SseHub.None } {
+    provide { std.sys.Host, SystemZones, IgnoreHints } {
         let dir = std.r#test.TempDir.with_prefix("flush")?
         defer { dir.close_quiet() }
         let path = dir.join("jobs.db")?

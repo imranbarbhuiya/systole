@@ -18,7 +18,7 @@ Before opening a writer, the server inspects an existing database through a read
 ```text
 HTTP reactor ── worker threads ── ops channel ──> writer (one thread, owns writes)
      │                 ^                              │ BEGIN, apply up to 512 ops, COMMIT + flush
-     │                 └───────── replies ────────────┘ then reply, then publish events
+     │                 └───────── replies ────────────┘ then reply, wake the reactor and queue hints
      └── SSE hub (idle workers and dashboards wait here, no thread each)
 readers (read-only SQLite connections) answer GETs
 ```
@@ -125,7 +125,7 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `POST /v1/jobs/{id}/signals/{name}` | Any JSON body. Saved even if the job isn't waiting yet; first one wins |
 | `GET /v1/queues`, `GET/PUT /v1/queues/{q}` | Stats; `{"paused"?,"max_active"?,"rate_limit"?: {"limit","per_ms"} or null, "push"?: {"url","secret"} or null}`. Reads never return the secret |
 | `GET /v1/schedules`, `PUT/DELETE /v1/schedules/{name}`, `POST /v1/schedules/{name}/run` | `{"cron" or "every_ms","timezone"?,"job":{..},"paused"?}` |
-| `GET /v1/events?queues=a,b` | SSE. `ready` `{"queue"}` when a queue has work; `job` `{"id","queue","state"}` on changes. Without `queues`, every queue |
+| `GET /v1/events?queues=a,b&jobs=true` | SSE. `ready` `{"queue"}` and `cancelled` `{"id","queue"}` by default. `jobs=true` adds `job` `{"id","queue","state"}` on changes. Without `queues`, every queue |
 | `GET /healthz`, `/readyz`, `/metrics` | Metrics in Prometheus text |
 | `GET /` | Dashboard, embedded in the program |
 | `POST /mcp` | MCP server for agents |
@@ -179,7 +179,7 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 
 `state` is `scheduled`, `ready`, `active`, `waiting`, `completed`, `failed` or `cancelled`. Filtering by `ready` includes scheduled jobs, `scheduled` gives only those.
 
-**Idle workers don't poll.** A worker opens one event stream, and claims when it sees `ready`, plus once every 15 s in case an event was dropped. Events are hints. The database is the truth.
+**Idle workers don't poll.** A worker opens one event stream, and claims when it sees `ready`, plus once every 15 s in case an event was dropped. Cancellation hints trigger a lease check. A separate task publishes changes, with at most one ready hint per queue per commit. If its bounded channel fills, the writer drops hints. The database is the truth.
 
 A queue gets a `ready` event whenever a claim that would have found nothing may now find a job: a job arrives or comes back, a delayed job comes due, a slot under `max_active` frees, the rate limit allows another claim, or the queue is resumed. The stream sends a comment every 15 s, so clients can tell a quiet server from a dead connection.
 

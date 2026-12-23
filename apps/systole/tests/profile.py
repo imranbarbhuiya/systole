@@ -2,7 +2,7 @@
 
 Run node apps/systole/tests/load.mjs dist/instrumented 1 with stderr redirected.
 Timings are nanoseconds. Group fields are count, begin, apply, next_wake, commit,
-then replies and event delivery. Sync time is included in commit time.
+then replies and enqueueing hints. Sync time is included in commit time.
 """
 import shutil
 import subprocess
@@ -44,10 +44,10 @@ priv layer ProbeFs: std.sys.Fs needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio 
 }
 """)
     writer = app / "writer.blood"
-    edit(writer, "needs { sql.Db, systole.core.Zones, http.SseHub } fails",
-         "needs { std.sys.Clock, std.sys.Stdio, sql.Db, systole.core.Zones, http.SseHub } fails")
-    edit(writer, "needs { sql.Db, systole.core.Zones, http.SseHub, std.sys.Clock } fails",
-         "needs { std.sys.Stdio, sql.Db, systole.core.Zones, http.SseHub, std.sys.Clock } fails")
+    edit(writer, "needs { sql.Db, systole.core.Zones, Hints } fails",
+         "needs { std.sys.Clock, std.sys.Stdio, sql.Db, systole.core.Zones, Hints } fails")
+    edit(writer, "needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails",
+         "needs { std.sys.Stdio, sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails")
     edit(writer, "let result = try sql.tx_write", """let count = ops.len()
     let begin = std.sys.Clock.now()
     let applying = begin

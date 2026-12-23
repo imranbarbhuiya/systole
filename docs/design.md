@@ -155,7 +155,7 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 | Step | `{"result"}` |
 | Heartbeat | `{"lease_until","cancelled"}` |
 | Complete, fail, wait, signal, cancel, retry | `{"state"}`, the job's state now |
-| Queues | `{"queues":[{"name","paused","max_active","rate_limit","push":{"url"},"counts":{"ready","active","waiting","completed","failed","cancelled"}}]}` |
+| Queues | One is the bare object. `{"queues":[{"name","paused","max_active","rate_limit","push":{"url"},"counts":{"ready","active","waiting","completed","failed","cancelled"}}]}` |
 | Schedules | `{"schedules":[{"name","cron","every_ms","timezone","job","paused","next_at","last_at","last_job"}]}` |
 | Everything else | `{"ok":true}` |
 
@@ -168,6 +168,15 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 ## Workflows
 
 A workflow is an ordinary job whose handler saves steps. On resume, `ctx.step(key, fn)` returns the saved result and does not run `fn` again. `ctx.sleep` and `ctx.waitForSignal` park the job, which holds no worker while it waits. A crash between a step's side effect and its save repeats that step, and the docs say so.
+
+A woken handler starts again from the top and learns what happened from the claim alone. The server does not record why it woke, so clients keep that in steps, under keys that start with `$` and are closed to users:
+
+| Key | Result | Saved |
+|---|---|---|
+| `$sleep:<key>`, `$wait:<signal>` | Deadline in Unix ms, server time | Before the first `wait` call |
+| `$timeout:<signal>` | `true` | When a claim made at or after the deadline has no such signal. From then on the wait counts as timed out, even if the signal comes later |
+
+A client that wakes early calls `wait` again for the time left. This needs three things from the server: `lease_until` in a claim is exactly the claim's time plus `lease_ms`, which tells the client the server's time. A `wait` for a signal that is already saved makes the job `ready` at once. A job whose `wait` ran out is never claimable before `timeout_ms` has passed.
 
 ## Schedules
 

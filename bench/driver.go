@@ -42,6 +42,7 @@ var ctx = context.Background()
 var pad string
 var mu sync.Mutex
 var seen = map[int]bool{}
+var corrupt int
 var latency []int64
 
 func check(err error) {
@@ -63,6 +64,21 @@ func handle(p payload) {
 	if o.Rate > 0 && p.ID >= o.Warm {
 		latency = append(latency, now-p.Sent)
 	}
+}
+
+// A server restarted after SIGKILL can return a damaged body. Count it instead
+// of stopping: its ID is unknown, so a confirmed job shows up as missing.
+func handleRaw(body []byte) {
+	var p payload
+	err := json.Unmarshal(body, &p)
+	if o.Recovery && (err != nil || p.Data != pad) {
+		mu.Lock()
+		defer mu.Unlock()
+		corrupt++
+		return
+	}
+	check(err)
+	handle(p)
 }
 
 type adapter struct {
@@ -149,9 +165,7 @@ func beanstalk(addr string) adapter {
 		work: consume(func(i int) {
 			id, body, err := clients[i].Reserve(time.Minute)
 			check(err)
-			var p payload
-			check(json.Unmarshal(body, &p))
-			handle(p)
+			handleRaw(body)
 			check(clients[i].Delete(id))
 		}),
 		count: func() int {
@@ -245,7 +259,7 @@ func main() {
 		start := time.Now()
 		a.work()
 		result["seconds"] = time.Since(start).Seconds()
-		if len(seen) != o.N || a.count() != 0 {
+		if len(seen)+corrupt != o.N || a.count() != 0 {
 			panic("incomplete drain")
 		}
 		result["verified"] = len(seen)
@@ -255,6 +269,7 @@ func main() {
 				ids = append(ids, id)
 			}
 			result["ids"] = ids
+			result["corrupt"] = corrupt
 		}
 		if o.Rate > 0 {
 			result["latency"] = latency

@@ -113,11 +113,12 @@ def crash(s, profile):
         raise ValueError("noncontiguous confirmation log")
     s.start()
     count = s.run("count")["count"]
-    ids = s.run("work", count, aux, recovery=True)["ids"] if count else []
-    if len(set(ids)) != count or set(ids) - set(range(len(received) + 1)):
+    work = s.run("work", count, aux, recovery=True) if count else {"ids": []}
+    ids, corrupt = work["ids"], work.get("corrupt", 0)
+    if len(set(ids)) + corrupt != count or set(ids) - set(range(len(received) + 1)):
         raise ValueError("unexpected recovered IDs")
     missing = sorted(set(received) - set(ids))
-    return dict(confirmed=len(received), missing=len(missing), lostIds=missing, recovered=sorted(ids))
+    return dict(confirmed=len(received), missing=len(missing), lostIds=missing, recovered=sorted(ids), corrupt=corrupt)
 
 
 def metadata():

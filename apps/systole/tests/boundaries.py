@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import select
 import shutil
@@ -150,6 +151,18 @@ class Boundaries(unittest.TestCase):
                     p.stderr.close()
                     self.assertTrue(original == db.read_bytes(), "Modified a foreign database")
                     self.assertFalse(Path(str(db) + "-wal").exists())
+
+    def test_analyzed(self):
+        with server(self.dir) as (port, _):
+            self.assertEqual(request(port, "POST", "/v1/jobs", {"queue": "q"})[0], 201)
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            db.execute("ANALYZE")
+        with self.assertRaises(RuntimeError) as refused, server(self.dir):
+            pass
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            db.executescript(re.search("'(DROP .*)'", str(refused.exception))[1])
+        with server(self.dir) as (port, _):
+            self.assertEqual(request(port, "POST", "/v1/jobs", {"queue": "q"})[0], 201)
 
     def test_invalid(self):
         with server(self.dir) as (port, _):

@@ -34,6 +34,10 @@ priv fn inspect_schema(path: str) needs { std.sys.Fs } fails { Stop } {
         let kind = row.vals[0].as_str() ?? fail foreign
         let name = row.vals[1].as_str() ?? fail foreign
         if kind == "table" && tables.contains(name) { continue }
+        // Blood's SQLite can't write to a file with these tables.
+        if name.starts_with("sqlite_stat") {
+            fail Stop { message: "This database has ANALYZE tables, which Systole can't open. Remove them with: sqlite3 $path 'DROP TABLE IF EXISTS sqlite_stat1; DROP TABLE IF EXISTS sqlite_stat4'" }
+        }
         if kind == "index" && indexes.contains(name) { continue }
         fail foreign
     }

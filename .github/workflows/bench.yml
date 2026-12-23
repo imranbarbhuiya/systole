@@ -1,0 +1,42 @@
+name: Queue benchmarks
+on:
+  workflow_dispatch:
+  push:
+    branches: [bench]
+    paths: ['bench/**']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    defaults:
+      run:
+        working-directory: bench
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: bench/go.mod
+          cache-dependency-path: bench/go.sum
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.19.0
+      - name: Build clients
+        run: |
+          npm ci --ignore-scripts
+          go build -mod=readonly -o driver .
+      - name: Run on a single host
+        run: python3 run.py ${{ github.event_name == 'workflow_dispatch' && '--official' || '' }}
+      - name: Summarize
+        if: always() && hashFiles('bench/out/host.json') != ''
+        run: python3 report.py | tee out/results.md >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: queue-results
+          path: bench/out/
+          if-no-files-found: error

@@ -163,6 +163,10 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 
 **Idle workers don't poll.** A worker opens one event stream, and claims when it sees `ready`, plus once every 15 s in case an event was dropped. Events are hints. The database is the truth.
 
+A queue gets a `ready` event whenever a claim that would have found nothing may now find a job: a job arrives or comes back, a delayed job comes due, a slot under `max_active` frees, the rate limit allows another claim, or the queue is resumed. The stream sends a comment every 15 s, so clients can tell a quiet server from a dead connection.
+
+**Cancelling a running job** ends its lease for everything except `heartbeat`, which answers `"cancelled": true` until the job is claimed again, retried or deleted. `complete` and `fail` answer `lease_lost`.
+
 **Limits.** `max_active` caps running jobs per queue (0 is no cap). `rate_limit` is GCRA over claims. Both are enforced inside the claim transaction.
 
 ## Workflows

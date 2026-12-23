@@ -272,14 +272,20 @@ pub enum Reply {
     Done,
 }
 
-/// A change to tell listeners about after the commit.
+/// A job that changed state.
 @derive(Eq, Show)
 pub struct Event {
     pub id: i64,
     pub queue: str,
     pub state: State,
-    /// Whether a worker could claim it now.
-    pub claimable: bool,
+}
+
+/// What to tell listeners about after the commit.
+@derive(Eq, Show)
+pub struct Changes {
+    pub jobs: Vec<Event>,
+    /// Queues that may have become claimable, each once.
+    pub ready: Vec<str>,
 }
 
 @derive(Copy, Eq, Show)

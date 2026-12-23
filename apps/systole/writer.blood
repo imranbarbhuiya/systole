@@ -113,7 +113,7 @@ priv fn publish(events: systole.core.Changes) needs { http.SseHub } {
 }
 
 // Keep every return channel outside the transaction so a failure can wake the whole group.
-priv fn commit_group(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, move first: Request, now: i64)
+priv fn commit_group(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, move first: Request, now: i64) -> Option<i64>
     needs { sql.Db, systole.core.Zones, http.SseHub } fails { sql.Error }
 {
     let answers = Vec.new_linear<Destination>()
@@ -142,7 +142,10 @@ priv fn commit_group(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>
                 if op is .PatchQueue { changed = true }
                 replies.push(group.apply(move op)?)
             }
-            group.finish()?
+            // See the final queue counters in this snapshot. Running these
+            // queries after commit would open a new read transaction per query.
+            let events = group.finish()?
+            (move events, systole.core.next_wake()?)
         }
     }
     if result is .Err(e) {
@@ -157,25 +160,28 @@ priv fn commit_group(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>
         }
         i += 1
     }
-    if result is .Ok(events) {
-        publish(events)
-        if changed || !events.ready.is_empty() { let _ = wake.try_send(changed) }
-    }
+    let (events, next) = result?
+    publish(events)
+    if changed || !events.ready.is_empty() { let _ = wake.try_send(changed) }
+    next
 }
 
-priv fn tick(wake: std.sync.Channel<bool>, now: i64, keep: systole.core.Retention) -> bool
+priv fn tick(wake: std.sync.Channel<bool>, now: i64, keep: systole.core.Retention) -> i64
     needs { sql.Db, systole.core.Zones, http.SseHub } fails { sql.Error }
 {
-    let (again, events) = sql.tx_write { tx =>
+    let (again, events, next) = sql.tx_write { tx =>
         provide { sql.InTx(tx.id()) } {
             let group = systole.core.Group.new(now)
             let more = group.tick(keep)?
-            (more, group.finish()?)
+            let events = group.finish()?
+            (more, move events, systole.core.next_wake()?)
         }
     }?
     publish(events)
     if !events.ready.is_empty() { let _ = wake.try_send(false) }
-    again
+    if again { return now }
+    let latest = now.checked_add(1000) ?? std.i64.MAX
+    std.num.min(latest, next ?? latest)
 }
 
 priv fn write_loop(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, keep: systole.core.Retention, handle: http.ServerHandle)
@@ -185,17 +191,15 @@ priv fn write_loop(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>,
     while !ch.is_closed() {
         let now = now_ms()
         if now >= deadline {
-            let more = tick(hints, now, keep)?
-            deadline = if more { now } else { now.checked_add(1000) ?? std.i64.MAX }
+            deadline = tick(hints, now, keep)?
             handle.wake()
         }
-        let wake = std.num.min(deadline, systole.core.next_wake()? ?? deadline)
-        let delay = std.num.clamp(wake.checked_sub(now_ms()) ?? 0, 0, 1000)
+        let delay = std.num.clamp(deadline.checked_sub(now_ms()) ?? 0, 0, 1000)
         match move ch.recv_timeout(delay.to_u64() * 1_000_000) {
             .Ok(first) => {
-                commit_group(hints, ch, move first, now_ms())?
+                let next = commit_group(hints, ch, move first, now_ms())?
                 handle.wake()
-                deadline = std.num.min(wake, deadline)
+                deadline = std.num.min(deadline, next ?? deadline)
             },
             .Err(.Timeout) => deadline = now_ms(),
             .Err(.Closed) => break,

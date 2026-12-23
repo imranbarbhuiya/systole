@@ -38,7 +38,7 @@ test "a refusal leaves the other request committed and each gets its own answer"
         let b = std.sync.Channel.new<systole.core.Reply>(1)
         defer b.release()
         add_pending(ch, pending(2, b))
-        commit_group(wake, ch, enqueue_for_test(a), 123)?
+        assert commit_group(wake, ch, enqueue_for_test(a), 123)?.is_none()
         assert a.try_recv() is .Ok(.Enqueued)
         assert systole.core.find_job(1)?.is_some()
         assert wake.try_recv() is .Ok(false)

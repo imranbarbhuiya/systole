@@ -26,7 +26,7 @@ async function run(connections, mode) {
       return JSON.parse(r.body);
     };
     if (mode === "claim+complete") {
-      for (let i = 0; i < 4; i++) await post("jobs/batch", { jobs: Array(1000).fill(job) });
+      for (let i = 0; i < Math.ceil(8 * seconds); i++) await post("jobs/batch", { jobs: Array(1000).fill(job) });
     }
     const sample = async () => {
       if (mode === "enqueue") {

@@ -1,0 +1,391 @@
+namespace systole.core
+
+/// What a change of state needs to know about a job.
+@derive(sql.Row)
+priv struct Held {
+    priv id: i64,
+    priv queue: str,
+    priv state: i64,
+    priv priority: i64,
+    priv attempt: i64,
+    priv max_attempts: i64,
+    priv claim_no: i64,
+    priv worker: str,
+    priv started_at: Option<i64>,
+    priv wake_at: Option<i64>,
+    priv backoff: i64,
+    priv backoff_base_ms: i64,
+    priv backoff_max_ms: i64,
+    priv unique_key: Option<str>,
+    priv unique_for: Option<i64>,
+    priv wait_for: Option<str>,
+    priv parts: i64,
+}
+
+priv const HELD: str = "id, queue, state, priority, attempt, max_attempts, claim_no, worker, started_at, wake_at, backoff, backoff_base_ms, backoff_max_ms, unique_key, unique_for, wait_for, parts"
+
+/// How many rows to ask for at once. bsqlite walks an index in order only for a `LIMIT` up to 256
+/// and one `ORDER BY` column; anything else reads every match first.
+priv const CHUNK: i64 = 256
+/// Payloads can be 1 MiB each, so claims read fewer at a time.
+priv const CLAIM_CHUNK: i64 = 64
+
+/// A queue's claim order in one number: priority first, then `run_at`. Ties go to the lower id.
+priv fn rank_of(priority: i64, run_at: i64) -> i64 { (100 - priority) * 8_796_093_022_208 + run_at }
+
+priv fn find_held(id: i64) -> Held needs { sql.Db } fails { sql.Error, Refusal } {
+    let found = sql"SELECT ${sql.frag(HELD)} FROM jobs WHERE id = $id".query_opt<Held>()?
+    let .Some(h) = found else { fail Refusal.NotFound }
+    h
+}
+
+/// The job, if the lease is still its current one.
+priv fn held_by(lease: Lease) -> Held needs { sql.Db } fails { sql.Error, Refusal } {
+    let h = find_held(lease.id)?
+    if h.state != ACTIVE || h.claim_no != lease.claim_no { fail Refusal.LeaseLost }
+    h
+}
+
+priv fn note(mut g: Group, id: i64, queue: str, state: State) {
+    g.changes.jobs.push(Event { id, queue: queue.clone(), state })
+}
+
+/// Moves the counters and tells listeners.
+priv fn moved(mut g: Group, h: Held, to: i64) needs { sql.Db } fails { sql.Error } {
+    let lane = open_lane(mut g, h.queue)?
+    count_move(mut g, lane, .Some(h.state), .Some(to))
+    note(mut g, h.id, h.queue, state_of(to)?)
+}
+
+priv fn enqueue(mut g: Group, jobs: Vec<NewJob>) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    if jobs.is_empty() || jobs.len() > MAX_BATCH { fail invalid("a batch must have 1 to 1000 jobs") }
+    let starts: Vec<i64> = Vec.with_capacity(jobs.len())
+    for j in jobs { starts.push(check_job(j, g.now_ms)?) }
+    let done: Vec<Enqueued> = Vec.with_capacity(jobs.len())
+    for i in 0..jobs.len() { done.push(insert_job(mut g, jobs[i], starts[i], .None)?) }
+    .Enqueued { jobs: done }
+}
+
+@derive(sql.Row, Copy)
+priv struct UniqueRow {
+    priv job_id: i64,
+    priv expires_at: Option<i64>,
+}
+
+/// The job that holds a unique key now.
+priv fn holder(queue: str, key: str, now: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT job_id, expires_at FROM uniques WHERE queue = $queue AND key = $key".query_opt<UniqueRow>()?
+    let .Some(u) = found else { return .None }
+    let expired = match u.expires_at { .Some(at) => at <= now, .None => false }
+    if expired { .None } else { .Some(u.job_id) }
+}
+
+/// Points a unique key at a job, over an expired holder if there is one.
+priv fn hold_unique(queue: str, key: str, id: i64, expires_at: Option<i64>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO uniques(queue, key, job_id, expires_at) VALUES($queue, $key, $id, $expires_at) ON CONFLICT(queue, key) DO UPDATE SET job_id = excluded.job_id, expires_at = excluded.expires_at".exec()?
+}
+
+@derive(sql.Row, Copy)
+priv struct IdRow { priv id: i64 }
+
+/// Stores a checked job, unless its unique key is taken.
+priv fn insert_job(mut g: Group, j: NewJob, run_at: i64, schedule: Option<str>) -> Enqueued needs { sql.Db } fails { sql.Error } {
+    let now = g.now_ms
+    let key: Option<str> = .None
+    let unique_for: Option<i64> = .None
+    if j.unique is .Some(u) {
+        if holder(j.queue, u.key, now)? is .Some(id) { return Enqueued { id, duplicate: true } }
+        key = .Some(u.key.clone())
+        unique_for = u.for_ms
+    }
+    let due = run_at <= now
+    let state = if due { READY } else { SCHEDULED }
+    let wake: Option<i64> = if due { .None } else { .Some(run_at) }
+    let rank = rank_of(j.priority, run_at)
+    let backoff: i64 = if j.backoff.kind is .Fixed { 0 } else { 1 }
+    let row = sql"INSERT INTO jobs(queue, name, state, rank, wake_at, priority, run_at, attempt, max_attempts, claim_no, worker, backoff, backoff_base_ms, backoff_max_ms, unique_key, unique_for, schedule, parts, created_at, progress, payload) VALUES(${j.queue}, ${j.name}, $state, $rank, $wake, ${j.priority}, $run_at, 0, ${j.max_attempts}, 0, '', $backoff, ${j.backoff.base_ms}, ${j.backoff.max_ms}, $key, $unique_for, $schedule, 0, $now, 0, ${j.payload}) RETURNING id".returning_one<IdRow>()?
+    if key is .Some(k) {
+        let expires: Option<i64> = match unique_for { .Some(ms) => .Some(later(now, ms)), .None => .None }
+        hold_unique(j.queue, k, row.id, expires)?
+    }
+    let lane = open_lane(mut g, j.queue)?
+    count_move(mut g, lane, .None, .Some(state))
+    note(mut g, row.id, j.queue, .Ready)
+    Enqueued { id: row.id, duplicate: false }
+}
+
+@derive(sql.Row)
+priv struct ReadyRow {
+    priv id: i64,
+    priv name: str,
+    priv attempt: i64,
+    priv max_attempts: i64,
+    priv claim_no: i64,
+    priv parts: i64,
+    priv payload: str,
+}
+
+priv fn claim(mut g: Group, queues: Vec<str>, limit: i64, worker: str, lease_ms: i64) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    if queues.is_empty() || queues.len() > MAX_CLAIM_QUEUES { fail invalid("a claim must name 1 to 100 queues") }
+    for q in queues { check_name("queue", q)? }
+    check_range("limit", limit, 1, MAX_BATCH.to_i64())?
+    check_optional_name("worker", worker)?
+    check_range("lease_ms", lease_ms, MIN_LEASE_MS, MAX_LEASE_MS)?
+    if !g.promoted { let _ = promote(mut g)? }
+    let jobs: Vec<Claimed> = []
+    let bytes: u64 = 0
+    for q in queues {
+        let .Some(lane) = find_lane(mut g, q)? else { continue }
+        while bytes < MAX_CLAIM_BYTES {
+            let want = std.num.min(limit - jobs.len().to_i64(), std.num.min(lane_room(g.lanes[lane], g.now_ms), CLAIM_CHUNK))
+            if want <= 0 { break }
+            let rows = sql"SELECT id, name, attempt, max_attempts, claim_no, parts, payload FROM jobs WHERE queue = $q AND state = 0 ORDER BY rank LIMIT $want".query_as<ReadyRow>()?
+            if rows.is_empty() { fail .Internal }
+            charge_rate(mut g.lanes[lane], rows.len().to_i64(), g.now_ms)
+            for r in move rows {
+                bytes += r.payload.len()
+                jobs.push(start_job(mut g, lane, q, move r, worker, lease_ms)?)
+            }
+        }
+    }
+    .Claimed { jobs }
+}
+
+priv fn start_job(mut g: Group, lane: u64, queue: str, move r: ReadyRow, worker: str, lease_ms: i64) -> Claimed needs { sql.Db } fails { sql.Error } {
+    let now = g.now_ms
+    let lease_until = now + lease_ms
+    let id = r.id
+    let _ = sql"UPDATE jobs SET state = 1, rank = $id, wake_at = $lease_until, attempt = attempt + 1, claim_no = claim_no + 1, worker = $worker, started_at = $now WHERE id = $id".exec()?
+    count_move(mut g, lane, .Some(READY), .Some(ACTIVE))
+    note(mut g, id, queue, .Active)
+    Claimed {
+        lease: Lease { id, claim_no: r.claim_no + 1 },
+        queue: queue.clone(),
+        name: r.name,
+        payload: r.payload,
+        attempt: r.attempt + 1,
+        max_attempts: r.max_attempts,
+        lease_until,
+        steps: if r.parts > 0 { find_steps(id)? } else { [] },
+        signals: if r.parts > 0 { find_signals(id)? } else { [] },
+    }
+}
+
+@derive(sql.Row)
+priv struct DoneRow {
+    priv queue: str,
+    priv unique_key: Option<str>,
+    priv unique_for: Option<i64>,
+}
+
+priv fn complete(mut g: Group, items: Vec<Completion>) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    if items.is_empty() || items.len() > MAX_BATCH { fail invalid("a batch must have 1 to 1000 jobs") }
+    let refusals: Vec<Option<Refusal>> = Vec.with_capacity(items.len())
+    for item in items {
+        let why = try { complete_one(mut g, item)?; Option<Refusal>.None } catch {
+            Refusal.NotFound => .Some(Refusal.NotFound),
+            Refusal.LeaseLost => .Some(Refusal.LeaseLost),
+            Refusal.Conflict { message } => .Some(Refusal.Conflict { message }),
+            Refusal.Invalid { message } => .Some(Refusal.Invalid { message }),
+            _ => ?,
+        }
+        refusals.push(why)
+    }
+    .Completed { refusals }
+}
+
+/// Checks the lease and completes the job in one statement, because this is the hot path.
+priv fn complete_one(mut g: Group, item: Completion) needs { sql.Db } fails { sql.Error, Refusal } {
+    if item.result is .Some(r) { check_text("result", r)? }
+    let id = item.lease.id
+    let done = sql"UPDATE jobs SET state = 3, rank = $id, wake_at = ${g.now_ms}, error = NULL, result = ${item.result} WHERE id = $id AND state = 1 AND claim_no = ${item.lease.claim_no} RETURNING queue, unique_key, unique_for".returning_opt<DoneRow>()?
+    let .Some(d) = done else {
+        let _ = held_by(item.lease)?
+        fail sql.Error.Internal
+    }
+    free_unique(d.queue, d.unique_key, d.unique_for, id)?
+    let lane = open_lane(mut g, d.queue)?
+    count_move(mut g, lane, .Some(ACTIVE), .Some(COMPLETED))
+    note(mut g, id, d.queue, .Completed)
+}
+
+/// A key without a time window blocks duplicates only until its job finishes.
+priv fn free_unique(queue: str, key: Option<str>, window: Option<i64>, id: i64) needs { sql.Db } fails { sql.Error } {
+    if key is .Some(k) && window is .None {
+        let _ = sql"DELETE FROM uniques WHERE queue = $queue AND key = $k AND job_id = $id".exec()?
+    }
+}
+
+/// Ends a job as failed or cancelled.
+priv fn end_job(mut g: Group, h: Held, to: i64) needs { sql.Db } fails { sql.Error } {
+    // An older lease can't tell a cancelled run from one that had ended before, so end it here.
+    let claim_no = if h.state == ACTIVE { h.claim_no } else { h.claim_no + 1 }
+    let _ = sql"UPDATE jobs SET state = $to, rank = ${h.id}, wake_at = ${g.now_ms}, claim_no = $claim_no, wait_for = NULL WHERE id = ${h.id}".exec()?
+    free_unique(h.queue, h.unique_key, h.unique_for, h.id)?
+    moved(mut g, h, to)?
+}
+
+/// Makes a job claimable from `run_at` on, with `attempt` attempts behind it.
+priv fn release_job(mut g: Group, h: Held, run_at: i64, attempt: i64) needs { sql.Db } fails { sql.Error } {
+    let due = run_at <= g.now_ms
+    let state = if due { READY } else { SCHEDULED }
+    let wake: Option<i64> = if due { .None } else { .Some(run_at) }
+    let _ = sql"UPDATE jobs SET state = $state, rank = ${rank_of(h.priority, run_at)}, wake_at = $wake, run_at = $run_at, attempt = $attempt, worker = '', wait_for = NULL WHERE id = ${h.id}".exec()?
+    moved(mut g, h, state)?
+}
+
+priv fn fail_job(mut g: Group, lease: Lease, error: str, retry: Retry) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    if retry is .After(ms) { check_range("retry_in_ms", ms, 0, MAX_DELAY_MS)? }
+    let h = held_by(lease)?
+    .Moved { state: end_attempt(mut g, h, cut_error(error), retry)? }
+}
+
+/// Records a failed attempt, then retries the job or gives up on it.
+priv fn end_attempt(mut g: Group, h: Held, error: str, retry: Retry) -> State needs { sql.Db } fails { sql.Error } {
+    let now = g.now_ms
+    let _ = sql"INSERT INTO attempts(job_id, claim_no, attempt, worker, started_at, ended_at, error) VALUES(${h.id}, ${h.claim_no}, ${h.attempt}, ${h.worker}, ${h.started_at ?? now}, $now, $error)".exec()?
+    let _ = sql"UPDATE jobs SET error = $error WHERE id = ${h.id}".exec()?
+    if retry is .Never || h.attempt >= h.max_attempts {
+        end_job(mut g, h, FAILED)?
+        return .Failed
+    }
+    let delay = if retry is .After(ms) { ms } else { backoff_delay(h) }
+    release_job(mut g, h, later(now, delay), h.attempt)?
+    .Ready
+}
+
+/// The job's own backoff, spread by up to 10% either way so that jobs which failed together don't
+/// all come back together.
+priv fn backoff_delay(h: Held) -> i64 {
+    let delay = h.backoff_base_ms
+    if h.backoff != 0 {
+        let doublings = std.num.clamp(h.attempt - 1, 0, 62)
+        let one: i64 = 1
+        delay = std.num.min(std.i64.saturating_mul(delay, one << doublings), h.backoff_max_ms)
+    }
+    let spread = (std.hash.wyhash("${h.id}.${h.attempt}", 0) % 2_001).to_i64()
+    std.num.min(delay * (9_000 + spread) / 10_000, MAX_DELAY_MS)
+}
+
+priv fn heartbeat(mut g: Group, lease: Lease, lease_ms: i64, progress: Option<i64>) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    check_range("lease_ms", lease_ms, MIN_LEASE_MS, MAX_LEASE_MS)?
+    if progress is .Some(p) { check_range("progress", p, 0, 100)? }
+    let h = find_held(lease.id)?
+    if h.claim_no != lease.claim_no { fail Refusal.LeaseLost }
+    if h.state == CANCELLED { return .Extended { lease_until: h.wake_at ?? g.now_ms, cancelled: true } }
+    if h.state != ACTIVE { fail Refusal.LeaseLost }
+    let lease_until = g.now_ms + lease_ms
+    let _ = sql"UPDATE jobs SET wake_at = $lease_until, progress = coalesce($progress, progress) WHERE id = ${h.id}".exec()?
+    .Extended { lease_until, cancelled: false }
+}
+
+priv fn check_parts(h: Held) fails { Refusal } {
+    if h.parts >= MAX_PARTS { fail Refusal.Conflict { message: "the job already has 10000 steps and signals" } }
+}
+
+priv fn save_step(mut g: Group, lease: Lease, key: str, result: str) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    check_name("step key", key)?
+    check_text("result", result)?
+    let h = held_by(lease)?
+    let saved = sql"SELECT result FROM steps WHERE job_id = ${h.id} AND key = $key".scalar_opt<str>()?
+    if saved is .Some(old) { return .Step { result: old } }
+    check_parts(h)?
+    let _ = sql"INSERT INTO steps(job_id, key, result, at) VALUES(${h.id}, $key, $result, ${g.now_ms})".exec()?
+    let _ = sql"UPDATE jobs SET parts = parts + 1 WHERE id = ${h.id}".exec()?
+    .Step { result: result.clone() }
+}
+
+priv fn has_signal(id: i64, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT job_id FROM signals WHERE job_id = $id AND name = $name".scalar_opt<i64>()? is .Some(_)
+}
+
+priv fn wait(mut g: Group, lease: Lease, signal: Option<str>, timeout_ms: i64) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    if signal is .Some(s) { check_name("signal", s)? }
+    check_range("timeout_ms", timeout_ms, 0, MAX_DELAY_MS)?
+    let h = held_by(lease)?
+    // Waiting is not a failed run, so it gives the attempt back.
+    let attempt = std.num.max(h.attempt - 1, 0)
+    let here = if signal is .Some(s) { has_signal(h.id, s)? } else { false }
+    let until = later(g.now_ms, timeout_ms)
+    if here || until <= g.now_ms {
+        release_job(mut g, h, g.now_ms, attempt)?
+        return .Moved { state: .Ready }
+    }
+    let _ = sql"UPDATE jobs SET state = 2, rank = ${h.id}, wake_at = $until, run_at = $until, attempt = $attempt, worker = '', wait_for = $signal WHERE id = ${h.id}".exec()?
+    moved(mut g, h, WAITING)?
+    .Moved { state: .Waiting }
+}
+
+priv fn send_signal(mut g: Group, id: i64, name: str, payload: str) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    check_name("signal", name)?
+    check_text("signal payload", payload)?
+    let h = find_held(id)?
+    if is_finished(h.state) { fail Refusal.Conflict { message: "the job has already finished" } }
+    if has_signal(id, name)? { return .Moved { state: state_of(h.state)? } }
+    check_parts(h)?
+    let _ = sql"INSERT INTO signals(job_id, name, payload, at) VALUES($id, $name, $payload, ${g.now_ms})".exec()?
+    let _ = sql"UPDATE jobs SET parts = parts + 1 WHERE id = $id".exec()?
+    if h.state == WAITING && h.wait_for is .Some(want) && want == name {
+        release_job(mut g, h, g.now_ms, h.attempt)?
+        return .Moved { state: .Ready }
+    }
+    .Moved { state: state_of(h.state)? }
+}
+
+priv fn is_finished(state: i64) -> bool { state == COMPLETED || state == FAILED || state == CANCELLED }
+
+priv fn cancel(mut g: Group, id: i64) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    let h = find_held(id)?
+    if is_finished(h.state) { fail Refusal.Conflict { message: "the job has already finished" } }
+    end_job(mut g, h, CANCELLED)?
+    .Moved { state: .Cancelled }
+}
+
+/// Runs a finished job again with all its attempts back. A failed or cancelled workflow goes on
+/// from its saved steps. A completed one starts over, because its steps would leave nothing to do.
+priv fn retry_job(mut g: Group, id: i64) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    let h = find_held(id)?
+    if !is_finished(h.state) { fail Refusal.Conflict { message: "only a completed, failed or cancelled job can be retried" } }
+    if h.unique_key is .Some(key) && h.unique_for is .None {
+        if holder(h.queue, key, g.now_ms)? is .Some(other) {
+            fail Refusal.Conflict { message: "job $other now holds the unique key" }
+        }
+        hold_unique(h.queue, key, id, .None)?
+    }
+    if h.state == COMPLETED && h.parts > 0 { drop_parts(id)? }
+    let parts = if h.state == COMPLETED { 0 } else { h.parts }
+    let _ = sql"UPDATE jobs SET parts = $parts, progress = 0, error = NULL, result = NULL WHERE id = $id".exec()?
+    release_job(mut g, h, g.now_ms, 0)?
+    .Moved { state: .Ready }
+}
+
+priv fn drop_parts(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM steps WHERE job_id = $id".exec()?
+    let _ = sql"DELETE FROM signals WHERE job_id = $id".exec()?
+}
+
+priv fn patch_queue(mut g: Group, name: str, patch: QueuePatch) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    check_name("queue", name)?
+    if patch.max_active is .Set(n) { check_range("max_active", n, 0, 1_000_000)? }
+    if patch.rate is .Set(rate) && rate is .Some(r) {
+        check_range("rate_limit limit", r.limit, 1, MAX_RATE)?
+        check_range("rate_limit per_ms", r.per_ms, 1, MAX_RATE_PER_MS)?
+    }
+    if patch.push is .Set(push) && push is .Some(p) { check_push(p)? }
+    let lane = open_lane(mut g, name)?
+    let had_room = lane_room(g.lanes[lane], g.now_ms) > 0
+    if patch.paused is .Set(to) { g.lanes[lane].paused = to }
+    if patch.max_active is .Set(to) { g.lanes[lane].max_active = to }
+    if patch.rate is .Set(to) && to != g.lanes[lane].rate {
+        g.lanes[lane].rate = to
+        g.lanes[lane].tat = 0
+    }
+    g.lanes[lane].changed = true
+    if !had_room { g.lanes[lane].nudged = true }
+    if patch.push is .Set(push) {
+        let url: Option<str> = match push { .Some(p) => .Some(p.url.clone()), .None => .None }
+        let secret: Option<str> = match push { .Some(p) => .Some(p.secret.clone()), .None => .None }
+        let _ = sql"UPDATE queues SET push_url = $url, push_secret = $secret WHERE name = $name".exec()?
+    }
+    .Done
+}

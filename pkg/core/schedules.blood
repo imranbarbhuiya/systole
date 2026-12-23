@@ -1,0 +1,161 @@
+namespace systole.core
+
+priv const MIN_EVERY_MS: i64 = 1_000
+/// How long to wait for a time zone that can't be loaded any more.
+priv const ZONE_RETRY_MS: i64 = 60_000
+
+@derive(sql.Row)
+priv struct ScheduleRow {
+    priv id: i64,
+    priv name: str,
+    priv cron: Option<str>,
+    priv every_ms: Option<i64>,
+    priv timezone: str,
+    priv paused: bool,
+    priv next_at: i64,
+    priv last_at: Option<i64>,
+    priv last_job: Option<i64>,
+    priv queue: str,
+    priv job_name: str,
+    priv priority: i64,
+    priv delay_ms: i64,
+    priv max_attempts: i64,
+    priv backoff: i64,
+    priv backoff_base_ms: i64,
+    priv backoff_max_ms: i64,
+    priv unique_key: Option<str>,
+    priv unique_for: Option<i64>,
+    priv payload: str,
+}
+
+priv const SCHEDULE: str = "id, name, cron, every_ms, timezone, paused, next_at, last_at, last_job, queue, job_name, priority, delay_ms, max_attempts, backoff, backoff_base_ms, backoff_max_ms, unique_key, unique_for, payload"
+
+priv fn backoff_of(kind: i64, base_ms: i64, max_ms: i64) -> Backoff {
+    Backoff { kind: if kind == 0 { .Fixed } else { .Exponential }, base_ms, max_ms }
+}
+
+priv fn schedule_of(r: ScheduleRow) -> Schedule {
+    let timing: Timing = match r.cron {
+        .Some(expr) => .Cron { expr: expr.clone(), timezone: r.timezone.clone() },
+        .None => .Every { ms: r.every_ms ?? MIN_EVERY_MS },
+    }
+    let unique: Option<Unique> = match r.unique_key {
+        .Some(key) => .Some(Unique { key: key.clone(), for_ms: r.unique_for }),
+        .None => .None,
+    }
+    Schedule {
+        name: r.name.clone(),
+        timing,
+        job: NewJob {
+            queue: r.queue.clone(),
+            name: r.job_name.clone(),
+            payload: r.payload.clone(),
+            priority: r.priority,
+            start: if r.delay_ms == 0 { .Now } else { .After { delay_ms: r.delay_ms } },
+            max_attempts: r.max_attempts,
+            backoff: backoff_of(r.backoff, r.backoff_base_ms, r.backoff_max_ms),
+            unique,
+        },
+        paused: r.paused,
+        next_at: r.next_at,
+        last_at: r.last_at,
+        last_job: r.last_job,
+    }
+}
+
+/// The first run after `now`. `prev` is the run before it, which intervals count from.
+priv fn next_run(timing: Timing, prev: i64, now: i64) -> i64 needs { Zones } fails { Refusal } {
+    match timing {
+        .Every { ms } => {
+            check_range("every_ms", ms, MIN_EVERY_MS, MAX_DELAY_MS)?
+            let missed = std.num.max(now - prev, 0) / ms
+            std.num.min(prev + (missed + 1) * ms, MAX_TIME_MS)
+        },
+        .Cron { expr, timezone } => {
+            check_name("timezone", timezone)?
+            let cron = try { schedule.CronSchedule.parse(expr)? } catch {
+                schedule.CronError { kind, at } => fail invalid("bad cron expression at byte $at: $kind"),
+            }
+            let .Some(zone) = Zones.load(timezone) else { fail invalid("unknown timezone $timezone") }
+            let next = cron.next_after_with_offset(
+                now * 1_000_000,
+                { ns => zone.offset_at(std.i64.div_floor(ns, 1_000_000_000)).offset_secs },
+                .ShiftForward,
+                .First,
+            )
+            let .Some(ns) = next else { fail invalid("the cron expression never runs again") }
+            std.num.min(ns / 1_000_000, MAX_TIME_MS)
+        },
+    }
+}
+
+priv fn find_schedule(name: str) -> Option<ScheduleRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(SCHEDULE)} FROM schedules WHERE name = $name".query_opt<ScheduleRow>()?
+}
+
+/// Creates or replaces a schedule. An unchanged timing keeps its place, so saving the same
+/// schedule at every deploy doesn't put off its next run.
+priv fn put_schedule(mut g: Group, s: NewSchedule) -> Reply needs { sql.Db, Zones } fails { sql.Error, Refusal } {
+    check_name("schedule", s.name)?
+    if s.job.start is .At(_) { fail invalid("a schedule's job can't have run_at") }
+    let _ = check_job(s.job, g.now_ms)?
+    let next_at = next_run(s.timing, g.now_ms, g.now_ms)?
+    let old = find_schedule(s.name)?
+    if old is .Some(r) {
+        let was = schedule_of(r)
+        if was.timing == s.timing && was.paused == s.paused { next_at = was.next_at }
+    }
+    let j = s.job
+    let cron: Option<str> = match s.timing { .Cron { expr, .. } => .Some(expr.clone()), .Every { .. } => .None }
+    let every: Option<i64> = match s.timing { .Every { ms } => .Some(ms), .Cron { .. } => .None }
+    let timezone: str = match s.timing { .Cron { timezone, .. } => timezone.clone(), .Every { .. } => "UTC" }
+    let delay: i64 = if j.start is .After(ms) { ms } else { 0 }
+    let backoff: i64 = if j.backoff.kind is .Fixed { 0 } else { 1 }
+    let key: Option<str> = match j.unique { .Some(u) => .Some(u.key.clone()), .None => .None }
+    let unique_for: Option<i64> = match j.unique { .Some(u) => u.for_ms, .None => .None }
+    if old is .Some(r) {
+        let _ = sql"UPDATE schedules SET cron = $cron, every_ms = $every, timezone = $timezone, paused = ${s.paused}, next_at = $next_at, queue = ${j.queue}, job_name = ${j.name}, priority = ${j.priority}, delay_ms = $delay, max_attempts = ${j.max_attempts}, backoff = $backoff, backoff_base_ms = ${j.backoff.base_ms}, backoff_max_ms = ${j.backoff.max_ms}, unique_key = $key, unique_for = $unique_for, payload = ${j.payload} WHERE id = ${r.id}".exec()?
+    } else {
+        let _ = sql"INSERT INTO schedules(name, cron, every_ms, timezone, paused, next_at, queue, job_name, priority, delay_ms, max_attempts, backoff, backoff_base_ms, backoff_max_ms, unique_key, unique_for, payload) VALUES(${s.name}, $cron, $every, $timezone, ${s.paused}, $next_at, ${j.queue}, ${j.name}, ${j.priority}, $delay, ${j.max_attempts}, $backoff, ${j.backoff.base_ms}, ${j.backoff.max_ms}, $key, $unique_for, ${j.payload})".exec()?
+    }
+    .Done
+}
+
+priv fn delete_schedule(name: str) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    if sql"DELETE FROM schedules WHERE name = $name".exec()? == 0 { fail Refusal.NotFound }
+    .Done
+}
+
+/// Runs a schedule once now, paused or not. Its own times stay as they were.
+priv fn run_schedule(mut g: Group, name: str) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    let .Some(r) = find_schedule(name)? else { fail Refusal.NotFound }
+    .Enqueued { jobs: [fire(mut g, r, r.next_at)?] }
+}
+
+priv fn fire(mut g: Group, r: ScheduleRow, next_at: i64) -> Enqueued needs { sql.Db } fails { sql.Error } {
+    let made = insert_job(mut g, schedule_of(r).job, later(g.now_ms, r.delay_ms), .Some(r.name.clone()))?
+    let _ = sql"UPDATE schedules SET next_at = $next_at, last_at = ${g.now_ms}, last_job = ${made.id} WHERE id = ${r.id}".exec()?
+    made
+}
+
+/// Runs each due schedule once, however many of its times have passed.
+priv fn run_due_schedules(mut g: Group) -> bool needs { sql.Db, Zones } fails { sql.Error } {
+    let now = g.now_ms
+    for _round in 0..TICK_ROWS / CHUNK {
+        let due = sql"SELECT ${sql.frag(SCHEDULE)} FROM schedules WHERE paused = 0 AND next_at <= $now ORDER BY next_at LIMIT $CHUNK".query_as<ScheduleRow>()?
+        for r in due {
+            match (try next_run(schedule_of(r).timing, r.next_at, now)) {
+                .Ok(at) => { let _ = fire(mut g, r, at)? },
+                // The zone is gone from the system. Try again soon instead of guessing the time.
+                .Err(_) => { let _ = sql"UPDATE schedules SET next_at = ${now + ZONE_RETRY_MS} WHERE id = ${r.id}".exec()? },
+            }
+        }
+        if due.len().to_i64() < CHUNK { return false }
+    }
+    sql"SELECT next_at FROM schedules WHERE paused = 0 ORDER BY next_at LIMIT 1".scalar_opt<i64>()? is .Some(at) && at <= now
+}
+
+pub fn list_schedules() -> Vec<Schedule> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT ${sql.frag(SCHEDULE)} FROM schedules ORDER BY name".query_as<ScheduleRow>()?
+    [schedule_of(r) for r in rows]
+}

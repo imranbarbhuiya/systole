@@ -1,0 +1,11 @@
+/// Types, schema and every state change of the job server, over any `sql.Db`. No clock, sockets,
+/// threads or randomness.
+Package {
+    name: "systole.core"
+    deps: [
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+    test_deps: [Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+}

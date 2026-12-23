@@ -1,0 +1,289 @@
+/// The types that the storage core and the server share. `docs/design.md` says what they mean.
+namespace systole.core
+
+/// Stored as its index, so the order is part of the file format.
+@derive(Copy, Eq, Show)
+pub enum State {
+    Ready,
+    Active,
+    Waiting,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackoffKind {
+    Fixed,
+    Exponential,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Backoff {
+    pub kind: BackoffKind = .Exponential,
+    pub base_ms: i64 = 1_000,
+    pub max_ms: i64 = 3_600_000,
+}
+
+/// When a job may first run.
+@derive(Copy, Eq, Show)
+pub enum Start {
+    Now,
+    After { delay_ms: i64 },
+    At { unix_ms: i64 },
+}
+
+@derive(Eq, Show)
+pub struct Unique {
+    pub key: str,
+    /// `.None` blocks duplicates until the job finishes.
+    pub for_ms: Option<i64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct NewJob {
+    pub queue: str,
+    pub name: str = "",
+    /// JSON text, already checked by the caller.
+    pub payload: str = "null",
+    pub priority: i64 = 0,
+    pub start: Start = .Now,
+    pub max_attempts: i64 = 5,
+    pub backoff: Backoff = .{},
+    pub unique: Option<Unique> = .None,
+}
+
+/// Proof that a worker holds the current claim. Its text form is `"<id>.<claim_no>"`.
+@derive(Copy, Eq, Show)
+pub struct Lease {
+    pub id: i64,
+    pub claim_no: i64,
+}
+
+@derive(Eq, Show)
+pub struct Job {
+    pub id: i64,
+    pub queue: str,
+    pub name: str,
+    pub state: State,
+    pub priority: i64,
+    pub run_at: i64,
+    pub attempt: i64,
+    pub max_attempts: i64,
+    pub claim_no: i64,
+    pub lease_until: i64,
+    pub worker: str,
+    pub backoff: Backoff,
+    pub unique_key: Option<str>,
+    pub schedule: Option<str>,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub progress: i64,
+    pub error: Option<str>,
+    pub result: Option<str>,
+    pub payload: str,
+}
+
+/// What a worker needs to run one job.
+@derive(Eq, Show)
+pub struct Claimed {
+    pub lease: Lease,
+    pub queue: str,
+    pub name: str,
+    pub payload: str,
+    pub attempt: i64,
+    pub max_attempts: i64,
+    pub lease_until: i64,
+    pub steps: Vec<StepResult>,
+    pub signals: Vec<Signal>,
+}
+
+@derive(Eq, Show)
+pub struct StepResult {
+    pub key: str,
+    pub result: str,
+}
+
+@derive(Eq, Show)
+pub struct Signal {
+    pub name: str,
+    pub payload: str,
+}
+
+@derive(Eq, Show)
+pub struct Attempt {
+    pub attempt: i64,
+    pub worker: str,
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub error: str,
+}
+
+@derive(Eq, Show)
+pub struct JobDetail {
+    pub job: Job,
+    pub attempts: Vec<Attempt>,
+    pub steps: Vec<StepResult>,
+    pub signals: Vec<Signal>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Counts {
+    pub ready: i64 = 0,
+    pub active: i64 = 0,
+    pub waiting: i64 = 0,
+    pub completed: i64 = 0,
+    pub failed: i64 = 0,
+    pub cancelled: i64 = 0,
+}
+
+/// At most `limit` claims per `per_ms`.
+@derive(Copy, Eq, Show)
+pub struct RateLimit {
+    pub limit: i64,
+    pub per_ms: i64,
+}
+
+/// Where the server delivers a queue's jobs itself, instead of waiting for workers to claim them.
+@derive(Eq, Show)
+pub struct Push {
+    pub url: str,
+    pub secret: str,
+}
+
+@derive(Eq, Show)
+pub struct Queue {
+    pub name: str,
+    pub paused: bool,
+    /// `0` is no cap.
+    pub max_active: i64,
+    pub rate: Option<RateLimit>,
+    pub push: Option<Push>,
+    pub counts: Counts,
+}
+
+/// A field that is left alone, or set to a new value.
+@derive(Eq, Show)
+pub enum Change<T> {
+    Keep,
+    Set { to: T },
+}
+
+@derive(Eq, Show)
+pub struct QueuePatch {
+    pub paused: Change<bool> = .Keep,
+    pub max_active: Change<i64> = .Keep,
+    pub rate: Change<Option<RateLimit>> = .Keep,
+    pub push: Change<Option<Push>> = .Keep,
+}
+
+@derive(Eq, Show)
+pub enum Timing {
+    Cron { expr: str, timezone: str },
+    Every { ms: i64 },
+}
+
+@derive(Eq, Show)
+pub struct NewSchedule {
+    pub name: str,
+    pub timing: Timing,
+    /// The job that each run enqueues.
+    pub job: NewJob,
+    pub paused: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct Schedule {
+    pub name: str,
+    pub timing: Timing,
+    pub job: NewJob,
+    pub paused: bool,
+    pub next_at: i64,
+    pub last_at: Option<i64>,
+    pub last_job: Option<i64>,
+}
+
+/// One requested write. The writer applies many of them in one transaction.
+pub enum Op {
+    Enqueue { jobs: Vec<NewJob> },
+    Claim { queues: Vec<str>, limit: i64, worker: str, lease_ms: i64 },
+    Complete { items: Vec<Completion> },
+    Fail { lease: Lease, error: str, retry: Retry },
+    Heartbeat { lease: Lease, lease_ms: i64, progress: Option<i64> },
+    SaveStep { lease: Lease, key: str, result: str },
+    /// `.None` for `signal` is a plain sleep, which `timeout_ms` ends.
+    Wait { lease: Lease, signal: Option<str>, timeout_ms: i64 },
+    SendSignal { id: i64, name: str, payload: str },
+    Cancel { id: i64 },
+    Retry { id: i64 },
+    PatchQueue { name: str, patch: QueuePatch },
+    PutSchedule { schedule: NewSchedule },
+    DeleteSchedule { name: str },
+    RunSchedule { name: str },
+}
+
+@derive(Eq, Show)
+pub struct Completion {
+    pub lease: Lease,
+    pub result: Option<str> = .None,
+}
+
+/// What a failed attempt asks for.
+@derive(Copy, Eq, Show)
+pub enum Retry {
+    /// Follow the job's own backoff and attempt limit.
+    Policy,
+    /// Retry after exactly this long, if attempts are left.
+    After { delay_ms: i64 },
+    /// Fail now, whatever attempts are left.
+    Never,
+}
+
+/// Why an op was turned down. It changed nothing.
+@derive(Eq, Show)
+pub enum Refusal {
+    NotFound,
+    LeaseLost,
+    Conflict { message: str },
+    Invalid { message: str },
+}
+
+@derive(Copy, Eq, Show)
+pub struct Enqueued {
+    pub id: i64,
+    pub duplicate: bool,
+}
+
+/// The answer to an op, true only once its transaction has committed.
+@derive(Eq, Show)
+pub enum Reply {
+    Refused { why: Refusal },
+    Enqueued { jobs: Vec<Enqueued> },
+    Claimed { jobs: Vec<Claimed> },
+    /// One entry per item, in order. `.None` is success.
+    Completed { refusals: Vec<Option<Refusal>> },
+    /// The state the job is in now.
+    Moved { state: State },
+    /// `cancelled` tells the worker to stop.
+    Extended { lease_until: i64, cancelled: bool },
+    /// The saved result, which is the older one when the step was already saved.
+    Step { result: str },
+    Done,
+}
+
+/// A change to tell listeners about after the commit.
+@derive(Eq, Show)
+pub struct Event {
+    pub id: i64,
+    pub queue: str,
+    pub state: State,
+    /// Whether a worker could claim it now.
+    pub claimable: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Retention {
+    pub done_ms: i64 = 86_400_000,
+    pub failed_ms: i64 = 604_800_000,
+}

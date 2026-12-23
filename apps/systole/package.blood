@@ -1,0 +1,13 @@
+/// The server program: writer loop, HTTP API, events, dashboard, MCP and command line.
+Package {
+    name: "systole.app"
+    version: "0.1.0"
+    entry: "systole.app.main"
+    deps: [
+        Dep { name: "systole.core", caps: [.Clock, .Fs] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+}

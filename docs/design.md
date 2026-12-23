@@ -27,14 +27,13 @@ readers (read-only SQLite connections) answer GETs
 
 **Time is an argument.** Core functions take `now_ms: i64`. Only the server reads the clock, so tests control time and replays are exact.
 
-**Core is pure policy over `sql.Db`.** `systole.core` never touches sockets, threads, the clock or randomness.
+**Core is pure policy over `sql.Db`.** `systole.core` never touches sockets, threads, the clock or randomness. Its entry points are in `pkg/core/engine.blood`, the shared types in `pkg/core/types.blood`.
 
 ## Workspace
 
 | Path | Namespace | Holds |
 |---|---|---|
 | `pkg/core` | `systole.core` | Types, schema, every state change, stats |
-| `pkg/cron` | `systole.cron` | Cron parsing and next-run times with time zones |
 | `apps/systole` | `systole.app` | Writer loop, HTTP API, SSE, dashboard, MCP, CLI |
 | `sdk/typescript` | | Client and worker for Node, Bun and Deno |
 | `bench` | | Comparisons with other job systems |
@@ -83,6 +82,7 @@ CREATE INDEX jobs_lease  ON jobs(state, lease_until);
 CREATE INDEX jobs_done   ON jobs(state, finished_at);
 CREATE TABLE uniques(queue TEXT NOT NULL, key TEXT NOT NULL, job_id INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(queue, key)) WITHOUT ROWID;
 CREATE TABLE queues(name TEXT PRIMARY KEY, paused INTEGER NOT NULL, max_active INTEGER NOT NULL, rate_limit INTEGER NOT NULL, rate_per_ms INTEGER NOT NULL, rate_tat INTEGER NOT NULL,
+  push_url TEXT, push_secret TEXT,
   ready INTEGER NOT NULL, active INTEGER NOT NULL, waiting INTEGER NOT NULL, completed INTEGER NOT NULL, failed INTEGER NOT NULL, cancelled INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE schedules(name TEXT PRIMARY KEY, spec TEXT NOT NULL, timezone TEXT NOT NULL, template TEXT NOT NULL, paused INTEGER NOT NULL, next_at INTEGER NOT NULL, last_at INTEGER, last_job INTEGER) WITHOUT ROWID;
 CREATE TABLE steps(job_id INTEGER NOT NULL, key TEXT NOT NULL, result TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(job_id, key)) WITHOUT ROWID;
@@ -120,7 +120,7 @@ JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. C
 | `PUT /v1/jobs/{id}/steps/{key}` | `{"lease","result"}`. Saves a step once; a repeat returns the saved result |
 | `POST /v1/jobs/{id}/wait` | `{"lease","signal"?,"timeout_ms"}`. Parks the job. No `signal` means sleep |
 | `POST /v1/jobs/{id}/signals/{name}` | Any JSON body. Saved even if the job isn't waiting yet; first one wins |
-| `GET /v1/queues`, `GET/PUT /v1/queues/{q}` | Stats; `{"paused"?,"max_active"?,"rate_limit"?: {"limit","per_ms"} or null}` |
+| `GET /v1/queues`, `GET/PUT /v1/queues/{q}` | Stats; `{"paused"?,"max_active"?,"rate_limit"?: {"limit","per_ms"} or null, "push"?: {"url","secret"} or null}`. Reads never return the secret |
 | `GET /v1/schedules`, `PUT/DELETE /v1/schedules/{name}`, `POST /v1/schedules/{name}/run` | `{"cron" or "every_ms","timezone"?,"job":{..},"paused"?}` |
 | `GET /v1/events?queues=a,b` | SSE. `ready` `{"queue"}` when a queue has work; `job` `{"id","queue","state"}` on changes |
 | `GET /healthz`, `/readyz`, `/metrics` | Metrics in Prometheus text |
@@ -147,6 +147,33 @@ Only `queue` is required. `name` defaults to `""`, `payload` to `null`. `run_at`
 ## Workflows
 
 A workflow is an ordinary job whose handler saves steps. On resume, `ctx.step(key, fn)` returns the saved result and does not run `fn` again. `ctx.sleep` and `ctx.waitForSignal` park the job, which holds no worker while it waits. A crash between a step's side effect and its save repeats that step, and the docs say so.
+
+## Schedules
+
+Five-field cron and the `@daily` style presets, through Blood's `schedule` and `time` packages, in any IANA time zone (default `UTC`). A local time that a clock change skips fires at the change. One that happens twice fires the first time only. `every_ms` is at least 1,000 and counts from the previous due time, so it doesn't drift.
+
+## Push queues
+
+A queue with `push` needs no worker: the server claims its jobs and POSTs each to `url`. `2xx` completes the job, with a JSON body kept as the result. `410` fails it for good. Anything else, or no answer in the lease time, is a failed attempt. `Retry-After` in seconds sets the delay.
+
+Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp`, and `webhook-signature: v1,<base64 HMAC-SHA256 of "id.timestamp.body">`. The secret is `whsec_` plus base64. The body is `{"id","queue","name","attempt","payload"}`.
+
+`http` URLs only, until Blood's TLS is audited. `https` needs `--allow-unaudited-tls`. Redirects are not followed. Private and loopback addresses are allowed, since the operator who holds the token sets the URL; link-local ones (cloud metadata) are refused after the name is resolved.
+
+## MCP
+
+`POST /mcp` (streamable HTTP, JSON replies, no sessions) and `systole mcp` (stdio, talks to a running server). Tools: `list_queues`, `list_jobs`, `get_job`, `enqueue_job`, `retry_job`, `cancel_job`, `pause_queue`, `resume_queue`, `send_signal`, `list_schedules`, `run_schedule`. Read tools carry `readOnlyHint`, `cancel_job` `destructiveHint`. Same auth as the API.
+
+## Command line
+
+```text
+systole serve [--addr 127.0.0.1:7717] [--data ./systole.db] [--workers N] [--keep-done 24h] [--keep-failed 7d]
+systole enqueue <queue> [json] [--name N] [--delay 5m] [--key K]
+systole queues | jobs [--queue Q] [--state S] | job <id> | retry <id> | cancel <id>
+systole mcp | version
+```
+
+The token comes only from `SYSTOLE_TOKEN`, never a flag, because process lists show flags. Clients read the server from `SYSTOLE_URL`. `SIGTERM` stops claims, finishes the current group, answers what is waiting and exits 0.
 
 ## Security
 

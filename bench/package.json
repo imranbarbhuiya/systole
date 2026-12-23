@@ -1,0 +1,12 @@
+{
+  "name": "systole-bench",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "bullmq": "6.9.1",
+    "graphile-worker": "0.18.1",
+    "ioredis": "6.2.0",
+    "pg": "8.23.1",
+    "pg-boss": "12.43.0"
+  }
+}

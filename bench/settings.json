@@ -1,0 +1,42 @@
+{
+  "official": {"runs": 5, "jobs": 5000, "warm": 500, "latency": 2000, "disk": 100000, "crashAfter": 1000},
+  "quick": {"runs": 1, "jobs": 200, "warm": 100, "latency": 200, "disk": 500, "crashAfter": 50},
+  "concurrency": [1,16,64],
+  "batch": 100,
+  "rate": 200,
+  "auxConcurrency": 16,
+  "pool": 10,
+  "pad": 153,
+  "timeout": 900,
+  "sampleSeconds": 0.25,
+  "riverFetchCooldownMs": 1,
+  "notify": true,
+  "burstWhenBatchFull": true,
+  "sseFallbackMs": 15000,
+  "stores": {
+    "redis": {
+      "image": "redis:8.12.2@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71",
+      "port": 6379, "volume": "/data"
+    },
+    "postgres": {
+      "image": "postgres:19.0@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8",
+      "port": 5432, "volume": "/var/lib/postgresql"
+    },
+    "faktory": {
+      "image": "contribsys/faktory:1.10.0@sha256:0e05c863670026d18cf93270357750fa62e28c56f6adc5c6946341ca4b2c7b2a",
+      "port": 7419, "volume": "/data"
+    },
+    "beanstalkd": {"port":11300, "volume":"/data"},
+    "systole": {"port":7717, "volume":"/data"}
+  },
+  "tools": {
+    "bullmq": {"store":"redis", "flush":"Redis default RDB snapshots, no AOF"},
+    "bullmq-aof": {"store":"redis", "cmd":["redis-server","--appendonly","yes","--appendfsync","always"], "flush":"Redis AOF fsync always"},
+    "pg-boss": {"store":"postgres", "flush":"Postgres synchronous_commit=on, fsync=on"},
+    "graphile": {"store":"postgres", "flush":"Postgres synchronous_commit=on, fsync=on"},
+    "river": {"store":"postgres", "go":true, "flush":"Postgres synchronous_commit=on, fsync=on"},
+    "faktory": {"store":"faktory", "go":true, "cmd":["/faktory","-b","0.0.0.0:7419","-d","/data"], "flush":"Embedded Redis RDB save 120 1 / 30 5"},
+    "beanstalkd": {"store":"beanstalkd", "go":true, "singleOnly":true, "cmd":["/beanstalkd","-l","0.0.0.0","-b","/data","-f","0"], "flush":"Binlog fsync every write"},
+    "systole": {"store":"systole", "enabled":false, "cmd":["/systole","serve","--addr","0.0.0.0:7717","--data","/data/systole.db"], "flush":"SQLite synchronous=FULL"}
+  }
+}

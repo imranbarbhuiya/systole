@@ -19,7 +19,7 @@ priv fn serve(config: Config, token: str, connections: u64)
     let signals = std.sys.Signals.open([.Int,.Term])?
     defer { signals.close() ?? () }
     if config.workers == 0 || config.workers > http.WorkerPool.max_workers() ||
-        config.workers + 6 > std.tasks.Tasks.carrier_limit() {
+        config.workers + 6 + MAX_DELIVERIES > std.tasks.Tasks.carrier_limit() {
         fail Stop { message: "Invalid worker count for this host" }
     }
     let mutations = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: CONNECTIONS + 512 })

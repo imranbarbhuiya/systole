@@ -208,6 +208,8 @@ Five-field cron and the `@daily` style presets, through Blood's `schedule` and `
 
 A queue with `push` needs no worker: the server claims its jobs and POSTs each to `url`. `2xx` completes the job, with a JSON body kept as the result. `410` fails it for good. Anything else, or no answer in the lease time, is a failed attempt. `Retry-After` in seconds sets the delay.
 
+The server reads only push queues for delivery. Up to eight webhooks run concurrently, at most two from any one queue. A stop interrupts outstanding deliveries and leaves their leases to expire, so the next server can retry them.
+
 Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp`, and `webhook-signature: v1,<base64 HMAC-SHA256 of "id.timestamp.body">`. The secret is `whsec_` plus base64. The body is `{"id","queue","name","attempt","payload"}`.
 
 `http` URLs only, until Blood's TLS is audited. `https` needs `--allow-unaudited-tls`. Redirects are not followed. Private and loopback addresses are allowed, since the operator who holds the token sets the URL; link-local ones (cloud metadata) are refused after the name is resolved, including IPv4-compatible, IPv4-mapped and well-known NAT64 representations. IPv6 literals are invalid in push URLs until the client can dial them.

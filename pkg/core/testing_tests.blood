@@ -1,0 +1,84 @@
+namespace systole.core
+
+// Shared by the tests of this package.
+
+bundle TestDb = { std.sys.Clock.Fixed, sql.sqlite.Memory, Zones.Test }
+
+/// New York and Lord Howe Island by today's rules, so tests don't depend on the system's files.
+layer Zones.Test: Zones {
+    fn load(name: str) -> Option<time.TimeZone> {
+        match name {
+            "UTC" => .Some(time.TimeZone.utc()),
+            "America/New_York" => zone_from_rule(-18_000, "EST", "EST5EDT,M3.2.0,M11.1.0"),
+            "Australia/Lord_Howe" => zone_from_rule(37_800, "+1030", "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0"),
+            _ => .None,
+        }
+    }
+}
+
+/// A TZif file with no transitions, only a POSIX rule.
+priv fn zone_from_rule(offset_secs: i32, abbrev: str, rule: str) -> Option<time.TimeZone> {
+    let b = std.bytes.Bytes.new()
+    for _version in 0..2 {
+        b.push_str("TZif2")
+        for _i in 0..15 { b.push_byte(0) }
+        for count in [0u32, 0, 0, 0, 1, abbrev.len().to_u32() + 1] { b.push_u32_be(count) }
+        b.push_u32_be(offset_secs.to_u32())
+        b.push_byte(0)
+        b.push_byte(0)
+        b.push_str(abbrev)
+        b.push_byte(0)
+    }
+    b.push_str("\n$rule\n")
+    (try time.TimeZone.parse(b.view_of())).ok()
+}
+
+/// One op in a group of its own.
+priv fn run(now: i64, move op: Op) -> Reply needs { sql.Db, Zones } fails { sql.Error } { run_noting(now, move op)?.0 }
+
+priv fn run_noting(now: i64, move op: Op) -> (Reply, Changes) needs { sql.Db, Zones } fails { sql.Error } {
+    let g = Group.new(now)
+    let reply = g.apply(move op)?
+    (reply, Group.finish(move g)?)
+}
+
+priv fn tick(now: i64) -> Changes needs { sql.Db, Zones } fails { sql.Error } {
+    let g = Group.new(now)
+    let _ = g.tick(.{})?
+    Group.finish(move g)?
+}
+
+priv fn put(now: i64, job: NewJob) -> i64 needs { sql.Db, Zones } fails { sql.Error } {
+    let .Enqueued { jobs } = run(now, .Enqueue { jobs: [job.clone()] })? else { fail .Usage }
+    jobs[0].id
+}
+
+priv fn take_all(now: i64, queue: str, limit: i64) -> Vec<Claimed> needs { sql.Db, Zones } fails { sql.Error } {
+    let .Claimed { jobs } = run(now, .Claim { queues: [queue.clone()], limit, worker: "w1", lease_ms: 30_000 })? else { fail .Usage }
+    jobs
+}
+
+/// Claims one job, which must be there.
+priv fn take(now: i64, queue: str) -> Claimed needs { sql.Db, Zones } fails { sql.Error } {
+    let jobs = take_all(now, queue, 1)?
+    let .Some(job) = jobs.get_cloned(0) else { fail .NotFound }
+    job
+}
+
+priv fn finish_one(now: i64, lease: Lease) -> Option<Refusal> needs { sql.Db, Zones } fails { sql.Error } {
+    let .Completed { refusals } = run(now, .Complete { items: [Completion { lease }] })? else { fail .Usage }
+    refusals.get_cloned(0) ?? .None
+}
+
+priv fn detail(id: i64) -> JobDetail needs { sql.Db } fails { sql.Error } {
+    let .Some(d) = find_job(id)? else { fail .NotFound }
+    d
+}
+
+priv fn job(id: i64) -> Job needs { sql.Db } fails { sql.Error } { detail(id)?.job.clone() }
+
+priv fn refused(why: Refusal) -> Reply { .Refused { why: why.clone() } }
+
+priv fn is_conflict(r: Reply) -> bool { r is .Refused(why) && why is .Conflict(_) }
+
+priv fn is_invalid(r: Reply) -> bool { r is .Refused(why) && why is .Invalid(_) }

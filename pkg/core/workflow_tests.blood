@@ -1,0 +1,99 @@
+namespace systole.core
+
+const W: i64 = 5_000_000
+
+test "a step is saved once and comes back with the next claim" {
+    provide { TestDb } {
+        migrate()?
+        let _ = put(W, NewJob { queue: "q", backoff: Backoff { base_ms: 0 } })?
+        let a = take(W, "q")?
+        assert a.steps.is_empty() && a.lease_until == W + 30_000
+        assert run(W, .SaveStep { lease: a.lease, key: "$$sleep:nap", result: "17" })? == Reply.Step { result: "17" }
+        assert run(W + 1, .SaveStep { lease: a.lease, key: "charge", result: "{\"id\":1}" })? == Reply.Step { result: "{\"id\":1}" }
+        assert run(W + 2, .SaveStep { lease: a.lease, key: "charge", result: "{\"id\":2}" })? == Reply.Step { result: "{\"id\":1}" }
+        let _ = run(W + 3, .Fail { lease: a.lease, error: "crash", retry: .Policy })?
+        assert run(W + 3, .SaveStep { lease: a.lease, key: "late", result: "1" })? == refused(.LeaseLost)
+        let b = take(W + 3, "q")?
+        assert b.steps == [StepResult { key: "$$sleep:nap", result: "17" }, StepResult { key: "charge", result: "{\"id\":1}" }]
+    }
+}
+
+test "a sleep holds no worker, ends on time and costs no attempt" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(W, NewJob { queue: "q", max_attempts: 1 })?
+        let a = take(W, "q")?
+        assert run(W, .Wait { lease: a.lease, signal: .None, timeout_ms: 1_000 })? == Reply.Moved { state: .Waiting }
+        let asleep = job(id)?
+        assert asleep.state == .Waiting && asleep.attempt == 0 && asleep.worker == "" && asleep.run_at == W + 1_000
+        assert next_wake()? == .Some(W + 1_000)
+        assert finish_one(W, a.lease)? == .Some(.LeaseLost)
+        assert tick(W + 999)?.jobs.is_empty()
+        assert take_all(W + 999, "q", 1)?.is_empty()
+        assert tick(W + 1_000)? == Changes { jobs: [Event { id, queue: "q", state: .Ready }], ready: ["q"] }
+        let b = take(W + 1_000, "q")?
+        assert b.attempt == 1 && b.lease.claim_no == 2 && b.signals.is_empty()
+    }
+}
+
+test "a claim made just before a wait runs out doesn't get the job" {
+    provide { TestDb } {
+        migrate()?
+        let _ = put(W, NewJob { queue: "q" })?
+        let a = take(W, "q")?
+        let _ = run(W, .Wait { lease: a.lease, signal: .Some("go"), timeout_ms: 1_000 })?
+        assert take_all(W + 999, "q", 1)?.is_empty()
+        assert take_all(W + 1_000, "q", 1)?.len() == 1
+    }
+}
+
+test "a signal wakes the job that waits for it, and no other wait" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(W, NewJob { queue: "q" })?
+        let a = take(W, "q")?
+        let _ = run(W, .Wait { lease: a.lease, signal: .Some("paid"), timeout_ms: 60_000 })?
+        assert run(W + 1, .SendSignal { id, name: "other", payload: "0" })? == Reply.Moved { state: .Waiting }
+        let (reply, changes) = run_noting(W + 2, .SendSignal { id, name: "paid", payload: "{\"sum\":5}" })?
+        assert reply == Reply.Moved { state: .Ready } && changes.ready == ["q"]
+        assert run(W + 3, .SendSignal { id, name: "paid", payload: "2" })? == Reply.Moved { state: .Ready }
+        let b = take(W + 3, "q")?
+        assert b.attempt == 1
+        assert b.signals == [Signal { name: "other", payload: "0" }, Signal { name: "paid", payload: "{\"sum\":5}" }]
+        assert next_wake()? == .Some(W + 30_003)
+    }
+}
+
+test "a signal that came early makes the wait end at once" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(W, NewJob { queue: "q", max_attempts: 1 })?
+        assert run(W, .SendSignal { id, name: "paid", payload: "1" })? == Reply.Moved { state: .Ready }
+        let a = take(W, "q")?
+        assert a.signals == [Signal { name: "paid", payload: "1" }]
+        let (reply, changes) = run_noting(W + 1, .Wait { lease: a.lease, signal: .Some("paid"), timeout_ms: 60_000 })?
+        assert reply == Reply.Moved { state: .Ready } && changes.ready == ["q"]
+        let b = take(W + 1, "q")?
+        assert b.attempt == 1 && b.lease.claim_no == 2
+        // Also when it arrives while the handler runs.
+        assert run(W + 2, .SendSignal { id, name: "more", payload: "2" })? == Reply.Moved { state: .Active }
+        assert run(W + 3, .Wait { lease: b.lease, signal: .Some("more"), timeout_ms: 60_000 })? == Reply.Moved { state: .Ready }
+        assert run(W + 3, .Wait { lease: b.lease, signal: .Some("more"), timeout_ms: 60_000 })? == refused(.LeaseLost)
+    }
+}
+
+test "a retried workflow goes on from its steps, a completed one starts over" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(W, NewJob { queue: "q", max_attempts: 1 })?
+        let a = take(W, "q")?
+        let _ = run(W, .SaveStep { lease: a.lease, key: "one", result: "1" })?
+        let _ = run(W, .Fail { lease: a.lease, error: "x", retry: .Never })?
+        let _ = run(W, .Retry { id })?
+        let b = take(W, "q")?
+        assert b.steps == [StepResult { key: "one", result: "1" }]
+        let _ = finish_one(W, b.lease)?
+        let _ = run(W, .Retry { id })?
+        assert take(W, "q")?.steps.is_empty()
+    }
+}

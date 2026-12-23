@@ -57,49 +57,39 @@ A delayed job is `ready` with `run_at` in the future. The API shows it as `sched
 - `claim_no` rises on every claim and never goes down. The lease token is `"<id>.<claim_no>"`.
 - Retry delay: `min(base_ms * 2^(attempt-1), max_ms)` for `exponential`, `base_ms` for `fixed`. Defaults: exponential, 1 s, 1 h. The server spreads retries by up to ±10% using a hash of id and attempt, so it stays deterministic.
 - Lease default 30 s, allowed 1 s to 1 h. An expired lease is a failed attempt with error `lease expired`.
+- Only finished jobs can be retried and only unfinished ones cancelled; anything else is a `conflict`. A manual retry gives all attempts back. A failed or cancelled job keeps its steps and signals and goes on from there. A completed one drops them and starts over. If another job has taken its `unique_key` meanwhile, the retry is a `conflict`.
 - Order within a queue: `priority` descending, then `run_at`, then `id`. Priority is -100 to 100, default 0.
 
 ## Schema
 
-Times are Unix milliseconds. Payloads, results and errors are text. No partial or expression indexes: `bsqlite` refuses them.
+Times are Unix milliseconds. Payloads, results and errors are text. No partial or expression indexes: `bsqlite` refuses them. The tables are in `pkg/core/schema.blood`; this is what their less obvious columns mean.
 
-```sql
-CREATE TABLE jobs(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  queue TEXT NOT NULL, name TEXT NOT NULL,
-  state INTEGER NOT NULL,            -- 0 ready 1 active 2 waiting 3 completed 4 failed 5 cancelled
-  priority INTEGER NOT NULL, run_at INTEGER NOT NULL,
-  attempt INTEGER NOT NULL, max_attempts INTEGER NOT NULL,
-  claim_no INTEGER NOT NULL, lease_until INTEGER NOT NULL, worker TEXT NOT NULL,
-  backoff INTEGER NOT NULL, backoff_base_ms INTEGER NOT NULL, backoff_max_ms INTEGER NOT NULL,
-  unique_key TEXT, schedule TEXT,
-  created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER,
-  progress INTEGER NOT NULL, error TEXT, result TEXT, payload TEXT NOT NULL
-);
-CREATE INDEX jobs_ready  ON jobs(queue, state, priority DESC, run_at, id);
-CREATE INDEX jobs_due    ON jobs(state, run_at);
-CREATE INDEX jobs_lease  ON jobs(state, lease_until);
-CREATE INDEX jobs_done   ON jobs(state, finished_at);
-CREATE TABLE uniques(queue TEXT NOT NULL, key TEXT NOT NULL, job_id INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(queue, key)) WITHOUT ROWID;
-CREATE TABLE queues(name TEXT PRIMARY KEY, paused INTEGER NOT NULL, max_active INTEGER NOT NULL, rate_limit INTEGER NOT NULL, rate_per_ms INTEGER NOT NULL, rate_tat INTEGER NOT NULL,
-  push_url TEXT, push_secret TEXT,
-  ready INTEGER NOT NULL, active INTEGER NOT NULL, waiting INTEGER NOT NULL, completed INTEGER NOT NULL, failed INTEGER NOT NULL, cancelled INTEGER NOT NULL) WITHOUT ROWID;
-CREATE TABLE schedules(name TEXT PRIMARY KEY, spec TEXT NOT NULL, timezone TEXT NOT NULL, template TEXT NOT NULL, paused INTEGER NOT NULL, next_at INTEGER NOT NULL, last_at INTEGER, last_job INTEGER) WITHOUT ROWID;
-CREATE TABLE steps(job_id INTEGER NOT NULL, key TEXT NOT NULL, result TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(job_id, key)) WITHOUT ROWID;
-CREATE TABLE signals(job_id INTEGER NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(job_id, name)) WITHOUT ROWID;
-CREATE TABLE attempts(job_id INTEGER NOT NULL, attempt INTEGER NOT NULL, worker TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER NOT NULL, error TEXT NOT NULL, PRIMARY KEY(job_id, attempt)) WITHOUT ROWID;
-```
+`bsqlite` stops early on an index only when a query has one `ORDER BY` column, right after the columns it compares for equality, and a `LIMIT` of at most 256. Anything else reads every match first, so a claim would slow down as the table grows. The schema is built around that:
 
-`queues` counters change in the same transaction as the job, so stats are always exact and never scan `jobs`. `attempts` records failed attempts only. An index or column that measurements show is wrong gets changed here first.
+| Column | Meaning |
+|---|---|
+| `jobs.state` | 0 ready, 1 active, 2 waiting, 3 completed, 4 failed, 5 cancelled, 6 scheduled: a ready job whose `run_at` is ahead, kept apart so claims never walk past it |
+| `jobs.rank` | Claim order of a ready job in one number: `(100 - priority) * 2^43 + run_at`. The id in the states a job has left the line for |
+| `jobs.wake_at` | When a tick must next look at the job: `run_at` if scheduled, the end of the lease if active, the timeout if waiting, the finishing time once finished, null if ready |
+| `jobs.parts` | How many steps and signals the job has, so a claim reads them only if there are any |
+| `queues.rate_tat` | GCRA's theoretical arrival time, in nanoseconds |
+| `queues.wake_at` | When the rate limit lets the next job go, if nothing else holds the queue back |
+| `uniques.expires_at` | Null when the key is held until its job finishes |
+
+`jobs_ready(queue, state, rank)` serves claims and `jobs_wake(state, wake_at)` every timer. More indexes cost more than they save: each one is written on every change of state.
+
+The `queues` counters change in the same transaction as the job, so stats are always exact and never scan `jobs`. `attempts` records failed attempts only, by claim number, since a retried job counts its attempts from 1 again. An index or column that measurements show is wrong gets changed here first.
+
+`migrate` upgrades an older file and refuses one that a newer version wrote.
 
 ## Tick
 
 The writer also wakes for the nearest of: next due job, next expiring lease, next schedule, and 1 s. A tick, in its own transaction, handles at most 512 rows of each kind:
 
 1. Expired leases become a retry or `failed`.
-2. Waiting jobs whose timeout passed become `ready`.
+2. Scheduled jobs that came due and waiting jobs whose timeout passed become `ready`. The first claim of a transaction does this too, so they never wait for a tick. When more than 512 come due together, the rest follow in the next transactions, earliest first.
 3. Due schedules enqueue one job each and move `next_at` past now. Missed runs collapse into one.
-4. Finished jobs past retention are deleted (completed and cancelled 24 h, failed 7 days).
+4. Finished jobs past retention are deleted (completed and cancelled 24 h, failed 7 days), and so are unique keys whose window has passed.
 
 ## HTTP API
 
@@ -139,6 +129,21 @@ Enqueue body:
 ```
 
 Only `queue` is required. `name` defaults to `""`, `payload` to `null`. `run_at` (Unix ms) replaces `delay_ms`; both is `invalid`. A `unique_key` blocks duplicates until its job finishes, or for `unique_for_ms` from creation if that is given. Queue, name, key and signal names: 1 to 200 bytes, no control characters. A body is at most 1 MiB, a batch 16 MiB. An unknown field is `invalid`, so typos fail loudly.
+
+Other limits, all checked in core:
+
+| What | Allowed |
+|---|---|
+| `max_attempts` | 1 to 1,000 |
+| Delays, waits, backoffs, intervals, `unique_for_ms` | Up to 10 years. Times end at the year 2200 |
+| Payload, result, step result, signal payload | 1 MiB each |
+| `error` | Cut to 64 KiB |
+| Worker | Up to 200 bytes, may be empty |
+| Claim | 1 to 100 queues, `limit` 1 to 1,000. It stops early after 16 MiB of payloads |
+| `progress` | 0 to 100 |
+| Steps and signals | 10,000 per job together |
+| `max_active` | Up to 1,000,000 |
+| `rate_limit` | `limit` 1 to 1,000,000, `per_ms` 1 ms to 30 days. Up to `limit` claims may go at once |
 
 ### Answers
 
@@ -184,7 +189,7 @@ A client that wakes early calls `wait` again for the time left. This needs three
 
 ## Schedules
 
-Five-field cron and the `@daily` style presets, through Blood's `schedule` and `time` packages, in any IANA time zone (default `UTC`). A local time that a clock change skips fires at the change. One that happens twice fires the first time only. `every_ms` is at least 1,000 and counts from the previous due time, so it doesn't drift.
+Five-field cron and the `@daily` style presets, through Blood's `schedule` and `time` packages, in any IANA time zone (default `UTC`). A local time that a clock change skips fires at the change. One that happens twice fires the first time only. `every_ms` is at least 1,000 and counts from the previous due time, so it doesn't drift. Saving a schedule again with the same timing keeps its next run. A scheduled job may have `delay_ms` but not `run_at`.
 
 ## Push queues
 

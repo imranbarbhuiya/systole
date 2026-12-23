@@ -1,0 +1,78 @@
+namespace systole.app
+
+// A decoder hands its completion slot to the writer and immediately takes the next
+// request. Keep separate read slots so even slow queries leave room for writes.
+priv struct Work {
+    route: u32,
+    req: http.Request,
+    job: http.OffloadJob<http.Outcome>,
+}
+
+priv fn cancel_work(move work: Work) {
+    let Work { job, .. } = move work
+    job.cancel()
+}
+
+priv fn is_read(route: u32, method: http.Method) -> bool {
+    route == MCP || method is .Get | .Head
+}
+
+priv fn admit(queue: http.OffloadQueue<http.Outcome>, ch: std.sync.Channel<Work>,
+              conn: http.ConnId, route: u32, move req: http.Request) -> Result<(), (http.Overloaded,http.Request)>
+{
+    let job = queue.try_submit(conn) catch { err => return .Err((err, move req)) }
+    match ch.try_send(Work { route, req, job }) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => {
+            let work = match move err {
+                .Full(x) => move x,
+                .Closed(x) => move x,
+            }
+            let Work { job: ticket, req: back, .. } = move work
+            ticket.cancel()
+            .Err((http.Overloaded { in_flight: queue.in_flight(), max_in_flight: queue.max_in_flight(), retry_after_secs: .None }, move back))
+        },
+    }
+}
+
+priv layer Lane(reads: std.sync.Channel<Work>, writes: std.sync.Channel<Work>,
+                queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>): http.WorkerLane {
+    let owner: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { mutations.is_closed() }
+    fn max_response_bytes() -> u64 { 268_435_456 }
+    fn in_flight() -> u64 { queries.in_flight() + mutations.in_flight() }
+
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        // One BoundServer for the lifetime of this lane. Ring its handle once
+        // per committed group, instead of once for every completion in it.
+        wake.release()
+        owner.compare_exchange(0,id,.AcqRel,.Acquire).1
+    }
+
+    fn release_reactor(id: u64) {
+        if owner.load(.Acquire) == id {
+            queries.close()
+            mutations.close()
+            reads.close()
+            writes.close()
+        }
+    }
+
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody)
+        -> Result<(), (http.Overloaded,http.Request)>
+    {
+        if owner.load(.Acquire) != id {
+            return .Err((http.Overloaded { in_flight: 0, max_in_flight: 0, retry_after_secs: .None },move req))
+        }
+        if is_read(meta.route_id,req.method()) {
+            return admit(queries,reads,conn,meta.route_id,move req)
+        }
+        admit(mutations,writes,conn,meta.route_id,move req)
+    }
+
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        if owner.load(.Acquire) != id { return 0 }
+        mutations.drain_into(mut out) + queries.drain_into(mut out)
+    }
+}

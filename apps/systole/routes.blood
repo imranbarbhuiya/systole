@@ -1,0 +1,59 @@
+namespace systole.app
+
+priv const ROOT: u32 = 1
+priv const HEALTH: u32 = 2
+priv const READY: u32 = 3
+priv const METRICS: u32 = 4
+priv const EVENTS: u32 = 5
+priv const ENQUEUE: u32 = 6
+priv const BATCH: u32 = 7
+priv const JOBS: u32 = 8
+priv const JOB: u32 = 9
+priv const CANCEL: u32 = 10
+priv const RETRY: u32 = 11
+priv const CLAIM: u32 = 12
+priv const COMPLETE: u32 = 13
+priv const COMPLETE_MANY: u32 = 14
+priv const FAIL_JOB: u32 = 15
+priv const HEARTBEAT: u32 = 16
+priv const SAVE_STEP: u32 = 17
+priv const WAIT: u32 = 18
+priv const SIGNAL: u32 = 19
+priv const QUEUES: u32 = 20
+priv const QUEUE: u32 = 21
+priv const PATCH_QUEUE: u32 = 22
+priv const SCHEDULES: u32 = 23
+priv const PUT_SCHEDULE: u32 = 24
+priv const DELETE_SCHEDULE: u32 = 25
+priv const RUN_SCHEDULE: u32 = 26
+priv const MCP: u32 = 27
+
+priv fn register(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add_with_plan(.Get, "/", ROOT, .Discard)?
+    b.add_with_plan(.Get, "/healthz", HEALTH, .Discard)?
+    b.add_with_plan(.Get, "/readyz", READY, .Worker {})?
+    b.add_with_plan(.Get, "/metrics", METRICS, .Worker {})?
+    b.add(.Get, "/v1/events", EVENTS, http.RoutePolicy { route_kind: .Sse, body_plan: .Discard })?
+    b.add_with_plan(.Post, "/v1/jobs", ENQUEUE, .Worker {})?
+    b.add_with_plan(.Post, "/v1/jobs/batch", BATCH, .Worker {})?
+    b.add_with_plan(.Get, "/v1/jobs", JOBS, .Worker {})?
+    b.add(.Get, "/v1/jobs/{id}", JOB, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add(.Post, "/v1/jobs/{id}/cancel", CANCEL, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add(.Post, "/v1/jobs/{id}/retry", RETRY, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add_with_plan(.Post, "/v1/claim", CLAIM, .Worker {})?
+    b.add(.Post, "/v1/jobs/{id}/complete", COMPLETE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add_with_plan(.Post, "/v1/complete", COMPLETE_MANY, .Worker {})?
+    b.add(.Post, "/v1/jobs/{id}/fail", FAIL_JOB, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add(.Post, "/v1/jobs/{id}/heartbeat", HEARTBEAT, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add(.Put, "/v1/jobs/{id}/steps/{key}", SAVE_STEP, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add(.Post, "/v1/jobs/{id}/wait", WAIT, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add(.Post, "/v1/jobs/{id}/signals/{name}", SIGNAL, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add_with_plan(.Get, "/v1/queues", QUEUES, .Worker {})?
+    b.add(.Get, "/v1/queues/{q}", QUEUE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add(.Put, "/v1/queues/{q}", PATCH_QUEUE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add_with_plan(.Get, "/v1/schedules", SCHEDULES, .Worker {})?
+    b.add(.Put, "/v1/schedules/{name}", PUT_SCHEDULE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add(.Delete, "/v1/schedules/{name}", DELETE_SCHEDULE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add(.Post, "/v1/schedules/{name}/run", RUN_SCHEDULE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add_with_plan(.Post, "/mcp", MCP, .Worker {})?
+}

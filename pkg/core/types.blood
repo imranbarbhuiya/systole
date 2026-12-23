@@ -99,19 +99,19 @@ pub struct Claimed {
     pub signals: Vec<Signal>,
 }
 
-@derive(Eq, Show)
+@derive(sql.Row, Eq, Show)
 pub struct StepResult {
     pub key: str,
     pub result: str,
 }
 
-@derive(Eq, Show)
+@derive(sql.Row, Eq, Show)
 pub struct Signal {
     pub name: str,
     pub payload: str,
 }
 
-@derive(Eq, Show)
+@derive(sql.Row, Eq, Show)
 pub struct Attempt {
     pub attempt: i64,
     pub worker: str,

@@ -1,0 +1,146 @@
+namespace systole.app
+
+priv const VERSION: str = "0.1.0"
+
+priv fn usage() -> Stop {
+    Stop { message: "Usage: systole serve | enqueue <queue> [json] | queues | jobs | job <id> | retry <id> | cancel <id> | mcp | version" }
+}
+
+priv fn duration(s: str) -> i64 fails { Stop } {
+    for pair in [("ms",1i64),("s",1000i64),("m",60000i64),("h",3600000i64),("d",86400000i64)] {
+        if s.ends_with(pair.0) {
+            let value = std.num.parse_i64(s[..s.len()-pair.0.len()]) ?? -1
+            if value < 0 { break }
+            return value.checked_mul(pair.1) ?? fail Stop { message: "Duration too long" }
+        }
+    }
+    fail Stop { message: "Expected a duration in ms, s, m, h or d" }
+}
+
+priv fn server_config(args: Vec<str>) -> Config fails { Stop } {
+    let c = Config {}
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args.get_view(i) ?? fail usage()
+        i += 1
+        if flag == "--allow-unaudited-tls" { c.tls = true; continue }
+        let value = args.get_view(i) ?? fail usage()
+        i += 1
+        match flag {
+            "--addr" => {
+                let bind = value.split_once(":") ?? fail Stop { message: "Expected IPv4:port" }
+                let ip = std.sys.Ipv4Addr.parse(bind.before) ?? fail Stop { message: "Invalid IPv4 address" }
+                let port = std.num.parse_u64(bind.after) ?? 65536
+                if port > 65535 { fail Stop { message: "Invalid port" } }
+                c.addr = ip.bits()
+                c.port = port.to_u16()
+            },
+            "--workers" => c.workers = std.num.parse_u64(value) ?? fail usage(),
+            "--data" => c.data = value.to_owned(),
+            "--keep-done" => c.keep.done_ms = duration(value)?,
+            "--keep-failed" => c.keep.failed_ms = duration(value)?,
+            _ => fail usage(),
+        }
+    }
+    c
+}
+
+priv fn call_server(move req: http.ClientRequest, token: str) -> str needs { http.Client } fails { Stop } {
+    let request = if token.is_empty() { move req } else {
+        req.with_bearer(token) ?? fail Stop { message: "Invalid SYSTOLE_TOKEN" }
+    }
+    let result = http.Client.execute(request) ?? fail Stop { message: "Could not reach Systole" }
+    let body = result.text() ?? fail Stop { message: "Invalid server response" }
+    if !result.is_ok() { fail Stop { message: "HTTP ${result.status} $body" } }
+    body
+}
+
+priv fn rpc_line(base: str, token: str, bytes: [u8]) needs { http.Client, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    if bytes.trim_ascii().is_empty() { return }
+    let line = std.bytes.to_str(bytes) ?? fail Stop { message: "Invalid UTF-8" }
+    let result = call_server(http.ClientRequest.post("$base/mcp").with_json_body(line),token)?
+    if !result.is_empty() { std.sys.Stdio.write_out("$result\n")? }
+}
+
+priv fn stdio(base: str, token: str) needs { http.Client, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {
+        while std.bytes.find_byte_opt(buf,'\n') is .Some(end) {
+            rpc_line(base,token,buf.view_of()[..end])?
+            buf.consume(end+1)
+        }
+        if buf.len() > BODY_LIMIT { fail Stop { message: "MCP message too large" } }
+    }
+    rpc_line(base,token,buf)?
+}
+
+priv fn client_request(args: Vec<str>, base: str) -> http.ClientRequest fails { Stop } {
+    let cmd = args.get_view(0) ?? fail usage()
+    if cmd == "queues" && args.len() == 1 { return http.ClientRequest.get("$base/v1/queues") }
+    if cmd == "jobs" {
+        let url = "$base/v1/jobs?"
+        let i: u64 = 1
+        while i < args.len() {
+            let flag = args.get_view(i) ?? fail usage()
+            let value = args.get_view(i+1) ?? fail usage()
+            if flag != "--queue" && flag != "--state" { fail usage() }
+            if i > 1 { url.push("&") }
+            url.push("${flag[2..]}=")
+            std.enc.push_percent(mut url,value,.Component)
+            i += 2
+        }
+        return http.ClientRequest.get(url)
+    }
+    let arg = args.get_view(1) ?? fail usage()
+    if cmd == "enqueue" {
+        let body = "{\"queue\":${json(arg)}"
+        let i: u64 = 2
+        if args.get_view(i) is .Some(v) && !v.starts_with("--") {
+            if (try document(v)).is_err() { fail Stop { message: "Invalid JSON payload" } }
+            body.push(",\"payload\":")
+            body.push(v)
+            i += 1
+        }
+        while i < args.len() {
+            let flag = args.get_view(i) ?? fail usage()
+            let v = args.get_view(i+1) ?? fail usage()
+            match flag {
+                "--name" => body.push(",\"name\":${json(v)}"),
+                "--key" => body.push(",\"unique_key\":${json(v)}"),
+                "--delay" => {
+                    let ms = duration(v)?
+                    body.push(",\"delay_ms\":$ms")
+                },
+                _ => fail usage(),
+            }
+            i += 2
+        }
+        body.push("}")
+        return http.ClientRequest.post("$base/v1/jobs").with_json_body(body)
+    }
+    if args.len() != 2 || (try positive(arg)).is_err() { fail usage() }
+    if cmd == "job" { return http.ClientRequest.get("$base/v1/jobs/$arg") }
+    if cmd == "retry" || cmd == "cancel" { return http.ClientRequest.post("$base/v1/jobs/$arg/$cmd").with_json_body("{}") }
+    fail usage()
+}
+
+priv fn client(args: Vec<str>, token: str) needs { std.sys.Host } fails { Stop, std.sys.IoError } {
+    let cmd = args.get_view(0) ?? fail usage()
+    if cmd == "version" { std.sys.Stdio.write_out("systole $VERSION\n")?; return }
+    let url = std.sys.Env.var("SYSTOLE_URL") ?? "http://127.0.0.1:7717"
+    let base = url.strip_suffix("/") ?? url.clone()
+    let parsed = http.parse_url(base) ?? fail Stop { message: "Invalid SYSTOLE_URL" }
+    if parsed.scheme is .Https { fail Stop { message: "The CLI requires an http SYSTOLE_URL" } }
+    provide { http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
+        if cmd == "mcp" { stdio(base,token)?; return }
+        let body = call_server(client_request(args,base)?,token)?
+        std.sys.Stdio.write_out("$body\n")?
+    }
+}
+
+test "CLI durations use checked arithmetic and serve flags cannot set a token" {
+    assert duration("2d")? == 172_800_000
+    assert duration("10ms")? == 10
+    assert (try duration("9223372036854775807d")).is_err()
+    assert (try server_config(["serve","--token","test"])).is_err()
+}

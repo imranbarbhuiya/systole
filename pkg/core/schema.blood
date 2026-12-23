@@ -1,0 +1,95 @@
+namespace systole.core
+
+// How a job's state is stored. The first six match `State`; a scheduled job is a ready one whose
+// `run_at` is still ahead, kept apart so claims never walk past it.
+priv const READY: i64 = 0
+priv const ACTIVE: i64 = 1
+priv const WAITING: i64 = 2
+priv const COMPLETED: i64 = 3
+priv const FAILED: i64 = 4
+priv const CANCELLED: i64 = 5
+priv const SCHEDULED: i64 = 6
+
+priv fn state_of(stored: i64) -> State fails { sql.Error } {
+    match stored {
+        0 | 6 => .Ready,
+        1 => .Active,
+        2 => .Waiting,
+        3 => .Completed,
+        4 => .Failed,
+        5 => .Cancelled,
+        _ => fail .Decode,
+    }
+}
+
+priv const V1: str = """
+    CREATE TABLE jobs(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      queue TEXT NOT NULL, name TEXT NOT NULL, state INTEGER NOT NULL,
+      rank INTEGER NOT NULL, wake_at INTEGER,
+      priority INTEGER NOT NULL, run_at INTEGER NOT NULL,
+      attempt INTEGER NOT NULL, max_attempts INTEGER NOT NULL,
+      claim_no INTEGER NOT NULL, worker TEXT NOT NULL,
+      backoff INTEGER NOT NULL, backoff_base_ms INTEGER NOT NULL, backoff_max_ms INTEGER NOT NULL,
+      unique_key TEXT, unique_for INTEGER, schedule TEXT, wait_for TEXT, parts INTEGER NOT NULL,
+      created_at INTEGER NOT NULL, started_at INTEGER,
+      progress INTEGER NOT NULL, error TEXT, result TEXT, payload TEXT NOT NULL
+    );
+    CREATE INDEX jobs_ready ON jobs(queue, state, rank);
+    CREATE INDEX jobs_wake ON jobs(state, wake_at);
+    CREATE TABLE uniques(
+      id INTEGER PRIMARY KEY, queue TEXT NOT NULL, key TEXT NOT NULL,
+      job_id INTEGER NOT NULL, expires_at INTEGER
+    );
+    CREATE UNIQUE INDEX uniques_key ON uniques(queue, key);
+    CREATE INDEX uniques_expiry ON uniques(expires_at);
+    CREATE TABLE queues(
+      id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+      paused INTEGER NOT NULL, max_active INTEGER NOT NULL,
+      rate_limit INTEGER NOT NULL, rate_per_ms INTEGER NOT NULL, rate_tat INTEGER NOT NULL,
+      wake_at INTEGER, push_url TEXT, push_secret TEXT,
+      ready INTEGER NOT NULL, active INTEGER NOT NULL, waiting INTEGER NOT NULL,
+      completed INTEGER NOT NULL, failed INTEGER NOT NULL, cancelled INTEGER NOT NULL,
+      scheduled INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX queues_name ON queues(name);
+    CREATE INDEX queues_wake ON queues(wake_at);
+    CREATE TABLE schedules(
+      id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+      cron TEXT, every_ms INTEGER, timezone TEXT NOT NULL,
+      paused INTEGER NOT NULL, next_at INTEGER NOT NULL, last_at INTEGER, last_job INTEGER,
+      queue TEXT NOT NULL, job_name TEXT NOT NULL, priority INTEGER NOT NULL, delay_ms INTEGER NOT NULL,
+      max_attempts INTEGER NOT NULL,
+      backoff INTEGER NOT NULL, backoff_base_ms INTEGER NOT NULL, backoff_max_ms INTEGER NOT NULL,
+      unique_key TEXT, unique_for INTEGER, payload TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX schedules_name ON schedules(name);
+    CREATE INDEX schedules_due ON schedules(paused, next_at);
+    CREATE TABLE steps(
+      job_id INTEGER NOT NULL, key TEXT NOT NULL, result TEXT NOT NULL, at INTEGER NOT NULL,
+      PRIMARY KEY(job_id, key)
+    ) WITHOUT ROWID;
+    CREATE TABLE signals(
+      job_id INTEGER NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL,
+      PRIMARY KEY(job_id, name)
+    ) WITHOUT ROWID;
+    CREATE TABLE attempts(
+      job_id INTEGER NOT NULL, claim_no INTEGER NOT NULL, attempt INTEGER NOT NULL,
+      worker TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER NOT NULL,
+      error TEXT NOT NULL,
+      PRIMARY KEY(job_id, claim_no)
+    ) WITHOUT ROWID
+    """
+
+priv const LATEST: i64 = 1
+
+/// Creates or upgrades the tables. Runs once, before anything else, and outside any transaction.
+/// Fails with `MigrationMismatch` when a newer version wrote the file.
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    let known = sql"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations'".scalar<i64>()?
+    if known > 0 {
+        let newest = sql"SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1".scalar_opt<i64>()?
+        if newest is .Some(version) && version > LATEST { fail .MigrationMismatch { version } }
+    }
+    let _ = sql.migrate([sql.Migration { version: 1, name: "tables", up: V1 }])?
+}

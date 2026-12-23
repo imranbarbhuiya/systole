@@ -1,0 +1,192 @@
+namespace systole.core
+
+const Q0: i64 = 1_000_000
+
+priv fn patch(now: i64, name: str, p: QueuePatch) -> Vec<str> needs { sql.Db, Zones } fails { sql.Error } {
+    let (reply, changes) = run_noting(now, .PatchQueue { name: name.clone(), patch: p.clone() })?
+    if reply != Reply.Done { fail .Usage }
+    changes.ready
+}
+
+priv fn add(now: i64, n: u64) -> Vec<str> needs { sql.Db, Zones } fails { sql.Error } {
+    run_noting(now, .Enqueue { jobs: [NewJob { queue: "q" } for _i in 0..n] })?.1.ready
+}
+
+test "a queue is ready when a job arrives, once per group" {
+    provide { TestDb } {
+        migrate()?
+        assert add(Q0, 3)? == ["q"]
+        assert add(Q0, 1)? == ["q"]
+        assert tick(Q0)?.ready.is_empty()
+        let (_, changes) = run_noting(Q0, .Claim { queues: ["q"], limit: 1, worker: "", lease_ms: 1_000 })?
+        assert changes == Changes { jobs: [Event { id: 1, queue: "q", state: .Active }], ready: [] }
+    }
+}
+
+test "a delayed job makes its queue ready when it comes due, and only then" {
+    provide { TestDb } {
+        migrate()?
+        let (_, changes) = run_noting(Q0, .Enqueue { jobs: [NewJob { queue: "q", start: .After { delay_ms: 500 } }] })?
+        assert changes.ready.is_empty()
+        assert next_wake()? == .Some(Q0 + 500)
+        assert tick(Q0 + 499)?.ready.is_empty()
+        assert take_all(Q0 + 499, "q", 1)?.is_empty()
+        assert tick(Q0 + 500)?.ready == ["q"]
+        assert next_wake()? is .None
+        assert tick(Q0 + 501)?.ready.is_empty()
+        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 1 }
+    }
+}
+
+test "a claim finds a due job without waiting for a tick" {
+    provide { TestDb } {
+        migrate()?
+        let _ = put(Q0, NewJob { queue: "q", start: .At { unix_ms: Q0 + 500 } })?
+        assert take_all(Q0 + 500, "q", 5)?.len() == 1
+    }
+}
+
+test "max_active holds claims back and a freed slot makes the queue ready" {
+    provide { TestDb } {
+        migrate()?
+        let _ = patch(Q0, "q", QueuePatch { max_active: .Set { to: 2 } })?
+        let _ = add(Q0, 4)?
+        let jobs = take_all(Q0, "q", 9)?
+        assert jobs.len() == 2
+        assert add(Q0, 1)?.is_empty()
+        let done = Op.Complete { items: [Completion { lease: jobs[0].lease }] }
+        assert run_noting(Q0, move done)?.1.ready == ["q"]
+        // One slot is still open, so freeing the other is no news.
+        let done2 = Op.Complete { items: [Completion { lease: jobs[1].lease }] }
+        assert run_noting(Q0, move done2)?.1.ready.is_empty()
+        assert take_all(Q0, "q", 9)?.len() == 2
+    }
+}
+
+test "max_active counts claims made earlier in the same group" {
+    provide { TestDb } {
+        migrate()?
+        let _ = patch(Q0, "q", QueuePatch { max_active: .Set { to: 3 } })?
+        let _ = add(Q0, 5)?
+        let g = Group.new(Q0)
+        let ask = Op.Claim { queues: ["q"], limit: 2, worker: "", lease_ms: 1_000 }
+        assert g.apply(ask.clone())? is .Claimed(a) && a.len() == 2
+        assert g.apply(ask.clone())? is .Claimed(b) && b.len() == 1
+        assert g.apply(ask.clone())? is .Claimed(c) && c.is_empty()
+        assert Group.finish(move g)?.ready.is_empty()
+    }
+}
+
+test "a paused queue gives nothing, and resuming it makes it ready" {
+    provide { TestDb } {
+        migrate()?
+        assert patch(Q0, "q", QueuePatch { paused: .Set { to: true } })?.is_empty()
+        assert add(Q0, 2)?.is_empty()
+        assert take_all(Q0, "q", 5)?.is_empty()
+        assert patch(Q0, "q", QueuePatch { max_active: .Set { to: 9 } })?.is_empty()
+        assert patch(Q0, "q", QueuePatch { paused: .Set { to: false } })? == ["q"]
+        assert patch(Q0, "q", QueuePatch { paused: .Set { to: false } })?.is_empty()
+        assert take_all(Q0, "q", 5)?.len() == 2
+    }
+}
+
+test "a rate limit spaces claims out and names the queue when it lets up" {
+    provide { TestDb } {
+        migrate()?
+        let _ = patch(Q0, "q", QueuePatch { rate: .Set { to: .Some(RateLimit { limit: 2, per_ms: 1_000 }) } })?
+        let _ = add(Q0, 5)?
+        let g = Group.new(Q0)
+        let ask = Op.Claim { queues: ["q"], limit: 1, worker: "", lease_ms: 60_000 }
+        assert g.apply(ask.clone())? is .Claimed(a) && a.len() == 1
+        assert g.apply(ask.clone())? is .Claimed(b) && b.len() == 1
+        assert g.apply(ask.clone())? is .Claimed(c) && c.is_empty()
+        assert Group.finish(move g)?.ready.is_empty()
+        assert next_wake()? == .Some(Q0 + 500)
+        assert tick(Q0 + 499)?.ready.is_empty()
+        assert take_all(Q0 + 499, "q", 5)?.is_empty()
+        assert tick(Q0 + 500)?.ready == ["q"]
+        // Told once. The queue stays claimable, so there is nothing more to wake for.
+        assert tick(Q0 + 500)?.ready.is_empty()
+        assert next_wake()? == .Some(Q0 + 60_000)
+        assert take_all(Q0 + 500, "q", 5)?.len() == 1
+        assert next_wake()? == .Some(Q0 + 1_000)
+    }
+}
+
+test "another op on a queue doesn't swallow the news that its rate limit let up" {
+    provide { TestDb } {
+        migrate()?
+        let _ = patch(Q0, "q", QueuePatch { rate: .Set { to: .Some(RateLimit { limit: 1, per_ms: 1_000 }) } })?
+        let _ = add(Q0, 2)?
+        let lease = take(Q0, "q")?.lease
+        let done = Op.Complete { items: [Completion { lease }] }
+        assert run_noting(Q0 + 1_000, move done)?.1.ready == ["q"]
+        assert next_wake()? is .None
+    }
+}
+
+test "a rate limit with nothing due sets no alarm" {
+    provide { TestDb } {
+        migrate()?
+        let _ = patch(Q0, "q", QueuePatch { rate: .Set { to: .Some(RateLimit { limit: 1, per_ms: 1_000 }) } })?
+        let _ = add(Q0, 1)?
+        let _ = finish_one(Q0, take(Q0, "q")?.lease)?
+        assert next_wake()? is .None
+        assert add(Q0 + 1, 1)?.is_empty()
+        assert next_wake()? == .Some(Q0 + 1_000)
+    }
+}
+
+test "no window of claims beats the rate limit by more than its burst" {
+    provide { TestDb } {
+        migrate()?
+        let _ = patch(Q0, "q", QueuePatch { rate: .Set { to: .Some(RateLimit { limit: 3, per_ms: 1_000 }) } })?
+        let _ = add(Q0, 60)?
+        let total: u64 = 0
+        for step in 0..100 {
+            total += take_all(Q0 + step.to_i64() * 37, "q", 50)?.len()
+            let earned = step * 37 * 3 / 1_000 + 3
+            assert total <= earned && total + 1 >= earned
+        }
+        assert total == 13
+    }
+}
+
+test "a clock that goes back doesn't block a rate limited queue for long" {
+    provide { TestDb } {
+        migrate()?
+        let _ = patch(Q0, "q", QueuePatch { rate: .Set { to: .Some(RateLimit { limit: 1, per_ms: 1_000 }) } })?
+        let _ = add(0, 3)?
+        assert take_all(Q0 + 900_000, "q", 1)?.len() == 1
+        assert take_all(Q0, "q", 1)?.is_empty()
+        let _ = patch(Q0, "q", QueuePatch { paused: .Set { to: false } })?
+        assert next_wake()? is .Some(at) && at <= Q0 + 1_000
+    }
+}
+
+test "rate limits hold at the ends of what is allowed" {
+    for r in [RateLimit { limit: 1, per_ms: MAX_RATE_PER_MS }, RateLimit { limit: MAX_RATE, per_ms: 1 }, RateLimit { limit: MAX_RATE, per_ms: MAX_RATE_PER_MS }, RateLimit { limit: 7, per_ms: 1_000 }] {
+        for now in [0i64, Q0, MAX_TIME_MS] {
+            let l = Lane { name: "q", paused: false, max_active: 0, rate: .Some(r), tat: 0, counts: [5, 0, 0, 0, 0, 0, 0], wake_at: .None }
+            assert rate_room(l, now) == r.limit
+            charge_rate(mut l, r.limit, now)
+            assert rate_room(l, now) == 0
+            assert rate_wake(l, now) is .Some(at) && at > now && rate_room(l, at) >= 1
+        }
+    }
+}
+
+test "a queue's settings are kept and a patch leaves the rest alone" {
+    provide { TestDb } {
+        migrate()?
+        let push = Push { url: "http://127.0.0.1:9/hook", secret: "whsec_YWJj" }
+        let _ = patch(Q0, "q", QueuePatch { max_active: .Set { to: 7 }, push: .Set { to: .Some(push.clone()) } })?
+        let _ = patch(Q0, "q", QueuePatch { rate: .Set { to: .Some(RateLimit { limit: 5, per_ms: 60_000 }) } })?
+        let want = Queue { name: "q", paused: false, max_active: 7, rate: .Some(RateLimit { limit: 5, per_ms: 60_000 }), push: .Some(push), counts: .{} }
+        assert find_queue("q")? == .Some(want.clone())
+        assert list_queues()? == [want]
+        let _ = patch(Q0, "q", QueuePatch { rate: .Set { to: .None }, push: .Set { to: .None } })?
+        assert find_queue("q")? is .Some(q) && q.rate is .None && q.push is .None && q.max_active == 7
+        assert find_queue("r")? is .None
+    }
+}

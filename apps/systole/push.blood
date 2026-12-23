@@ -1,0 +1,87 @@
+namespace systole.app
+
+priv fn push_request(push: systole.core.Push, j: systole.core.Claimed, now: i64) -> http.ClientRequest
+    fails { http.InvalidHeader, std.json.Bad }
+{
+    let id = "${j.lease.id}"
+    let timestamp = now / 1000
+    let body = "{\"id\":\"$id\",\"queue\":${json(j.queue)},\"name\":${json(j.name)},\"attempt\":${j.attempt},\"payload\":${j.payload}}"
+    let sig = signature(push.secret,id,timestamp,body)?
+    let remaining = j.lease_until.checked_sub(now) ?? 0
+    if remaining <= 0 { fail bad("live lease") }
+    let ms = std.num.min(remaining,30_000).to_u64()
+    http.ClientRequest.post(push.url)
+        .with_json_body(body)
+        .with_header("webhook-id", id)?
+        .with_header("webhook-timestamp", "$timestamp")?
+        .with_header("webhook-signature", sig)?
+        .with_timeout(.{ connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms })
+        .with_max_response_bytes(BODY_LIMIT)
+}
+
+priv fn push_result(lease: systole.core.Lease, res: http.ClientResponse) -> systole.core.Op {
+    if res.is_ok() {
+        let result: Option<str> = if (try document(res.bytes())).is_ok() { (try res.text()).ok() } else { .None }
+        return .Complete([systole.core.Completion { lease, result }])
+    }
+    let retry: systole.core.Retry = .Policy
+    if res.status == 410 { retry = .Never }
+    else if res.retry_after_secs() is .Some(n) && n <= systole.core.MAX_DELAY_MS.to_u64() / 1000 {
+        retry = .After(n.to_i64() * 1000)
+    }
+    .Fail { lease, error: "HTTP ${res.status}", retry }
+}
+
+priv fn deliver(ch: std.sync.Channel<Request>, push: systole.core.Push, j: systole.core.Claimed)
+    needs { http.Client, std.sys.Clock }
+{
+    let failed = systole.core.Op.Fail { lease: j.lease, error: "Webhook delivery failed", retry: .Policy }
+    let request: Option<http.ClientRequest> = try push_request(push,j,now_ms())
+    let op = match request {
+        .None => move failed,
+        .Some(req) => match (try http.Client.execute(req)) {
+            .Ok(res) => push_result(j.lease,res),
+            .Err(_) => move failed,
+        },
+    }
+    // If shutdown or a full channel prevents the acknowledgement, the lease will expire.
+    if (try submit(ch,move op)).is_err() { return }
+}
+
+priv fn push_loop(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: http.ServerHandle, tls: bool)
+    needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots }
+{
+    provide { http.DnsLookup, SafeLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
+        let scan = true
+        let configured = false
+        while !handle.is_stopping() && !ch.is_closed() {
+            // A queue patch invalidates the configuration even when no push queues
+            // existed before. Check periodically in case a bounded hint was dropped.
+            if !scan {
+                match wake.recv_timeout(15_000_000_000) {
+                    .Err(.Closed) => return,
+                    .Ok(changed) => if !changed && !configured { continue },
+                    .Err(.Timeout) => (),
+                }
+            }
+            scan = false
+            let queues = systole.core.list_queues() ?? continue
+            configured = false
+            for q in queues {
+                if handle.is_stopping() || ch.is_closed() { return }
+                let .Some(push) = q.push else { continue }
+                configured = true
+                if q.paused || q.counts.ready == 0 { continue }
+                if !valid_push(push,tls) { continue }
+                let op = systole.core.Op.Claim { queues: [q.name.clone()], limit: 1, worker: "systole-push", lease_ms: 30_000 }
+                let reply = submit(ch,move op) ?? continue
+                if reply is .Claimed(jobs) {
+                    for j in jobs {
+                        scan = true
+                        deliver(ch,push,j)
+                    }
+                }
+            }
+        }
+    }
+}

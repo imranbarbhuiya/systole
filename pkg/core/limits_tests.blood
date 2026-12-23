@@ -1,0 +1,149 @@
+namespace systole.core
+
+const L: i64 = 2_000_000
+
+/// Refused as invalid, and nothing was written.
+priv fn turns_down(now: i64, move op: Op) -> bool needs { sql.Db, Zones } fails { sql.Error } {
+    let g = Group.new(now)
+    let reply = g.apply(move op)?
+    let changes = Group.finish(move g)?
+    let rows = sql"SELECT (SELECT count(*) FROM jobs) + (SELECT count(*) FROM queues) + (SELECT count(*) FROM schedules)".scalar<i64>()?
+    is_invalid(reply) && changes.jobs.is_empty() && changes.ready.is_empty() && rows == 0
+}
+
+priv fn text_of(n: u64) -> str { std.text.join(["x" for _i in 0..n], "") }
+
+test "one bad job turns the whole batch down" {
+    provide { TestDb } {
+        migrate()?
+        let ok = NewJob { queue: "q" }
+        let long = text_of(201)
+        let bad: Vec<NewJob> = [
+            NewJob { queue: "" },
+            NewJob { queue: long.clone() },
+            NewJob { queue: "a\nb" },
+            NewJob { queue: "a\u{7f}" },
+            NewJob { queue: "a\u{85}" },
+            NewJob { name: long.clone(), ..ok.clone() },
+            NewJob { name: "\t", ..ok.clone() },
+            NewJob { payload: text_of(MAX_TEXT_BYTES + 1), ..ok.clone() },
+            NewJob { priority: 101, ..ok.clone() },
+            NewJob { priority: -101, ..ok.clone() },
+            NewJob { max_attempts: 0, ..ok.clone() },
+            NewJob { max_attempts: 1_001, ..ok.clone() },
+            NewJob { start: .After { delay_ms: -1 }, ..ok.clone() },
+            NewJob { start: .After { delay_ms: std.i64.MAX }, ..ok.clone() },
+            NewJob { start: .At { unix_ms: -1 }, ..ok.clone() },
+            NewJob { start: .At { unix_ms: std.i64.MAX }, ..ok.clone() },
+            NewJob { backoff: Backoff { base_ms: -1 }, ..ok.clone() },
+            NewJob { backoff: Backoff { max_ms: std.i64.MAX }, ..ok.clone() },
+            NewJob { unique: .Some(Unique { key: "" }), ..ok.clone() },
+            NewJob { unique: .Some(Unique { key: long.clone() }), ..ok.clone() },
+            NewJob { unique: .Some(Unique { key: "k", for_ms: .Some(0) }), ..ok.clone() },
+            NewJob { unique: .Some(Unique { key: "k", for_ms: .Some(std.i64.MAX) }), ..ok.clone() },
+        ]
+        for j in bad { assert turns_down(L, .Enqueue { jobs: [ok.clone(), j.clone()] })? }
+        assert turns_down(L, .Enqueue { jobs: [] })?
+        assert turns_down(L, .Enqueue { jobs: [ok.clone() for _i in 0..1_001] })?
+    }
+}
+
+test "the edges of every job limit are allowed" {
+    provide { TestDb } {
+        migrate()?
+        let jobs: Vec<NewJob> = [
+            NewJob { queue: text_of(200), name: text_of(200), payload: text_of(MAX_TEXT_BYTES), priority: 100, max_attempts: 1_000 },
+            NewJob { queue: "é ü", priority: -100, start: .After { delay_ms: MAX_DELAY_MS }, max_attempts: 1 },
+            NewJob { queue: "q", start: .At { unix_ms: 0 }, backoff: Backoff { base_ms: 0, max_ms: 0 } },
+            NewJob { queue: "q", start: .At { unix_ms: MAX_TIME_MS }, unique: .Some(Unique { key: "k", for_ms: .Some(MAX_DELAY_MS) }) },
+        ]
+        assert run(L, .Enqueue { jobs })? is .Enqueued(made) && made.len() == 4
+    }
+}
+
+test "claims, schedules and queue settings are checked" {
+    provide { TestDb } {
+        migrate()?
+        let many: Vec<str> = ["q" for _i in 0..101]
+        assert turns_down(L, .Claim { queues: [], limit: 1, worker: "", lease_ms: 1_000 })?
+        assert turns_down(L, .Claim { queues: many, limit: 1, worker: "", lease_ms: 1_000 })?
+        assert turns_down(L, .Claim { queues: [""], limit: 1, worker: "", lease_ms: 1_000 })?
+        for limit in [0i64, -1, 1_001, std.i64.MAX] { assert turns_down(L, .Claim { queues: ["q"], limit, worker: "", lease_ms: 1_000 })? }
+        for lease_ms in [0i64, 999, 3_600_001, std.i64.MIN, std.i64.MAX] { assert turns_down(L, .Claim { queues: ["q"], limit: 1, worker: "", lease_ms })? }
+        assert turns_down(L, .Claim { queues: ["q"], limit: 1, worker: text_of(201), lease_ms: 1_000 })?
+        for n in [-1i64, 1_000_001] { assert turns_down(L, .PatchQueue { name: "q", patch: QueuePatch { max_active: .Set { to: n } } })? }
+        for r in [RateLimit { limit: 0, per_ms: 1 }, RateLimit { limit: 1, per_ms: 0 }, RateLimit { limit: std.i64.MAX, per_ms: 1 }, RateLimit { limit: 1, per_ms: std.i64.MAX }] {
+            assert turns_down(L, .PatchQueue { name: "q", patch: QueuePatch { rate: .Set { to: .Some(r) } } })?
+        }
+        for p in [("ftp://x", "whsec_a"), ("", "whsec_a"), ("http://x", "a"), ("http://x\n", "whsec_a")] {
+            assert turns_down(L, .PatchQueue { name: "q", patch: QueuePatch { push: .Set { to: .Some(Push { url: p.0.clone(), secret: p.1.clone() }) } } })?
+        }
+        let j = NewJob { queue: "q" }
+        for t in [Timing.Every { ms: 999 }, Timing.Every { ms: std.i64.MAX }, Timing.Cron { expr: "nope", timezone: "UTC" }, Timing.Cron { expr: "0 0 30 2 *", timezone: "UTC" }, Timing.Cron { expr: "@daily", timezone: "Mars/Base" }] {
+            assert turns_down(L, .PutSchedule { schedule: NewSchedule { name: "s", timing: t.clone(), job: j.clone() } })?
+        }
+        assert turns_down(L, .PutSchedule { schedule: NewSchedule { name: "", timing: .Every { ms: 1_000 }, job: j.clone() } })?
+        assert turns_down(L, .PutSchedule { schedule: NewSchedule { name: "s", timing: .Every { ms: 1_000 }, job: NewJob { start: .At { unix_ms: 5 }, ..j.clone() } } })?
+        assert turns_down(L, .PutSchedule { schedule: NewSchedule { name: "s", timing: .Every { ms: 1_000 }, job: NewJob { priority: 500, ..j.clone() } } })?
+    }
+}
+
+test "ops on a running job are checked before the lease" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(L, NewJob { queue: "q" })?
+        let lease = take(L, "q")?.lease
+        let before = find_job(id)?
+        let big = text_of(MAX_TEXT_BYTES + 1)
+        assert is_invalid(run(L, .Fail { lease, error: "", retry: .After { delay_ms: -5 } })?)
+        assert is_invalid(run(L, .Heartbeat { lease, lease_ms: 999, progress: .None })?)
+        assert is_invalid(run(L, .Heartbeat { lease, lease_ms: 1_000, progress: .Some(101) })?)
+        assert is_invalid(run(L, .Heartbeat { lease, lease_ms: 1_000, progress: .Some(-1) })?)
+        assert is_invalid(run(L, .SaveStep { lease, key: "", result: "1" })?)
+        assert is_invalid(run(L, .SaveStep { lease, key: "k", result: big.clone() })?)
+        assert is_invalid(run(L, .Wait { lease, signal: .Some(""), timeout_ms: 1 })?)
+        assert is_invalid(run(L, .Wait { lease, signal: .None, timeout_ms: -1 })?)
+        assert is_invalid(run(L, .Wait { lease, signal: .None, timeout_ms: std.i64.MAX })?)
+        assert is_invalid(run(L, .SendSignal { id, name: "\u{1}", payload: "1" })?)
+        assert is_invalid(run(L, .SendSignal { id, name: "s", payload: big.clone() })?)
+        assert finish_one(L, lease)? is .None
+        assert before is .Some(d) && d.job.state == .Active
+        let _ = put(L, NewJob { queue: "q" })?
+        let next = take(L, "q")?.lease
+        let reply = run(L, .Complete { items: [Completion { lease: next, result: .Some(big) }] })?
+        assert reply is .Completed { refusals } && refusals.len() == 1 && refusals[0] is .Some(why) && why is .Invalid(_)
+        assert job(next.id)?.state == .Active
+    }
+}
+
+test "numbers at the ends of i64 never trap" {
+    for now in [std.i64.MIN, -1i64, 0, MAX_TIME_MS, std.i64.MAX] {
+        provide { TestDb } {
+            migrate()?
+            let _ = put(now, NewJob { queue: "q", start: .After { delay_ms: MAX_DELAY_MS }, backoff: Backoff { base_ms: MAX_DELAY_MS, max_ms: MAX_DELAY_MS } })?
+            let _ = put(now, NewJob { queue: "q", unique: .Some(Unique { key: "k", for_ms: .Some(MAX_DELAY_MS) }) })?
+            let _ = run(now, .PutSchedule { schedule: NewSchedule { name: "s", timing: .Every { ms: MAX_DELAY_MS }, job: NewJob { queue: "q" } } })?
+            let _ = run(now, .PutSchedule { schedule: NewSchedule { name: "c", timing: .Cron { expr: "@yearly", timezone: "America/New_York" }, job: NewJob { queue: "q" } } })?
+            let _ = run(now, .PatchQueue { name: "q", patch: QueuePatch { rate: .Set { to: .Some(RateLimit { limit: MAX_RATE, per_ms: MAX_RATE_PER_MS }) } } })?
+            let jobs = take_all(now, "q", 9)?
+            assert jobs.len() >= 1
+            assert run(now, .Fail { lease: jobs[0].lease, error: "", retry: .Policy })? is .Moved(_)
+            for n in [std.i64.MIN, std.i64.MAX] {
+                let lease = Lease { id: n, claim_no: n }
+                assert finish_one(now, lease)? == .Some(.NotFound)
+                assert run(now, .Cancel { id: n })? == refused(.NotFound)
+            }
+            let g = Group.new(now)
+            let _ = g.tick(Retention { done_ms: std.i64.MIN, failed_ms: std.i64.MAX })?
+            let _ = Group.finish(move g)?
+            let _ = next_wake()?
+        }
+    }
+}
+
+test "a long error is cut between characters" {
+    let long = text_of(MAX_ERROR_BYTES - 1)
+    long.push("é and more")
+    assert cut_error(long) == text_of(MAX_ERROR_BYTES - 1)
+    assert cut_error("short") == "short"
+}

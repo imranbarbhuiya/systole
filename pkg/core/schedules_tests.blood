@@ -1,0 +1,144 @@
+namespace systole.core
+
+priv fn at(text: str) -> i64 fails { sql.Error } {
+    let .Ok(t) = (try std.time.parse_rfc3339(text)) else { fail .Usage }
+    t.ns / 1_000_000
+}
+
+priv fn cron_runs(expr: str, zone: str, from: str, n: u64) -> Vec<i64> needs { Zones } fails { sql.Error } {
+    let timing: Timing = .Cron { expr: expr.clone(), timezone: zone.clone() }
+    let out: Vec<i64> = []
+    let now = at(from)?
+    for _i in 0..n {
+        let .Ok(next) = (try next_run(timing, now, now)) else { fail .Usage }
+        out.push(next)
+        now = next
+    }
+    out
+}
+
+test "a time the clocks skip fires at the change, once" {
+    provide { Zones.Test } {
+        // New York goes from 02:00 to 03:00 on 14 March 2027.
+        assert cron_runs("30 2 * * *", "America/New_York", "2027-03-13T00:00:00Z", 3)? == [
+            at("2027-03-13T07:30:00Z")?,
+            at("2027-03-14T07:00:00Z")?,
+            at("2027-03-15T06:30:00Z")?,
+        ]
+    }
+}
+
+test "a time that happens twice fires the first time only" {
+    provide { Zones.Test } {
+        // New York goes from 02:00 back to 01:00 on 7 November 2027.
+        assert cron_runs("30 1 * * *", "America/New_York", "2027-11-06T12:00:00Z", 2)? == [
+            at("2027-11-07T05:30:00Z")?,
+            at("2027-11-08T06:30:00Z")?,
+        ]
+    }
+}
+
+test "a half hour change works too" {
+    provide { Zones.Test } {
+        // Lord Howe goes from 02:00 to 02:30 on 3 October 2027, and from 02:00 back to 01:30 on 4 April.
+        assert cron_runs("15 2 * * *", "Australia/Lord_Howe", "2027-10-02T00:00:00Z", 2)? == [
+            at("2027-10-02T15:30:00Z")?,
+            at("2027-10-03T15:15:00Z")?,
+        ]
+        assert cron_runs("45 1 * * *", "Australia/Lord_Howe", "2027-04-03T00:00:00Z", 2)? == [
+            at("2027-04-03T14:45:00Z")?,
+            at("2027-04-04T15:15:00Z")?,
+        ]
+    }
+}
+
+priv fn plan(name: str, timing: Timing) -> NewSchedule {
+    NewSchedule { name: name.clone(), timing: timing.clone(), job: NewJob { queue: "q", name: "report", payload: "[1]", priority: 3 } }
+}
+
+priv fn only_schedule() -> Schedule needs { sql.Db } fails { sql.Error } {
+    let all = list_schedules()?
+    let .Some(s) = all.get_cloned(0) else { fail .NotFound }
+    s
+}
+
+const S: i64 = 10_000_000
+
+test "missed runs collapse into one and an interval doesn't drift" {
+    provide { TestDb } {
+        migrate()?
+        assert run(S, .PutSchedule { schedule: plan("beat", .Every { ms: 1_000 }) })? == Reply.Done
+        assert next_wake()? == .Some(S + 1_000)
+        assert tick(S + 999)?.jobs.is_empty()
+        let changes = tick(S + 1_007)?
+        assert changes == Changes { jobs: [Event { id: 1, queue: "q", state: .Ready }], ready: ["q"] }
+        assert only_schedule()?.next_at == S + 2_000
+        assert tick(S + 7_500)?.jobs.len() == 1
+        let s = only_schedule()?
+        assert s.next_at == S + 8_000 && s.last_at == .Some(S + 7_500) && s.last_job == .Some(2)
+        assert tick(S + 8_000)?.jobs.len() == 1
+        assert only_schedule()?.next_at == S + 9_000
+        let j = job(1)?
+        assert j.schedule == .Some("beat") && j.name == "report" && j.payload == "[1]" && j.priority == 3
+    }
+}
+
+test "saving the same timing keeps the next run, a new timing or a resume starts afresh" {
+    provide { TestDb } {
+        migrate()?
+        let s = plan("s", .Every { ms: 10_000 })
+        let _ = run(S, .PutSchedule { schedule: s.clone() })?
+        let _ = run(S + 5_000, .PutSchedule { schedule: NewSchedule { job: NewJob { queue: "other" }, ..s.clone() } })?
+        assert only_schedule()?.next_at == S + 10_000 && only_schedule()?.job.queue == "other"
+        let _ = run(S + 5_000, .PutSchedule { schedule: plan("s", .Every { ms: 20_000 }) })?
+        assert only_schedule()?.next_at == S + 25_000
+        let _ = run(S + 6_000, .PutSchedule { schedule: NewSchedule { paused: true, ..plan("s", .Every { ms: 20_000 }) } })?
+        assert next_wake()? is .None
+        assert tick(S + 900_000)?.jobs.is_empty()
+        let _ = run(S + 900_000, .PutSchedule { schedule: plan("s", .Every { ms: 20_000 }) })?
+        assert tick(S + 900_000)?.jobs.is_empty()
+        assert only_schedule()?.next_at == S + 920_000
+    }
+}
+
+test "a schedule reads back as it was written" {
+    provide { TestDb } {
+        migrate()?
+        let j = NewJob {
+            queue: "q", name: "n", payload: "{}", priority: -7, start: .After { delay_ms: 250 }, max_attempts: 9,
+            backoff: Backoff { kind: .Fixed, base_ms: 5, max_ms: 6 }, unique: .Some(Unique { key: "k", for_ms: .Some(77) }),
+        }
+        let timing: Timing = .Cron { expr: "*/5 9-17 * * MON-FRI", timezone: "America/New_York" }
+        let _ = run(S, .PutSchedule { schedule: NewSchedule { name: "b", timing: timing.clone(), job: j.clone() } })?
+        let _ = run(S, .PutSchedule { schedule: plan("a", .Every { ms: 5_000 }) })?
+        let all = list_schedules()?
+        assert [s.name.clone() for s in all] == ["a", "b"]
+        assert all[1].timing == timing && all[1].job == j && all[1].last_at is .None
+    }
+}
+
+test "running a schedule by hand leaves its times alone and respects its unique key" {
+    provide { TestDb } {
+        migrate()?
+        let j = NewJob { queue: "q", unique: .Some(Unique { key: "k" }) }
+        let _ = run(S, .PutSchedule { schedule: NewSchedule { name: "s", timing: .Every { ms: 1_000 }, job: j, paused: true } })?
+        assert run(S + 5, .RunSchedule { name: "s" })? == Reply.Enqueued { jobs: [Enqueued { id: 1, duplicate: false }] }
+        assert run(S + 6, .RunSchedule { name: "s" })? == Reply.Enqueued { jobs: [Enqueued { id: 1, duplicate: true }] }
+        assert only_schedule()?.next_at == S + 1_000
+        assert run(S, .DeleteSchedule { name: "s" })? == Reply.Done
+        assert list_schedules()?.is_empty() && job(1)?.state == .Ready
+    }
+}
+
+test "a schedule whose time zone vanished waits for it instead of guessing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Zones.Test } {
+        migrate()?
+        let _ = run(S, .PutSchedule { schedule: plan("s", .Cron { expr: "* * * * *", timezone: "UTC" }) })?
+        let _ = sql"UPDATE schedules SET timezone = 'Gone/Zone'".exec()?
+        let due = only_schedule()?.next_at
+        assert tick(due)?.jobs.is_empty()
+        assert only_schedule()?.next_at == due + 60_000
+        let _ = sql"UPDATE schedules SET timezone = 'UTC'".exec()?
+        assert tick(due + 60_000)?.jobs.len() == 1
+    }
+}

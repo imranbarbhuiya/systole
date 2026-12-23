@@ -1,0 +1,29 @@
+namespace systole.app
+
+test "file-backed startup reads back the requested flush settings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("systole")?
+        defer { dir.close_quiet() }
+        let path = dir.join("jobs.db")?
+        provide { sql.sqlite.Open(path, readers: 2, trusted: true) } {
+            durable()?
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+            if std.os.target() is .MacOs { assert sql.sqlite.Sqlite.pragma_i64("fullfsync")? == 1 }
+        }
+    }
+}
+
+// Supply a locally generated fixture to time both modes without including process startup.
+test "compare file admission" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("SYSTOLE_OPEN_FIXTURE") ?? return
+        for trust in [false,true,false,true] {
+            let begin = std.sys.Clock.now()
+            provide { sql.sqlite.Open(path, readers: 2, trusted: trust) } {
+                let elapsed = (std.sys.Clock.now() - begin) / 1000
+                std.sys.Stdio.eprintln("trusted $trust open $elapsed us")
+                durable()?
+            }
+        }
+    }
+}

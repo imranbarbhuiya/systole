@@ -1,0 +1,132 @@
+import { SystoleError, isApiErrorCode } from "./errors.ts";
+import { decode, type Json } from "./json.ts";
+import { backoff, delay } from "./time.ts";
+
+export type Fetch = (url: string, init: RequestInit) => Promise<Response>;
+
+export interface TransportOptions {
+  url: string;
+  token: string | undefined;
+  fetch: Fetch;
+  timeoutMs: number;
+  retries: number;
+}
+
+export interface Call {
+  method: "GET" | "POST" | "PUT" | "DELETE";
+  path: string;
+  /** JSON text. */
+  body?: string;
+  /** Whether running it twice does no harm. Only then is it retried when the outcome is unknown. */
+  repeatable: boolean;
+  retries?: number;
+  timeoutMs?: number;
+  /** Gives up at once, throwing the signal's reason. */
+  signal?: AbortSignal;
+}
+
+export class Transport {
+  readonly #options: TransportOptions;
+  readonly #base: string;
+
+  constructor(options: TransportOptions) {
+    const url = new URL(options.url);
+    if (url.protocol !== "http:" && url.protocol !== "https:") throw new TypeError(`The server URL must be http or https: ${options.url}`);
+    this.#options = options;
+    this.#base = `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+  }
+
+  async call(call: Call): Promise<Json> {
+    const retries = call.retries ?? this.#options.retries;
+    for (let failures = 0; ; failures++) {
+      try {
+        return await this.#once(call);
+      } catch (error) {
+        const again =
+          error instanceof SystoleError &&
+          // The server refuses with `overloaded` before it writes anything.
+          (error.code === "overloaded" || (call.repeatable && error.outcomeUnknown));
+        if (!again || failures >= retries) throw error;
+        await delay(backoff(failures, 200, 5_000), call.signal);
+        call.signal?.throwIfAborted();
+      }
+    }
+  }
+
+  /** Opens the event stream. The caller reads the body and owns `signal`. */
+  async open(path: string, signal: AbortSignal): Promise<ReadableStream<Uint8Array>> {
+    const response = await this.#fetch({ method: "GET", path, repeatable: true }, "text/event-stream", signal).catch((cause: unknown) => {
+      throw noAnswer("GET", path, signal.aborted ? signal.reason : cause);
+    });
+    if (!response.ok) throw failure("GET", path, response.status, await response.text());
+    if (response.body === null) throw new SystoleError("unexpected_response", `GET ${path}: no body`, { status: response.status });
+    return response.body;
+  }
+
+  async #once(call: Call): Promise<Json> {
+    call.signal?.throwIfAborted();
+    const controller = new AbortController();
+    const giveUp = () => controller.abort(call.signal?.reason);
+    call.signal?.addEventListener("abort", giveUp);
+    const timeoutMs = call.timeoutMs ?? this.#options.timeoutMs;
+    const timer = setTimeout(() => controller.abort(new Error(`no answer in ${Math.round(timeoutMs)} ms`)), timeoutMs);
+    try {
+      let status: number;
+      let text: string;
+      try {
+        const response = await this.#fetch(call, "application/json", controller.signal);
+        status = response.status;
+        text = await response.text();
+      } catch (cause) {
+        call.signal?.throwIfAborted();
+        throw noAnswer(call.method, call.path, controller.signal.aborted ? controller.signal.reason : cause);
+      }
+      if (status < 200 || status > 299) throw failure(call.method, call.path, status, text);
+      try {
+        return decode(text);
+      } catch (cause) {
+        throw new SystoleError("unexpected_response", `${call.method} ${call.path}: the answer is not JSON`, { status, cause });
+      }
+    } finally {
+      clearTimeout(timer);
+      call.signal?.removeEventListener("abort", giveUp);
+    }
+  }
+
+  #fetch(call: Call, accept: string, signal: AbortSignal): Promise<Response> {
+    const headers: Record<string, string> = { accept };
+    if (this.#options.token !== undefined) headers["authorization"] = `Bearer ${this.#options.token}`;
+    if (call.body !== undefined) headers["content-type"] = "application/json";
+    return this.#options.fetch(this.#base + call.path, {
+      method: call.method,
+      headers,
+      signal,
+      // Following one could hand the token or a payload to another host.
+      redirect: "error",
+      ...(call.body === undefined ? {} : { body: call.body }),
+    });
+  }
+}
+
+function noAnswer(method: string, path: string, cause: unknown): SystoleError {
+  const parts = [cause, cause instanceof Error ? cause.cause : undefined].flatMap((error) => (error instanceof Error && error.message ? [error.message] : []));
+  return new SystoleError("network", `${method} ${path}: ${parts.join(": ") || "request failed"}`, { cause });
+}
+
+function failure(method: string, path: string, status: number, text: string): SystoleError {
+  try {
+    const answer = decode(text);
+    if (typeof answer === "object" && answer !== null && !Array.isArray(answer)) {
+      const error = answer["error"];
+      if (typeof error === "object" && error !== null && !Array.isArray(error)) {
+        const { code, message } = error;
+        if (typeof code === "string" && isApiErrorCode(code)) {
+          return new SystoleError(code, `${method} ${path}: ${typeof message === "string" ? message : code}`, { status });
+        }
+      }
+    }
+  } catch {
+    // Not JSON: handled below like any other foreign answer.
+  }
+  return new SystoleError("unexpected_response", `${method} ${path}: HTTP ${status}`, { status });
+}

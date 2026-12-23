@@ -41,7 +41,7 @@ priv fn send_hook(req: http.ClientRequest) -> http.ClientResponse
     }
 }
 
-priv fn deliver(ch: std.sync.Channel<Request>, push: systole.core.Push, j: systole.core.Claimed)
+priv fn deliver(handle: http.ServerHandle, ch: std.sync.Channel<Request>, push: systole.core.Push, j: systole.core.Claimed)
     needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     let failed = systole.core.Op.Fail { lease: j.lease, error: "Webhook delivery failed", retry: .Policy }
@@ -53,8 +53,8 @@ priv fn deliver(ch: std.sync.Channel<Request>, push: systole.core.Push, j: systo
             .Err(_) => move failed,
         },
     }
-    // If shutdown or a full channel prevents the acknowledgement, the lease will expire.
-    if std.tasks.scope_cancelled() { return }
+    // The scheduler returns interrupted leases through the writer.
+    if handle.is_stopping() || std.tasks.scope_cancelled() { return }
     if (try submit(ch,move op)).is_err() { return }
 }
 
@@ -63,25 +63,27 @@ priv const PER_QUEUE: u64 = 2
 
 priv struct Delivery { push: systole.core.Push, job: systole.core.Claimed }
 
-priv fn courier(work: std.sync.Channel<Delivery>, done: std.sync.Channel<str>, wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>)
+priv struct InFlight { queue: str, lease: systole.core.Lease }
+
+priv fn courier(handle: http.ServerHandle, work: std.sync.Channel<Delivery>, done: std.sync.Channel<systole.core.Lease>, wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>)
     needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     while !std.tasks.scope_cancelled() {
         let item = work.recv() ?? break
         if work.is_closed() { break }
-        deliver(ch,item.push,item.job)
-        let _ = done.try_send(item.job.queue.clone())
+        deliver(handle,ch,item.push,item.job)
+        if handle.is_stopping() { break }
+        let _ = done.try_send(item.job.lease)
         let _ = wake.try_send(false)
     }
 }
 
 // Only the scheduler updates the active list. Work plus completed messages
 // can never exceed the number of slots, even with a slow or stuck endpoint.
-priv fn schedule_push(work: std.sync.Channel<Delivery>, done: std.sync.Channel<str>,
+priv fn schedule_push(mut active: Vec<InFlight>, work: std.sync.Channel<Delivery>, done: std.sync.Channel<systole.core.Lease>,
                       wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: http.ServerHandle, tls: bool)
     needs { sql.Db }
 {
-    let active: Vec<str> = []
     let configured = false
     let cursor: u64 = 0
     let first = true
@@ -99,8 +101,13 @@ priv fn schedule_push(work: std.sync.Channel<Delivery>, done: std.sync.Channel<s
                 if changed { refresh = true }
             }
         }
-        while done.try_recv() is .Ok(name) {
-            if (try active.index_of(name)) is .Ok(i) { let _ = active.try_remove(i) }
+        while done.try_recv() is .Ok(lease) {
+            for i in 0..active.len() {
+                if active[i].lease == lease {
+                    let _ = active.try_remove(i)
+                    break
+                }
+            }
         }
         if active.len() == MAX_DELIVERIES || (!refresh && !configured) { continue }
         let queues = systole.core.push_queues() ?? continue
@@ -114,7 +121,7 @@ priv fn schedule_push(work: std.sync.Channel<Delivery>, done: std.sync.Channel<s
             let .Some(push) = q.push else { continue }
             if q.paused || q.counts.ready == 0 || !valid_push(push,tls) { continue }
             let free = PER_QUEUE
-            for name in active { if name == q.name && free > 0 { free -= 1 } }
+            for slot in active { if slot.queue == q.name && free > 0 { free -= 1 } }
             if free == 0 { continue }
             let limit = std.num.min(free, MAX_DELIVERIES - active.len()).to_i64()
             let op = systole.core.Op.Claim { queues: [q.name.clone()], limit, worker: "systole-push", lease_ms: 30_000 }
@@ -123,8 +130,8 @@ priv fn schedule_push(work: std.sync.Channel<Delivery>, done: std.sync.Channel<s
             while !jobs.is_empty() {
                 let job = jobs.pop() ?? break
                 let target = systole.core.Push { url: push.url.clone(), secret: push.secret.clone() }
+                active.push(InFlight { queue: q.name.clone(), lease: job.lease })
                 if work.try_send(Delivery { push: target, job }).is_err() { return }
-                active.push(q.name.clone())
             }
         }
     }
@@ -135,18 +142,33 @@ priv fn push_loop(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, h
 {
     let work = std.sync.Channel.new<Delivery>(MAX_DELIVERIES)
     defer work.release()
-    let done = std.sync.Channel.new<str>(MAX_DELIVERIES)
+    let done = std.sync.Channel.new<systole.core.Lease>(MAX_DELIVERIES)
     defer done.release()
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         for _ in 0..MAX_DELIVERIES {
-            let task = fork { courier(work,done,wake,ch) }
+            let task = fork { courier(handle,work,done,wake,ch) }
             workers.push_linear(move task)
         }
-        schedule_push(work,done,wake,ch,handle,tls)
+        let active: Vec<InFlight> = []
+        schedule_push(mut active,work,done,wake,ch,handle,tls)
         // ClientFetch observes native task cancellation in socket waits.
         // Cancel only this nested scope. The writer still drains normally.
         work.close()
+        // A late result and Wait are fenced by the same claim number. Only
+        // one can win. Queue even under pressure before closing the writer.
+        for slot in active {
+            let result = std.sync.Channel.new<systole.core.Reply>(1)
+            defer result.release()
+            let op = systole.core.Op.Wait { lease: slot.lease, signal: .None, timeout_ms: 1 }
+            match ch.send(Request { op, answer: .Waiter(result.sink()) }) {
+                .Ok(_) => { let _ = try result.recv() },
+                .Err(err) => match move err {
+                    .Full(x) => reject(move x),
+                    .Closed(x) => reject(move x),
+                },
+            }
+        }
         std.tasks.scope_token().cancel()
         scheduler_done.notify_all()
         for task in move workers { task.join_ok() }

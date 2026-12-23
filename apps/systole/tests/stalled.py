@@ -50,5 +50,6 @@ with tempfile.TemporaryDirectory() as directory:
     copy = tmp / "copy.db"
     shutil.copy(tmp / "systole.db", copy)
     with contextlib.closing(sqlite3.connect(copy)) as db:
-        assert db.execute("SELECT state FROM jobs").fetchall() == [(1,)]
+        state = db.execute("SELECT state, attempt FROM jobs").fetchone()
+        assert state in ((0,0), (2,0)), state
     print("ok stalled transport, checkpoint and prompt shutdown", elapsed)

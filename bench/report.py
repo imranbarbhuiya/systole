@@ -79,8 +79,8 @@ def report(folder):
                                           r["resources"]["after"] - r["resources"]["before"]]])
     metrics("Server and store distribution, MiB", ["Compressed", "Installed"],
             lambda r: [r["size"][key] / 2**20 for key in ("download", "installed")])
-    table("SIGKILL during single enqueues", ["Confirmed", "Missing", "Missing / confirmed per run", "Flush policy"],
-          lambda t, group: [summary([r["crash"][k] for r in group]) for k in ("confirmed", "missing")]
+    table("SIGKILL during single enqueues", ["Confirmed", "Missing", "Damaged", "Missing / confirmed per run", "Flush policy"],
+          lambda t, group: [summary([r["crash"][k] for r in group]) for k in ("confirmed", "missing", "corrupt")]
           + [", ".join(f"{r['crash']['missing']}/{r['crash']['confirmed']}" for r in group), cfg["tools"][t]["flush"]])
     print("\nSIGKILL leaves the OS page cache intact. This does not simulate power loss.")
     if invalid:

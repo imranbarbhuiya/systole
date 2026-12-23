@@ -1,9 +1,97 @@
 # Systole
 
-A background job server in one small program. No Redis, no Postgres: jobs live in one SQLite file, and any language can use it over HTTP.
+A background job server in one small program. Jobs live in one SQLite file, and any language can use it over HTTP. No Redis, no Postgres.
 
-> **Being built.** Nothing here is ready to use yet. [docs/design.md](docs/design.md) says what it will do.
+> **Early.** Version 0.1 is written in [Blood](https://github.com/anomalyco/blood), a language that is itself pre-alpha. It is tested hard, but nobody has run it in production yet.
 
-Written in [Blood](https://github.com/anomalyco/blood), which is itself pre-alpha.
+- **Queues** with priorities, delays, retries with backoff, rate limits, a cap on running jobs, and duplicate protection.
+- **Schedules** with cron or fixed intervals, in any time zone.
+- **Workflows** that save each step, sleep for days, wait for a person's approval, and go on after a crash.
+- **Push queues** that POST signed webhooks, so you don't need a worker.
+- **A live dashboard**, Prometheus metrics, and an MCP server for AI agents, all built in.
 
-MIT licensed.
+## Start
+
+Get it for macOS (`macos-arm64`, version 15 or newer) or Linux (`linux-amd64`, `linux-arm64`):
+
+```sh
+curl -fsSL https://github.com/imranbarbhuiya/systole/releases/latest/download/systole-macos-arm64.tar.gz | tar xz
+./systole serve
+```
+
+Or with Docker, which needs a token because it listens to other machines:
+
+```sh
+docker run -p 7717:7717 -v systole:/data -e SYSTOLE_TOKEN=change-me ghcr.io/imranbarbhuiya/systole:latest
+```
+
+Open http://127.0.0.1:7717 for the dashboard, and add a job:
+
+```sh
+curl http://127.0.0.1:7717/v1/jobs -H 'content-type: application/json' \
+  -d '{"queue":"mail","name":"welcome","payload":{"to":"ada@example.com"}}'
+```
+
+## Run jobs
+
+With the [TypeScript client](sdk/typescript/README.md):
+
+```ts
+import { Systole, Worker } from "systole";
+
+const systole = new Systole();
+
+new Worker(systole, {
+  queues: ["mail"],
+  handlers: {
+    welcome: async ({ to }, ctx) => {
+      await ctx.step("send", () => sendWelcome(to));
+      await ctx.sleep("a-day", 24 * 60 * 60 * 1000);
+      await ctx.step("tips", () => sendTips(to));
+    },
+  },
+}).start();
+```
+
+From any other language, a worker is three calls: `POST /v1/claim`, do the work, `POST /v1/jobs/{id}/complete` or `/fail`. `GET /v1/events` tells it when to claim. The [HTTP API](docs/design.md#http-api) has every route.
+
+## What it promises
+
+- **A confirmed job is never lost.** The server answers only after the job is flushed to disk. Tests cut the power at every disk write, and kill the server under load.
+- **A job can run more than once**, if a worker dies or loses its network. Use the job's id to make repeats harmless. No queue can honestly promise "exactly once" for your side effects.
+- **An old worker can't overwrite a new one.** Every claim gets its own lease.
+
+## How it compares
+
+Medians of five runs on one GitHub Linux machine, with 16 clients or workers:
+
+| | Enqueue/s | Complete/s | Pickup p50 | Server memory, peak | Download | Confirmed jobs lost after `kill -9` |
+|---|---:|---:|---:|---:|---:|---:|
+| **Systole 0.1.0** | 5,337 | 4,990 | 1.7 ms | 87 MiB | 3.9 MiB | 0 |
+| BullMQ, Redis flushing every write | 11,842 | 6,114 | 1.2 ms | 135 MiB | 56 MiB | 0 |
+| BullMQ, Redis defaults | 22,141 | 12,773 | 0.6 ms | 92 MiB | 56 MiB | all |
+| Faktory | 22,960 | 7,170 | 0.4 ms | 59 MiB | 13 MiB | all |
+| beanstalkd, flushing every write | 8,111 | 7,010 | 0.4 ms | 83 MiB | 0.1 MiB | 0 |
+| River | 4,035 | 6,058 | 1.5 ms | 719 MiB | 162 MiB | 0 |
+| Graphile Worker | 3,132 | 3,904 | 1.4 ms | 334 MiB | 162 MiB | 0 |
+| pg-boss | 1,554 | 3,916 | 3.2 ms | 467 MiB | 162 MiB | 0 |
+
+"All" means about 1,100 jobs in each run, added seconds before the kill: those setups save to disk only now and then. Memory and download are the server with its store, so Postgres or Redis for most. With a single worker, Systole completes 444 jobs/s, the slowest here. [Every number, with ranges](bench/results/v0.1.0.md), and [how to run it yourself](bench/README.md).
+
+**Pick something else if** you need several servers for failover (Systole is one process on one machine), jobs that commit together with your Postgres data (River, Graphile Worker or pg-boss), or years of production use (Sidekiq, BullMQ, Celery).
+
+## Security
+
+It listens on `127.0.0.1` unless you set `SYSTOLE_TOKEN`. There is no TLS yet, so put Caddy or nginx in front of it on a network. Payloads are stored as plain text. Report problems through [a private advisory](https://github.com/imranbarbhuiya/systole/security/advisories/new).
+
+## Build it yourself
+
+Install [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 16 or newer, then:
+
+```sh
+blood pkg fetch
+blood test pkg/ apps/
+blood build systole.app.main -o systole
+```
+
+[docs/design.md](docs/design.md) explains how it works and why. MIT licensed.

@@ -49,8 +49,8 @@ jobs:
 
   publish:
     needs: build
-    # A trial run checks the image even when no Mac is free.
-    if: ${{ !cancelled() && (github.ref_type != 'tag' || needs.build.result == 'success') }}
+    # GitHub is often out of Macs. The release stays a draft, so that build can be added by hand.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -66,6 +66,7 @@ jobs:
           merge-multiple: true
       - name: Pack
         run: |
+          ls dist/linux-amd64/systole dist/linux-arm64/systole
           mkdir out
           for dir in dist/*/; do
             name=$(basename "$dir")
@@ -118,4 +119,4 @@ jobs:
       - if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" out/* --generate-notes --title "Systole ${GITHUB_REF_NAME#v}"
+        run: gh release create "$GITHUB_REF_NAME" out/* --draft --generate-notes --title "Systole ${GITHUB_REF_NAME#v}"

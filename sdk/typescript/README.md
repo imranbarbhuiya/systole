@@ -2,7 +2,11 @@
 
 The TypeScript client and worker for [Systole](https://github.com/imranbarbhuiya/systole), a background job server. For Node 22+, Bun and Deno. No dependencies.
 
-> **Being built.** Not on npm yet.
+Not on npm yet. Install it from a release:
+
+```sh
+npm install https://github.com/imranbarbhuiya/systole/releases/latest/download/systole-typescript.tgz
+```
 
 ```ts
 import { Systole, Worker } from "systole";

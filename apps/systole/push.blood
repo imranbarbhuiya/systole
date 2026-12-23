@@ -119,7 +119,7 @@ priv fn schedule_push(mut active: Vec<InFlight>, work: std.sync.Channel<Delivery
             let q = queues.get_view(cursor) ?? break
             cursor += 1
             let .Some(push) = q.push else { continue }
-            if q.paused || q.counts.ready == 0 || !valid_push(push,tls) { continue }
+            if q.paused || q.counts.ready == q.counts.scheduled || !valid_push(push,tls) { continue }
             let free = PER_QUEUE
             for slot in active { if slot.queue == q.name && free > 0 { free -= 1 } }
             if free == 0 { continue }

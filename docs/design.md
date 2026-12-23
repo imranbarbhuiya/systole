@@ -112,7 +112,7 @@ JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. C
 | `POST /v1/jobs/{id}/signals/{name}` | Any JSON body. Saved even if the job isn't waiting yet; first one wins |
 | `GET /v1/queues`, `GET/PUT /v1/queues/{q}` | Stats; `{"paused"?,"max_active"?,"rate_limit"?: {"limit","per_ms"} or null, "push"?: {"url","secret"} or null}`. Reads never return the secret |
 | `GET /v1/schedules`, `PUT/DELETE /v1/schedules/{name}`, `POST /v1/schedules/{name}/run` | `{"cron" or "every_ms","timezone"?,"job":{..},"paused"?}` |
-| `GET /v1/events?queues=a,b` | SSE. `ready` `{"queue"}` when a queue has work; `job` `{"id","queue","state"}` on changes |
+| `GET /v1/events?queues=a,b` | SSE. `ready` `{"queue"}` when a queue has work; `job` `{"id","queue","state"}` on changes. Without `queues`, every queue |
 | `GET /healthz`, `/readyz`, `/metrics` | Metrics in Prometheus text |
 | `GET /` | Dashboard, embedded in the program |
 | `POST /mcp` | MCP server for agents |
@@ -153,7 +153,7 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 |---|---|
 | Job | `{"id","queue","name","state","priority","run_at","attempt","max_attempts","worker","lease_until","backoff":{"kind","base_ms","max_ms"},"unique_key","schedule","created_at","started_at","finished_at","progress","error","result","payload"}` |
 | One job | The job, plus `"attempts":[{"attempt","worker","started_at","ended_at","error"}]`, `"steps":[{"key","result"}]`, `"signals":[{"name","payload"}]` |
-| Job list | `{"jobs":[..]}`, without `payload` and `result`, which can be large |
+| Job list | `{"jobs":[..]}`, without `payload` and `result`, and with `error` cut to 1,000 characters |
 | Enqueue | `{"id","duplicate"}`, batch `{"jobs":[{"id","duplicate"}]}` |
 | Claim | `{"jobs":[{"id","lease","queue","name","payload","attempt","max_attempts","lease_until","steps","signals"}]}` |
 | Batch complete | `{"results":[{"ok":true} or {"error":{"code","message"}}]}`, in order |
@@ -164,7 +164,7 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 | Schedules | `{"schedules":[{"name","cron","every_ms","timezone","job","paused","next_at","last_at","last_job"}]}` |
 | Everything else | `{"ok":true}` |
 
-`state` is `scheduled`, `ready`, `active`, `waiting`, `completed`, `failed` or `cancelled`. Filtering by `ready` includes scheduled jobs.
+`state` is `scheduled`, `ready`, `active`, `waiting`, `completed`, `failed` or `cancelled`. Filtering by `ready` includes scheduled jobs, `scheduled` gives only those.
 
 **Idle workers don't poll.** A worker opens one event stream, and claims when it sees `ready`, plus once every 15 s in case an event was dropped. Events are hints. The database is the truth.
 

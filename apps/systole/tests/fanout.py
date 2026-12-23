@@ -10,13 +10,13 @@ import time
 from boundaries import request, server
 
 
-def stream(stack, port, jobs, small=False):
+def stream(stack, port, jobs, small=False, queues=""):
     s = stack.enter_context(socket.socket())
     s.settimeout(4)
     if small:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
     s.connect(("127.0.0.1", port))
-    query = "?jobs=true" if jobs else ""
+    query = "?jobs=true" if jobs else ("?queues=" + queues if queues else "")
     s.sendall(f"GET /v1/events{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
     head = b""
     while b"\r\n\r\n" not in head:
@@ -60,6 +60,21 @@ def run(count, jobs, read, rounds):
     print(f"peak child RSS so far {peak} KiB, load {os.getloadavg()}", flush=True)
 
 
+def filtered():
+    with tempfile.TemporaryDirectory() as directory, server(directory) as (port, _), contextlib.ExitStack() as stack:
+        other = stream(stack, port, False, queues="other")
+        worker = stream(stack, port, False, queues="q0")
+        publish(port, 1, 65)
+        assert request(port, "POST", "/v1/jobs", {"queue": "other"})[0] == 201
+        for s, q in ((worker, b"q0"), (other, b"other")):
+            frame = b""
+            while b"\n\n" not in frame:
+                part = s.recv(1024)
+                assert part
+                frame += part
+            assert frame.startswith(b"event: ready") and q in frame, frame[:100]
+
+
 def stalled():
     with tempfile.TemporaryDirectory() as directory, server(directory) as (port, _), contextlib.ExitStack() as stack:
         s = stream(stack, port, True, small=True)
@@ -79,6 +94,7 @@ if __name__ == "__main__":
     if soft < 1500:
         resource.setrlimit(resource.RLIMIT_NOFILE, (1500, hard))
     run(1, True, True, 1)
+    filtered()
     stalled()
     if "--small" not in sys.argv:
         run(400, False, False, 12)

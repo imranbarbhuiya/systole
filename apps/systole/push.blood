@@ -162,7 +162,7 @@ priv fn push_loop(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, h
             defer result.release()
             let op = systole.core.Op.Wait { lease: slot.lease, signal: .None, timeout_ms: 1 }
             match ch.send(Request { op, answer: .Waiter(result.sink()) }) {
-                .Ok(_) => { let _ = try result.recv() },
+                .Ok(_) => { let _ = result.recv() ?? break },
                 .Err(err) => match move err {
                     .Full(x) => reject(move x),
                     .Closed(x) => reject(move x),

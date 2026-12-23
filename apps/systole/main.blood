@@ -5,7 +5,9 @@ priv struct Control { inner: std.sync.Shared<ReactorState> }
 
 priv fn wake_server(h: Control) { std.sync.Shared.with(h.inner, |s: ReactorState| { s.waker.wake() }) }
 priv fn stop_server(h: Control) {
-    std.sync.Shared.with(h.inner, |s: ReactorState| { s.stopping.store(true,.Release); s.waker.wake() })
+    std.sync.Shared.with(h.inner, |s: ReactorState| {
+        if !s.stopping.swap(true,.AcqRel) { s.waker.wake() }
+    })
 }
 priv fn stopping(h: Control) -> bool {
     std.sync.Shared.with(h.inner, |s: ReactorState| -> bool { s.stopping.load(.Acquire) })
@@ -64,7 +66,7 @@ priv fn serve(config: Config, token: str, connections: u64, hub: std.sync.Mutex<
     let port = std.sys.Net.local_port(listener)?
     let (cycle,reactor,transport) = http.SignalCycle.open(listener,signals,http.ServeOptions {
         max_conns: connections, tick_ms: .Some(100),
-        config: .{ max_body: BODY_LIMIT, idle_ms: 120_000, read_progress_ms: 15_000, linger_ms: 0, queue_at_cap: true },
+        config: .{ max_body: BODY_LIMIT, idle_ms: 120_000, read_progress_ms: 15_000, queue_at_cap: true },
     })?
     defer { cycle.close(mut reactor); reactor.close_sockets(transport) }
     let state = ReactorState { waker: reactor.waker()?, stopping: std.sync.Atomic.new<bool>(false), missed: std.sync.Atomic.new<bool>(false) }
@@ -103,7 +105,12 @@ priv fn serve(config: Config, token: str, connections: u64, hub: std.sync.Mutex<
                         continue
                     }
                     let lost = std.sync.Shared.with(handle.inner, |s: ReactorState| -> bool { s.missed.swap(false,.AcqRel) })
-                    let notice: Option<Notice> = if lost { .Some(Notice.Refresh) } else { notices.try_recv().ok() }
+                    let notice: Option<Notice> = if lost {
+                        // A refresh covers the older hints too. Bound each
+                        // drain even when the writer keeps filling the queue.
+                        for _ in 0..8 { if notices.try_recv().is_err() { break } }
+                        .Some(Notice.Refresh)
+                    } else { notices.try_recv().ok() }
                     if notice is .Some(n) {
                         std.sync.Mutex.with(hub, |mut subs: std.Map<u64,Subscriber>| {
                             fanout(mut reactor,transport,now.ms,subs,n)

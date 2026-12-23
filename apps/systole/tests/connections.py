@@ -47,6 +47,19 @@ class Connections(unittest.TestCase):
             with self.subTest("partial header"):
                 self.assertIn(drip.recv(200).split(b" ")[0], (b"", b"HTTP/1.1"))
 
+    def test_rejected_upload(self):
+        with server(self.path) as (port, _), socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            s.settimeout(4)
+            s.connect(("127.0.0.1", port))
+            body = b"x" * 1048580
+            s.sendall(f"POST /v1/jobs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {len(body)}\r\n\r\n".encode())
+            # The server may have already rejected the header while this
+            # upload is in flight. A reset would mask the 413 from the client.
+            time.sleep(0.05)
+            s.sendall(body)
+            self.assertIn(b"413", s.recv(256))
+
     def test_pressure(self):
         with server(self.path, (128,128)) as (port, _), contextlib.ExitStack() as stack:
             def connect():
@@ -88,6 +101,10 @@ class Connections(unittest.TestCase):
                 self.assertTrue(r.will_close, i)
                 self.assertEqual(json.loads(r.read())["error"]["code"], "overloaded")
             self.assertEqual(request(port,"GET","/healthz")[0], 200)
+            for _ in range(20):
+                s = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=2))
+                s.sendall(f"GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+            self.assertEqual(request(port, "GET", "/healthz")[0], 200)
             stack.close()
             time.sleep(0.15)
             with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=2)) as c:

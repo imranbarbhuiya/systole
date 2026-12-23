@@ -3,7 +3,12 @@ namespace systole.app
 // The HTTP transport's whole-request timeout also covers time between
 // requests. Keep separate deadlines for the first header and for reuse.
 @derive(Copy)
-priv enum Peer { First(u64), Busy, Idle(u64), Stream }
+priv enum Peer { First(u64), Busy, Get, Idle(u64), Stream }
+
+// The peer may already be gone. Leave close and deregistration to the reactor.
+priv fn disconnect(raw: i32) needs { std.os.Libc } {
+    let _ = std.os.Libc.shutdown(raw,2) ?? return
+}
 
 priv fn expire(limit: u64, peers: std.sync.Mutex<std.Map<i32,Peer>>, now: u64) needs { std.os.Libc } {
     std.sync.Mutex.with(peers, |mut table: std.Map<i32,Peer>| {
@@ -15,10 +20,7 @@ priv fn expire(limit: u64, peers: std.sync.Mutex<std.Map<i32,Peer>>, now: u64) n
                 .Idle(at) => now >= at / 1_000_000 + 65_000,
                 _ => false,
             }
-            if due {
-                // The reactor owns close and poll deregistration.
-                let _ = try std.os.Libc.shutdown(table.keys_view()[i],2)
-            }
+            if due { disconnect(table.keys_view()[i]) }
         }
     })
 }
@@ -34,7 +36,7 @@ priv fn evict_idle(mut table: std.Map<i32,Peer>) needs { std.os.Libc } {
     }
     if victim is .Some(raw) {
         table.insert(raw,.Busy)
-        let _ = try std.os.Libc.shutdown(raw,2)
+        disconnect(raw)
     }
 }
 
@@ -69,16 +71,17 @@ priv layer Connections(limit: u64, peers: std.sync.Mutex<std.Map<i32,Peer>>): st
                 let from = if before >= 3 { before - 3 } else { 0 }
                 if from > data.len || std.bytes.find(data,from,data.len,"\r\n\r\n") == data.len { return }
             } else if !(peer is .Idle) { return }
-            table.insert(raw,.Busy)
+            table.insert(raw,if std.bytes.starts_with(data,"GET ") { Peer.Get } else { Peer.Busy })
         })
         n
     }
 
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
         let raw = fd.borrow().raw_fd()
-        let stream = std.sync.Mutex.with(peers, |mut table: std.Map<i32,Peer>| -> bool {
-            table.get_cloned(raw) is .Some(.Stream)
+        let peer = std.sync.Mutex.with(peers, |mut table: std.Map<i32,Peer>| -> Peer {
+            table.get_cloned(raw) ?? Peer.Busy
         })
+        let stream = peer is .Stream
         let data = tx.view_of()
         if !stream && from == 0 && std.bytes.starts_with(data,"HTTP/") {
             let end = std.bytes.find(data,0,data.len,"\r\n\r\n")
@@ -97,6 +100,13 @@ priv layer Connections(limit: u64, peers: std.sync.Mutex<std.Map<i32,Peer>>): st
             },
         }
         if stream && from + n < data.len { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
+        // A refused stream has no upload to drain. Do not let an unread
+        // 503 hold one of the remaining ordinary request slots in linger.
+        if peer is .Get && from + n == data.len && std.bytes.starts_with(data,"HTTP/1.1 503") &&
+            std.bytes.find(data,0,data.len,"\r\nConnection: close\r\n") < data.len {
+            disconnect(raw)
+            return n
+        }
         if !stream && from + n == data.len && !std.bytes.starts_with(data,"HTTP/1.1 100") {
             let now = std.sys.Clock.now()
             std.sync.Mutex.with(peers, |mut table: std.Map<i32,Peer>| { table.insert(raw,.Idle(now)) })

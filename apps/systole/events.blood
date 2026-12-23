@@ -7,14 +7,28 @@ priv service Hints {
 // Nothing queued here contains payloads. Bound both the number of commits
 // and the work one large commit can leave for the reactor.
 priv const FRAME_BYTES: u64 = 8192
-priv enum Notice { Refresh, Changes(systole.core.Changes) }
+priv enum Notice { Refresh, Changes { events: systole.core.Changes, refresh_jobs: bool } }
+
+// A large enqueue on one queue should not make every worker claim. Keep
+// normal ready and cancellation hints for workers within the same bounds.
+priv fn compress(move changes: systole.core.Changes) -> Notice {
+    if changes.ready.len() > 64 { return .Refresh }
+    if changes.jobs.len() <= 64 { return .Changes { events: move changes, refresh_jobs: false } }
+    let systole.core.Changes { jobs, ready } = move changes
+    let cancelled: Vec<systole.core.Event> = []
+    for e in move jobs {
+        if e.state is .Cancelled {
+            if cancelled.len() >= 64 { return .Refresh }
+            cancelled.push(move e)
+        }
+    }
+    .Changes { events: systole.core.Changes { jobs: cancelled, ready }, refresh_jobs: true }
+}
 
 priv layer Outgoing(handle: Control, notices: std.sync.Channel<Notice>): Hints {
     fn offer(move changes: systole.core.Changes) {
         if !changes.jobs.is_empty() || !changes.ready.is_empty() {
-            let notice = if changes.jobs.len() > 64 || changes.ready.len() > 64 {
-                Notice.Refresh
-            } else { Notice.Changes(move changes) }
+            let notice = compress(move changes)
             if notices.try_send(move notice).is_err() {
                 std.sync.Shared.with(handle.inner, |s: ReactorState| { s.missed.store(true,.Release) })
             }
@@ -32,7 +46,8 @@ priv fn refresh(mut buf: std.bytes.Bytes) {
 
 priv fn encode_notice(mut buf: std.bytes.Bytes, notice: Notice, queues: Vec<str>, jobs: bool) {
     buf.clear()
-    let .Changes(events) = notice else { refresh(mut buf); return }
+    let .Changes { events, refresh_jobs } = notice else { refresh(mut buf); return }
+    if jobs && refresh_jobs { refresh(mut buf); return }
     for e in events.jobs {
         if !jobs && !(e.state is .Cancelled) { continue }
         if !queues.is_empty() && !queues.contains(e.queue) { continue }

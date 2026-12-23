@@ -66,11 +66,11 @@ priv const V1: str = """
     CREATE UNIQUE INDEX schedules_name ON schedules(name);
     CREATE INDEX schedules_due ON schedules(paused, next_at);
     CREATE TABLE steps(
-      job_id INTEGER NOT NULL, key TEXT NOT NULL, result TEXT NOT NULL, at INTEGER NOT NULL,
+      job_id INTEGER NOT NULL, key TEXT NOT NULL, result TEXT NOT NULL, seq INTEGER NOT NULL,
       PRIMARY KEY(job_id, key)
     ) WITHOUT ROWID;
     CREATE TABLE signals(
-      job_id INTEGER NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL,
+      job_id INTEGER NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL, seq INTEGER NOT NULL,
       PRIMARY KEY(job_id, name)
     ) WITHOUT ROWID;
     CREATE TABLE attempts(

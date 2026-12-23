@@ -10,7 +10,6 @@ priv struct MJob {
     /// Ready, but nothing has looked at it since it came due.
     priv asleep: bool,
     priv wait_for: Option<str>,
-    priv cancelled_running: bool,
     priv key_for: Option<i64>,
 }
 
@@ -110,13 +109,11 @@ priv fn m_release(mut m: Model, i: u64, run_at: i64, now: i64) {
     m.jobs[i].d.job.finished_at = .None
     m.jobs[i].asleep = run_at > now
     m.jobs[i].wait_for = .None
-    m.jobs[i].cancelled_running = false
 }
 
 priv fn m_end(mut m: Model, i: u64, to: State, now: i64) {
     let id = m.jobs[i].d.job.id
     let running = m.jobs[i].d.job.state is .Active
-    m.jobs[i].cancelled_running = to is .Cancelled && running
     if !running { m.jobs[i].d.job.claim_no += 1 }
     m.jobs[i].d.job.state = to
     m.jobs[i].d.job.finished_at = .Some(now)
@@ -172,7 +169,7 @@ priv fn m_insert(mut m: Model, j: NewJob, now: i64) -> Enqueued {
         claim_no: 0, lease_until: 0, worker: "", backoff: j.backoff, unique_key: key.clone(), schedule: .None, created_at: now, started_at: .None,
         finished_at: .None, progress: 0, error: .None, result: .None, payload: j.payload.clone(),
     }
-    m.jobs.push(MJob { d: JobDetail { job: row, attempts: [], steps: [], signals: [] }, until: 0, asleep: run_at > now, wait_for: .None, cancelled_running: false, key_for })
+    m.jobs.push(MJob { d: JobDetail { job: row, attempts: [], steps: [], signals: [] }, until: 0, asleep: run_at > now, wait_for: .None, key_for })
     Enqueued { id, duplicate: false }
 }
 
@@ -262,7 +259,9 @@ priv fn m_apply(mut m: Model, op: Op, now: i64) -> Reply needs { sql.Db, std.tes
         },
         .Heartbeat { lease, lease_ms, progress } => {
             let .Some(i) = m_find(m, lease.id) else { return refused(.NotFound) }
-            if m.jobs[i].cancelled_running && m.jobs[i].d.job.claim_no == lease.claim_no { return .Extended { lease_until: m.jobs[i].until, cancelled: true } }
+            // A job cancelled while it wasn't running has a claim number that no worker was given, so
+            // only a made up lease gets this answer for it.
+            if m.jobs[i].d.job.state is .Cancelled && m.jobs[i].d.job.claim_no == lease.claim_no { return .Extended { lease_until: m.jobs[i].until, cancelled: true } }
             if m_lease(m, lease) is .Err(why) { return refused(why) }
             m.jobs[i].until = now + lease_ms
             m.jobs[i].d.job.lease_until = now + lease_ms

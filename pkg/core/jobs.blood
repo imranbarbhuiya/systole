@@ -290,7 +290,7 @@ priv fn save_step(mut g: Group, lease: Lease, key: str, result: str) -> Reply ne
     let saved = sql"SELECT result FROM steps WHERE job_id = ${h.id} AND key = $key".scalar_opt<str>()?
     if saved is .Some(old) { return .Step { result: old } }
     check_parts(h)?
-    let _ = sql"INSERT INTO steps(job_id, key, result, at) VALUES(${h.id}, $key, $result, ${g.now_ms})".exec()?
+    let _ = sql"INSERT INTO steps(job_id, key, result, seq) VALUES(${h.id}, $key, $result, ${h.parts})".exec()?
     let _ = sql"UPDATE jobs SET parts = parts + 1 WHERE id = ${h.id}".exec()?
     .Step { result: result.clone() }
 }
@@ -323,7 +323,7 @@ priv fn send_signal(mut g: Group, id: i64, name: str, payload: str) -> Reply nee
     if is_finished(h.state) { fail Refusal.Conflict { message: "the job has already finished" } }
     if has_signal(id, name)? { return .Moved { state: state_of(h.state)? } }
     check_parts(h)?
-    let _ = sql"INSERT INTO signals(job_id, name, payload, at) VALUES($id, $name, $payload, ${g.now_ms})".exec()?
+    let _ = sql"INSERT INTO signals(job_id, name, payload, seq) VALUES($id, $name, $payload, ${h.parts})".exec()?
     let _ = sql"UPDATE jobs SET parts = parts + 1 WHERE id = $id".exec()?
     if h.state == WAITING && h.wait_for is .Some(want) && want == name {
         release_job(mut g, h, g.now_ms, h.attempt)?

@@ -69,11 +69,11 @@ priv fn job_of(move r: JobRow) -> Job fails { sql.Error } {
 }
 
 priv fn find_steps(id: i64) -> Vec<StepResult> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT key, result FROM steps WHERE job_id = $id ORDER BY at, key".query_as<StepResult>()?
+    sql"SELECT key, result FROM steps WHERE job_id = $id ORDER BY seq".query_as<StepResult>()?
 }
 
 priv fn find_signals(id: i64) -> Vec<Signal> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT name, payload FROM signals WHERE job_id = $id ORDER BY at, name".query_as<Signal>()?
+    sql"SELECT name, payload FROM signals WHERE job_id = $id ORDER BY seq".query_as<Signal>()?
 }
 
 pub fn find_job(id: i64) -> Option<JobDetail> needs { sql.Db } fails { sql.Error } {

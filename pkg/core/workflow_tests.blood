@@ -97,3 +97,14 @@ test "a retried workflow goes on from its steps, a completed one starts over" {
         assert take(W, "q")?.steps.is_empty()
     }
 }
+
+test "steps saved in the same millisecond keep their order" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(W, NewJob { queue: "q" })?
+        let lease = take(W, "q")?.lease
+        for key in ["c", "a", "b"] { let _ = run(W, .SaveStep { lease, key: key.clone(), result: "1" })? }
+        let .Some(d) = find_job(id)? else { fail sql.Error.NotFound }
+        assert [s.key.clone() for s in d.steps] == ["c", "a", "b"]
+    }
+}

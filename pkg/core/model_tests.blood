@@ -1,0 +1,515 @@
+namespace systole.core
+
+// Random ops against a plain in-memory model written from the design, not from the code. After
+// every group the replies, every job, the counters, the ready queues and the next wake must agree.
+
+priv struct MJob {
+    priv d: JobDetail,
+    /// Lease end, wait deadline or finishing time.
+    priv until: i64,
+    /// Ready, but nothing has looked at it since it came due.
+    priv asleep: bool,
+    priv wait_for: Option<str>,
+    priv cancelled_running: bool,
+    priv key_for: Option<i64>,
+}
+
+priv struct MQueue {
+    priv name: str,
+    priv paused: bool,
+    priv max_active: i64,
+    priv rate: Option<RateLimit>,
+    /// Tokens as nanoseconds of refill, at `filled_at`.
+    priv level: i64,
+    priv filled_at: i64,
+}
+
+priv struct MKey { priv queue: str, priv key: str, priv id: i64, priv expires: Option<i64> }
+
+priv struct Model {
+    priv jobs: Vec<MJob>,
+    priv queues: Vec<MQueue>,
+    priv keys: Vec<MKey>,
+    priv next_id: i64,
+}
+
+priv struct Dice { priv s: u64 }
+
+@overflow(wrap)
+priv fn roll(mut d: Dice, n: u64) -> u64 {
+    d.s += 0x9e37_79b9_7f4a_7c15
+    let z = d.s
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    (z ^ (z >> 31)) % n
+}
+
+priv fn m_find(m: Model, id: i64) -> Option<u64> {
+    for i in 0..m.jobs.len() { if m.jobs[i].d.job.id == id { return .Some(i) } }
+    .None
+}
+
+priv fn m_queue(m: Model, name: str) -> Option<u64> {
+    for i in 0..m.queues.len() { if m.queues[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn m_open(mut m: Model, name: str) -> u64 {
+    if m_queue(m, name) is .Some(i) { return i }
+    m.queues.push(MQueue { name: name.clone(), paused: false, max_active: 0, rate: .None, level: 0, filled_at: 0 })
+    m.queues.len() - 1
+}
+
+priv fn m_count(m: Model, queue: str, state: State) -> i64 {
+    let n: i64 = 0
+    for j in m.jobs { if j.d.job.queue == queue && j.d.job.state == state { n += 1 } }
+    n
+}
+
+priv fn m_due(m: Model, queue: str, now: i64) -> i64 {
+    let n: i64 = 0
+    for j in m.jobs { if j.d.job.queue == queue && j.d.job.state is .Ready && j.d.job.run_at <= now { n += 1 } }
+    n
+}
+
+/// Tokens left, in claims, times `limit`: a bucket of `limit` tokens refilled at `limit / per_ms`.
+priv fn m_tokens(q: MQueue, now: i64) -> i64 {
+    let .Some(r) = q.rate else { return 1_000_000 }
+    let cost = r.per_ms * 1_000_000 / r.limit
+    std.num.min(q.level + (now - q.filled_at) * 1_000_000, cost * r.limit) / cost
+}
+
+priv fn m_room(m: Model, queue: str, now: i64) -> i64 {
+    let .Some(i) = m_queue(m, queue) else { return 0 }
+    let q = m.queues[i]
+    if q.paused { return 0 }
+    let slots: i64 = if q.max_active == 0 { 1_000_000 } else { q.max_active - m_count(m, queue, .Active) }
+    std.num.max(std.num.min(m_due(m, queue, now), std.num.min(slots, m_tokens(m.queues[i], now))), 0)
+}
+
+priv fn m_spend(mut m: Model, i: u64, now: i64) {
+    if m.queues[i].rate is .Some(r) {
+        let cost = r.per_ms * 1_000_000 / r.limit
+        m.queues[i].level = std.num.min(m.queues[i].level + (now - m.queues[i].filled_at) * 1_000_000, cost * r.limit) - cost
+        m.queues[i].filled_at = now
+    }
+}
+
+priv fn m_wake_all(mut m: Model, now: i64) {
+    for i in 0..m.jobs.len() {
+        if m.jobs[i].asleep && m.jobs[i].d.job.run_at <= now { m.jobs[i].asleep = false }
+        if m.jobs[i].d.job.state is .Waiting && m.jobs[i].until <= now { m_release(mut m, i, m.jobs[i].until, now) }
+    }
+}
+
+priv fn m_release(mut m: Model, i: u64, run_at: i64, now: i64) {
+    m.jobs[i].d.job.state = .Ready
+    m.jobs[i].d.job.run_at = run_at
+    m.jobs[i].d.job.lease_until = 0
+    m.jobs[i].d.job.worker = ""
+    m.jobs[i].d.job.finished_at = .None
+    m.jobs[i].asleep = run_at > now
+    m.jobs[i].wait_for = .None
+    m.jobs[i].cancelled_running = false
+}
+
+priv fn m_end(mut m: Model, i: u64, to: State, now: i64) {
+    let id = m.jobs[i].d.job.id
+    let running = m.jobs[i].d.job.state is .Active
+    m.jobs[i].cancelled_running = to is .Cancelled && running
+    if !running { m.jobs[i].d.job.claim_no += 1 }
+    m.jobs[i].d.job.state = to
+    m.jobs[i].d.job.finished_at = .Some(now)
+    m.jobs[i].d.job.lease_until = 0
+    m.jobs[i].until = now
+    m.jobs[i].asleep = false
+    m.jobs[i].wait_for = .None
+    m.keys.retain { k => k.id != id || k.expires is .Some(_) }
+}
+
+/// Follows a failed attempt. `run_at` is what the server chose, already checked by the caller.
+priv fn m_attempt(mut m: Model, i: u64, error: str, never: bool, run_at: i64, now: i64) -> State {
+    let j = m.jobs[i].d.job.clone()
+    m.jobs[i].d.attempts.push(Attempt { attempt: j.attempt, worker: j.worker.clone(), started_at: j.started_at ?? 0, ended_at: now, error: error.clone() })
+    m.jobs[i].d.job.error = .Some(error.clone())
+    if never || j.attempt >= j.max_attempts {
+        m_end(mut m, i, .Failed, now)
+        return .Failed
+    }
+    m_release(mut m, i, run_at, now)
+    .Ready
+}
+
+priv fn m_key(m: Model, queue: str, key: str, now: i64) -> Option<i64> {
+    for k in m.keys {
+        let live = match k.expires { .Some(at) => at > now, .None => true }
+        if k.queue == queue && k.key == key && live { return .Some(k.id) }
+    }
+    .None
+}
+
+priv fn m_hold(mut m: Model, queue: str, key: str, id: i64, expires: Option<i64>) {
+    m.keys.retain { k => k.queue != queue || k.key != key }
+    m.keys.push(MKey { queue: queue.clone(), key: key.clone(), id, expires })
+}
+
+priv fn m_insert(mut m: Model, j: NewJob, now: i64) -> Enqueued {
+    if j.unique is .Some(u) {
+        if m_key(m, j.queue, u.key, now) is .Some(id) { return Enqueued { id, duplicate: true } }
+    }
+    let _ = m_open(mut m, j.queue)
+    let id = m.next_id
+    m.next_id += 1
+    let run_at = match j.start { .Now => now, .After { delay_ms } => now + delay_ms, .At { unix_ms } => unix_ms }
+    let key: Option<str> = match j.unique { .Some(u) => .Some(u.key.clone()), .None => .None }
+    let key_for: Option<i64> = match j.unique { .Some(u) => u.for_ms, .None => .None }
+    if key is .Some(k) {
+        let expires: Option<i64> = match key_for { .Some(ms) => .Some(now + ms), .None => .None }
+        m_hold(mut m, j.queue, k, id, expires)
+    }
+    let row = Job {
+        id, queue: j.queue.clone(), name: j.name.clone(), state: .Ready, priority: j.priority, run_at, attempt: 0, max_attempts: j.max_attempts,
+        claim_no: 0, lease_until: 0, worker: "", backoff: j.backoff, unique_key: key.clone(), schedule: .None, created_at: now, started_at: .None,
+        finished_at: .None, progress: 0, error: .None, result: .None, payload: j.payload.clone(),
+    }
+    m.jobs.push(MJob { d: JobDetail { job: row, attempts: [], steps: [], signals: [] }, until: 0, asleep: run_at > now, wait_for: .None, cancelled_running: false, key_for })
+    Enqueued { id, duplicate: false }
+}
+
+priv fn m_lease(m: Model, lease: Lease) -> Result<u64, Refusal> {
+    let .Some(i) = m_find(m, lease.id) else { return .Err(.NotFound) }
+    if !(m.jobs[i].d.job.state is .Active) || m.jobs[i].d.job.claim_no != lease.claim_no { return .Err(.LeaseLost) }
+    .Ok(i)
+}
+
+priv fn m_claim(mut m: Model, queues: Vec<str>, limit: i64, worker: str, lease_ms: i64, now: i64) -> Vec<Claimed> {
+    m_wake_all(mut m, now)
+    let out: Vec<Claimed> = []
+    for q in queues {
+        while out.len().to_i64() < limit && m_room(m, q, now) > 0 {
+            let best: Option<u64> = .None
+            for i in 0..m.jobs.len() {
+                let j = m.jobs[i].d.job.clone()
+                if j.queue != q || !(j.state is .Ready) || j.run_at > now { continue }
+                if best is .Some(b) {
+                    let c = m.jobs[b].d.job.clone()
+                    let first = j.priority > c.priority || (j.priority == c.priority && (j.run_at < c.run_at || (j.run_at == c.run_at && j.id < c.id)))
+                    if !first { continue }
+                }
+                best = .Some(i)
+            }
+            let .Some(i) = best else { break }
+            let .Some(at) = m_queue(m, q) else { break }
+            m_spend(mut m, at, now)
+            m.jobs[i].d.job.state = .Active
+            m.jobs[i].d.job.attempt += 1
+            m.jobs[i].d.job.claim_no += 1
+            m.jobs[i].d.job.lease_until = now + lease_ms
+            m.jobs[i].until = now + lease_ms
+            m.jobs[i].d.job.worker = worker.clone()
+            m.jobs[i].d.job.started_at = .Some(now)
+            let d = m.jobs[i].d.clone()
+            out.push(Claimed {
+                lease: Lease { id: d.job.id, claim_no: d.job.claim_no }, queue: q.clone(), name: d.job.name.clone(), payload: d.job.payload.clone(),
+                attempt: d.job.attempt, max_attempts: d.job.max_attempts, lease_until: now + lease_ms, steps: d.steps.clone(), signals: d.signals.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// When the server retried by its own backoff, takes over its choice after checking the range.
+priv fn chosen_run_at(m: Model, i: u64, retry: Retry, now: i64) -> i64 needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    if retry is .After(ms) { return now + ms }
+    let j = m.jobs[i].d.job.clone()
+    if retry is .Never || j.attempt >= j.max_attempts { return 0 }
+    let want = j.backoff.base_ms
+    if j.backoff.kind is .Exponential {
+        for _k in 1..j.attempt { want *= 2 }
+        want = std.num.min(want, j.backoff.max_ms)
+    }
+    let got = sql"SELECT run_at FROM jobs WHERE id = ${j.id}".scalar<i64>()?
+    assert got - now >= want * 9 / 10 && got - now <= want * 11 / 10
+    got
+}
+
+/// What the design says `op` must answer. Runs after the server did, so it can read chosen delays.
+priv fn m_apply(mut m: Model, op: Op, now: i64) -> Reply needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    match op {
+        .Enqueue { jobs } => .Enqueued { jobs: [m_insert(mut m, j, now) for j in jobs] },
+        .Claim { queues, limit, worker, lease_ms } => .Claimed { jobs: m_claim(mut m, queues, limit, worker, lease_ms, now) },
+        .Complete { items } => {
+            let refusals: Vec<Option<Refusal>> = []
+            for item in items {
+                match m_lease(m, item.lease) {
+                    .Err(why) => refusals.push(.Some(why.clone())),
+                    .Ok(i) => {
+                        m_end(mut m, i, .Completed, now)
+                        m.jobs[i].d.job.error = .None
+                        m.jobs[i].d.job.result = item.result.clone()
+                        refusals.push(.None)
+                    },
+                }
+            }
+            .Completed { refusals }
+        },
+        .Fail { lease, error, retry } => match m_lease(m, lease) {
+            .Err(why) => refused(why),
+            .Ok(i) => {
+                let run_at = chosen_run_at(m, i, retry, now)?
+                .Moved { state: m_attempt(mut m, i, error, retry is .Never, run_at, now) }
+            },
+        },
+        .Heartbeat { lease, lease_ms, progress } => {
+            let .Some(i) = m_find(m, lease.id) else { return refused(.NotFound) }
+            if m.jobs[i].cancelled_running && m.jobs[i].d.job.claim_no == lease.claim_no { return .Extended { lease_until: m.jobs[i].until, cancelled: true } }
+            if m_lease(m, lease) is .Err(why) { return refused(why) }
+            m.jobs[i].until = now + lease_ms
+            m.jobs[i].d.job.lease_until = now + lease_ms
+            if progress is .Some(p) { m.jobs[i].d.job.progress = p }
+            .Extended { lease_until: now + lease_ms, cancelled: false }
+        },
+        .SaveStep { lease, key, result } => match m_lease(m, lease) {
+            .Err(why) => refused(why),
+            .Ok(i) => {
+                for s in m.jobs[i].d.steps { if s.key == key { return .Step { result: s.result.clone() } } }
+                m.jobs[i].d.steps.push(StepResult { key: key.clone(), result: result.clone() })
+                .Step { result: result.clone() }
+            },
+        },
+        .Wait { lease, signal, timeout_ms } => match m_lease(m, lease) {
+            .Err(why) => refused(why),
+            .Ok(i) => {
+                m.jobs[i].d.job.attempt -= 1
+                let here = false
+                for s in m.jobs[i].d.signals { if signal is .Some(want) && want == s.name { here = true } }
+                if here || timeout_ms == 0 {
+                    m_release(mut m, i, now, now)
+                    return .Moved { state: .Ready }
+                }
+                m_release(mut m, i, now + timeout_ms, now)
+                m.jobs[i].asleep = false
+                m.jobs[i].d.job.state = .Waiting
+                m.jobs[i].until = now + timeout_ms
+                m.jobs[i].wait_for = signal.clone()
+                .Moved { state: .Waiting }
+            },
+        },
+        .SendSignal { id, name, payload } => {
+            let .Some(i) = m_find(m, id) else { return refused(.NotFound) }
+            if m.jobs[i].d.job.finished_at is .Some(_) { return refused(.Conflict { message: "" }) }
+            for s in m.jobs[i].d.signals { if s.name == name { return .Moved { state: m.jobs[i].d.job.state } } }
+            m.jobs[i].d.signals.push(Signal { name: name.clone(), payload: payload.clone() })
+            let woken = m.jobs[i].wait_for is .Some(want) && want == name
+            if woken { m_release(mut m, i, now, now) }
+            .Moved { state: m.jobs[i].d.job.state }
+        },
+        .Cancel { id } => {
+            let .Some(i) = m_find(m, id) else { return refused(.NotFound) }
+            if m.jobs[i].d.job.finished_at is .Some(_) { return refused(.Conflict { message: "" }) }
+            m_end(mut m, i, .Cancelled, now)
+            .Moved { state: .Cancelled }
+        },
+        .Retry { id } => {
+            let .Some(i) = m_find(m, id) else { return refused(.NotFound) }
+            if m.jobs[i].d.job.finished_at is .None { return refused(.Conflict { message: "" }) }
+            let j = m.jobs[i].d.job.clone()
+            if j.unique_key is .Some(key) && m.jobs[i].key_for is .None {
+                if m_key(m, j.queue, key, now) is .Some(_) { return refused(.Conflict { message: "" }) }
+                m_hold(mut m, j.queue, key, id, .None)
+            }
+            if j.state is .Completed {
+                m.jobs[i].d.steps = []
+                m.jobs[i].d.signals = []
+            }
+            m_release(mut m, i, now, now)
+            m.jobs[i].d.job.attempt = 0
+            m.jobs[i].d.job.progress = 0
+            m.jobs[i].d.job.error = .None
+            m.jobs[i].d.job.result = .None
+            .Moved { state: .Ready }
+        },
+        .PatchQueue { name, patch } => {
+            let i = m_open(mut m, name)
+            if patch.paused is .Set(to) { m.queues[i].paused = to }
+            if patch.max_active is .Set(to) { m.queues[i].max_active = to }
+            if patch.rate is .Set(to) && to != m.queues[i].rate {
+                m.queues[i].rate = to
+                if to is .Some(r) { m.queues[i].level = r.per_ms * 1_000_000 }
+                m.queues[i].filled_at = now
+            }
+            .Done
+        },
+        .PutSchedule { .. } | .DeleteSchedule { .. } | .RunSchedule { .. } => .Done,
+    }
+}
+
+priv fn m_tick(mut m: Model, now: i64) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    for i in 0..m.jobs.len() {
+        if m.jobs[i].d.job.state is .Active && m.jobs[i].until <= now {
+            let run_at = chosen_run_at(m, i, .Policy, now)?
+            let _ = m_attempt(mut m, i, "lease expired", false, run_at, now)
+        }
+    }
+    m_wake_all(mut m, now)
+    m.jobs.retain { j =>
+        let keep: i64 = if j.d.job.state is .Failed { 604_800_000 } else { 86_400_000 }
+        j.d.job.finished_at is .None || j.until + keep > now
+    }
+    m.keys.retain { k => match k.expires { .Some(at) => at > now, .None => true } }
+}
+
+priv fn m_next_wake(m: Model, now: i64) -> Option<i64> {
+    let next: Option<i64> = .None
+    for j in m.jobs {
+        if j.d.job.state is .Active | .Waiting { next = sooner(next, .Some(j.until)) }
+        if j.asleep { next = sooner(next, .Some(j.d.job.run_at)) }
+    }
+    for q in m.queues {
+        let .Some(r) = q.rate else { continue }
+        let full = q.max_active > 0 && m_count(m, q.name, .Active) >= q.max_active
+        if q.paused || full || m_due(m, q.name, now) == 0 || m_tokens(q, now) > 0 { continue }
+        let short = r.per_ms * 1_000_000 / r.limit - (q.level + (now - q.filled_at) * 1_000_000)
+        next = sooner(next, .Some(now + (short + 999_999) / 1_000_000))
+    }
+    next
+}
+
+/// Conflict messages are for people, so the model doesn't predict them.
+priv fn same_reply(a: Reply, b: Reply) -> bool { a == b || (is_conflict(a) && is_conflict(b)) }
+
+priv fn check_all(m: Model) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    assert sql"SELECT count(*) FROM jobs".scalar<i64>()? == m.jobs.len().to_i64()
+    for j in m.jobs { assert find_job(j.d.job.id)? == .Some(j.d.clone()) }
+    assert list_queues()?.len() == m.queues.len()
+    for q in m.queues {
+        let .Some(got) = find_queue(q.name)? else { fail .NotFound }
+        let c = Counts {
+            ready: m_count(m, q.name, .Ready), active: m_count(m, q.name, .Active), waiting: m_count(m, q.name, .Waiting),
+            completed: m_count(m, q.name, .Completed), failed: m_count(m, q.name, .Failed), cancelled: m_count(m, q.name, .Cancelled),
+        }
+        assert got.counts == c && got.paused == q.paused && got.max_active == q.max_active && got.rate == q.rate
+    }
+    let steps: u64 = 0
+    let signals: u64 = 0
+    let tries: u64 = 0
+    for j in m.jobs {
+        steps += j.d.steps.len()
+        signals += j.d.signals.len()
+        tries += j.d.attempts.len()
+    }
+    assert sql"SELECT count(*) FROM steps".scalar<i64>()? == steps.to_i64()
+    assert sql"SELECT count(*) FROM signals".scalar<i64>()? == signals.to_i64()
+    assert sql"SELECT count(*) FROM attempts".scalar<i64>()? == tries.to_i64()
+    assert sql"SELECT coalesce(sum(parts), 0) FROM jobs".scalar<i64>()? == (steps + signals).to_i64()
+    assert sql"SELECT count(*) FROM uniques".scalar<i64>()? == m.keys.len().to_i64()
+}
+
+priv fn pick_queue(mut d: Dice) -> str { ["a", "b", "c"][roll(mut d, 3)].clone() }
+
+priv fn pick_id(mut d: Dice, m: Model) -> i64 {
+    if m.jobs.is_empty() || roll(mut d, 20) == 0 { return 9_999 }
+    m.jobs[roll(mut d, m.jobs.len())].d.job.id
+}
+
+/// Mostly a live lease, sometimes an old or made up one.
+priv fn pick_lease(mut d: Dice, m: Model) -> Lease {
+    let live: Vec<Lease> = []
+    for j in m.jobs { if j.d.job.state is .Active { live.push(Lease { id: j.d.job.id, claim_no: j.d.job.claim_no }) } }
+    if !live.is_empty() && roll(mut d, 8) > 0 { return live[roll(mut d, live.len())] }
+    let id = pick_id(mut d, m)
+    let claim_no: i64 = if m_find(m, id) is .Some(i) { m.jobs[i].d.job.claim_no - roll(mut d, 2).to_i64() } else { 1 }
+    Lease { id, claim_no }
+}
+
+priv fn pick_retry(mut d: Dice) -> Retry {
+    match roll(mut d, 6) { 0 => .Never, 1 => .After { delay_ms: roll(mut d, 3_000).to_i64() }, _ => .Policy }
+}
+
+priv fn pick_signal(mut d: Dice) -> str { ["s1", "s2"][roll(mut d, 2)].clone() }
+
+priv fn pick_job(mut d: Dice, now: i64) -> NewJob {
+    let start: Start = match roll(mut d, 6) {
+        0 => .After { delay_ms: roll(mut d, 4_000).to_i64() },
+        1 => .At { unix_ms: now - 2_000 + roll(mut d, 4_000).to_i64() },
+        _ => .Now,
+    }
+    let unique: Option<Unique> = match roll(mut d, 8) {
+        0 => .Some(Unique { key: "k" }),
+        1 => .Some(Unique { key: "k", for_ms: .Some(1 + roll(mut d, 5_000).to_i64()) }),
+        _ => .None,
+    }
+    let kind: BackoffKind = if roll(mut d, 2) == 0 { .Fixed } else { .Exponential }
+    NewJob {
+        queue: pick_queue(mut d), name: "n", payload: "[${roll(mut d, 100)}]", priority: roll(mut d, 3).to_i64() - 1, start,
+        max_attempts: 1 + roll(mut d, 4).to_i64(), backoff: Backoff { kind, base_ms: 100, max_ms: 350 }, unique,
+    }
+}
+
+priv fn pick_patch(mut d: Dice) -> QueuePatch {
+    match roll(mut d, 3) {
+        0 => QueuePatch { paused: .Set { to: roll(mut d, 4) == 0 } },
+        1 => QueuePatch { max_active: .Set { to: roll(mut d, 4).to_i64() } },
+        _ => {
+            let rate: Option<RateLimit> = if roll(mut d, 2) == 0 { .None } else { .Some(RateLimit { limit: 1 + roll(mut d, 2).to_i64(), per_ms: 1_000 }) }
+            QueuePatch { rate: .Set { to: rate } }
+        },
+    }
+}
+
+priv fn pick_op(mut d: Dice, m: Model, now: i64) -> Op {
+    match roll(mut d, 26) {
+        0 | 1 | 2 | 3 | 4 => .Enqueue { jobs: [pick_job(mut d, now) for _i in 0..1 + roll(mut d, 3)] },
+        5 | 6 | 7 | 8 | 9 => .Claim { queues: [pick_queue(mut d), pick_queue(mut d)], limit: 1 + roll(mut d, 4).to_i64(), worker: "w${roll(mut d, 3)}", lease_ms: 1_000 + roll(mut d, 4_000).to_i64() },
+        10 | 11 | 12 => .Complete { items: [Completion { lease: pick_lease(mut d, m), result: if roll(mut d, 2) == 0 { .None } else { .Some("7") } } for _i in 0..1 + roll(mut d, 2)] },
+        13 | 14 => .Fail { lease: pick_lease(mut d, m), error: "boom", retry: pick_retry(mut d) },
+        15 => .Heartbeat { lease: pick_lease(mut d, m), lease_ms: 2_000, progress: if roll(mut d, 2) == 0 { .None } else { .Some(roll(mut d, 101).to_i64()) } },
+        16 | 17 => .SaveStep { lease: pick_lease(mut d, m), key: "k${roll(mut d, 3)}", result: "${roll(mut d, 9)}" },
+        18 | 19 => .Wait { lease: pick_lease(mut d, m), signal: if roll(mut d, 3) == 0 { .None } else { .Some(pick_signal(mut d)) }, timeout_ms: roll(mut d, 3_000).to_i64() },
+        20 | 21 => .SendSignal { id: pick_id(mut d, m), name: pick_signal(mut d), payload: "${roll(mut d, 9)}" },
+        22 => .Cancel { id: pick_id(mut d, m) },
+        23 => .Retry { id: pick_id(mut d, m) },
+        _ => .PatchQueue { name: pick_queue(mut d), patch: pick_patch(mut d) },
+    }
+}
+
+test "random ops agree with the model" (seed: u64) {
+    provide { TestDb } {
+        migrate()?
+        let dice = Dice { s: seed * 7_919 + 1 }
+        let m = Model { jobs: [], queues: [], keys: [], next_id: 1 }
+        let now: i64 = 1_700_000_000_000
+        for _group in 0..150 {
+            now += match roll(mut dice, 40) { 0 => 86_400_000, 1 | 2 | 3 | 4 | 5 | 6 => 2_000 + roll(mut dice, 3_000).to_i64(), _ => roll(mut dice, 300).to_i64() }
+            let names: Vec<str> = ["a", "b", "c"]
+            let before: Vec<i64> = [m_room(m, q, now) for q in names]
+            let g = Group.new(now)
+            let ticked = roll(mut dice, 3) == 0
+            if ticked {
+                assert !g.tick(.{})?
+                m_tick(mut m, now)?
+            }
+            for _op in 0..roll(mut dice, 4) {
+                let op = pick_op(mut dice, m, now)
+                let got = g.apply(op.clone())?
+                let want = m_apply(mut m, op, now)?
+                assert same_reply(got, want)
+            }
+            let changes = Group.finish(move g)?
+            check_all(m)?
+            for i in 0..names.len() {
+                let told = changes.ready.contains(names[i])
+                let room = m_room(m, names[i], now)
+                assert !told || room > 0
+                assert told || room == 0 || before[i] > 0
+            }
+            // A tick leaves nothing due behind, tells no queue twice, and knows when to come back.
+            let first = tick(now)?
+            m_tick(mut m, now)?
+            check_all(m)?
+            for q in first.ready { assert m_room(m, q, now) > 0 }
+            assert tick(now)? == Changes { jobs: [], ready: [] }
+            assert next_wake()? == m_next_wake(m, now)
+        }
+    }
+}

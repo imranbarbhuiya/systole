@@ -1,0 +1,97 @@
+namespace systole.core
+
+const D: i64 = 100_000_000
+
+test "migrating twice changes nothing and a newer file is refused" {
+    provide { TestDb } {
+        migrate()?
+        let _ = put(D, NewJob { queue: "q" })?
+        migrate()?
+        assert job(1)?.queue == "q"
+        let _ = sql"INSERT INTO schema_migrations(version, name, checksum) VALUES(${LATEST + 1}, 'later', '')".exec()?
+        assert (try migrate()).err() == .Some(sql.Error.MigrationMismatch { version: LATEST + 1 })
+    }
+}
+
+test "old jobs are deleted with everything that belongs to them" {
+    provide { TestDb } {
+        migrate()?
+        for _i in 0..4 { let _ = put(D, NewJob { queue: "q", max_attempts: 1 })? }
+        let jobs = take_all(D, "q", 3)?
+        for c in jobs { let _ = run(D, .SaveStep { lease: c.lease, key: "k", result: "1" })? }
+        let _ = run(D, .SendSignal { id: 1, name: "s", payload: "1" })?
+        let _ = finish_one(D, jobs[0].lease)?
+        let _ = run(D, .Fail { lease: jobs[1].lease, error: "x", retry: .Policy })?
+        let _ = run(D, .Cancel { id: 3 })?
+        let _ = tick(D + 86_399_999)?
+        assert find_job(1)? is .Some(_) && find_job(3)? is .Some(_)
+        let _ = tick(D + 86_400_000)?
+        assert find_job(1)? is .None && find_job(2)? is .Some(_) && find_job(3)? is .None && find_job(4)? is .Some(_)
+        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 1, failed: 1 }
+        let _ = tick(D + 604_800_000)?
+        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 1 }
+        assert sql"SELECT (SELECT count(*) FROM steps) + (SELECT count(*) FROM signals) + (SELECT count(*) FROM attempts)".scalar<i64>()? == 0
+        // Ids are never used again, so an old lease can't match a new job.
+        assert put(D, NewJob { queue: "q" })? == 5
+    }
+}
+
+test "a tick stops at 512 of a kind and says there is more" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(D, .Enqueue { jobs: [NewJob { queue: "q", start: .After { delay_ms: 5 } } for _i in 0..600] })?
+        let g = Group.new(D + 5)
+        assert g.tick(.{})?
+        assert Group.finish(move g)?.jobs.len() == 512
+        let h = Group.new(D + 5)
+        assert !h.tick(.{})?
+        assert Group.finish(move h)?.jobs.len() == 88
+    }
+}
+
+test "a claim takes more than one chunk" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(D, .Enqueue { jobs: [NewJob { queue: "q" } for _i in 0..300] })?
+        let got = take_all(D, "q", 290)?
+        assert [c.lease.id for c in got] == [i.to_i64() for i in 1u64..291]
+    }
+}
+
+test "a claim stops when it has 16 MiB of payloads" {
+    provide { TestDb } {
+        migrate()?
+        let big = std.text.join(["0123456789abcdef" for _i in 0u64..65_536], "")
+        for _i in 0..70 { let _ = put(D, NewJob { queue: "q", payload: big.clone() })? }
+        let got = take_all(D, "q", 70)?
+        assert got.len() == 64
+        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 6, active: 64 }
+    }
+}
+
+test "jobs are listed newest first without their payload and result" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(D, .Enqueue { jobs: [
+            NewJob { queue: "a", name: "x", payload: "[1]" },
+            NewJob { queue: "b", name: "x" },
+            NewJob { queue: "a", name: "y", start: .After { delay_ms: 9 } },
+            NewJob { queue: "a", name: "x" },
+        ] })?
+        let _ = run(D, .Complete { items: [Completion { lease: take(D, "a")?.lease, result: .Some("7") }] })?
+        assert ids(.{})? == [4, 3, 2, 1]
+        assert ids(JobFilter { limit: 2 })? == [4, 3]
+        assert ids(JobFilter { before: .Some(3) })? == [2, 1]
+        assert ids(JobFilter { queue: .Some("a") })? == [4, 3, 1]
+        assert ids(JobFilter { queue: .Some("a"), state: .Some(.Ready) })? == [4, 3]
+        assert ids(JobFilter { state: .Some(.Completed) })? == [1]
+        assert ids(JobFilter { name: .Some("x"), before: .Some(4), limit: 1 })? == [2]
+        assert ids(JobFilter { queue: .Some("zzz") })?.is_empty()
+        assert ids(JobFilter { limit: -5 })? == [4]
+        let one = list_jobs(JobFilter { state: .Some(.Completed) })?
+        assert one[0].payload == "" && one[0].result is .None && one[0].finished_at == .Some(D)
+        assert job(1)?.payload == "[1]" && job(1)?.result == .Some("7")
+    }
+}
+
+priv fn ids(f: JobFilter) -> Vec<i64> needs { sql.Db } fails { sql.Error } { [j.id for j in list_jobs(f)?] }

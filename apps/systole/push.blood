@@ -159,10 +159,14 @@ priv layer NoDial: std.sys.Net needs { std.sys.Net } {
 }
 
 test "the delivery transport rejects mixed DNS answers before dialing" {
-    provide { std.sys.Host, std.sys.Dns.Memory, NoDial } {
+    provide { std.sys.Dns.Memory, std.sys.Net.Live, NoDial, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
         std.sys.DnsTable.set("hook.test", ["127.0.0.1","169.254.169.254"])
         let req = http.ClientRequest.post("http://hook.test/")
         let result = try send_hook(req)
-        assert result is .Err(.Request { kind: .Connect { detail }, .. }) && detail.contains("private address")
+        match result {
+            .Err(.Request { kind: .Connect { detail }, .. }) => { assert detail.contains("private address") },
+            _ => { assert false },
+        }
     }
 }

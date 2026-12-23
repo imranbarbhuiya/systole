@@ -140,6 +140,27 @@ Enqueue body:
 
 Only `queue` is required. `name` defaults to `""`, `payload` to `null`. `run_at` (Unix ms) replaces `delay_ms`; both is `invalid`. A `unique_key` blocks duplicates until its job finishes, or for `unique_for_ms` from creation if that is given. Queue, name, key and signal names: 1 to 200 bytes, no control characters. A body is at most 1 MiB, a batch 16 MiB. An unknown field is `invalid`, so typos fail loudly.
 
+### Answers
+
+Times are Unix ms. Unset fields are `null`, never missing. `payload`, step results and signal payloads are the JSON values themselves, not strings of JSON.
+
+| Answer | Shape |
+|---|---|
+| Job | `{"id","queue","name","state","priority","run_at","attempt","max_attempts","worker","lease_until","backoff":{"kind","base_ms","max_ms"},"unique_key","schedule","created_at","started_at","finished_at","progress","error","result","payload"}` |
+| One job | The job, plus `"attempts":[{"attempt","worker","started_at","ended_at","error"}]`, `"steps":[{"key","result"}]`, `"signals":[{"name","payload"}]` |
+| Job list | `{"jobs":[..]}`, without `payload` and `result`, which can be large |
+| Enqueue | `{"id","duplicate"}`, batch `{"jobs":[{"id","duplicate"}]}` |
+| Claim | `{"jobs":[{"id","lease","queue","name","payload","attempt","max_attempts","lease_until","steps","signals"}]}` |
+| Batch complete | `{"results":[{"ok":true} or {"error":{"code","message"}}]}`, in order |
+| Step | `{"result"}` |
+| Heartbeat | `{"lease_until","cancelled"}` |
+| Complete, fail, wait, signal, cancel, retry | `{"state"}`, the job's state now |
+| Queues | `{"queues":[{"name","paused","max_active","rate_limit","push":{"url"},"counts":{"ready","active","waiting","completed","failed","cancelled"}}]}` |
+| Schedules | `{"schedules":[{"name","cron","every_ms","timezone","job","paused","next_at","last_at","last_job"}]}` |
+| Everything else | `{"ok":true}` |
+
+`state` is `scheduled`, `ready`, `active`, `waiting`, `completed`, `failed` or `cancelled`. Filtering by `ready` includes scheduled jobs.
+
 **Idle workers don't poll.** A worker opens one event stream, and claims when it sees `ready`, plus once every 15 s in case an event was dropped. Events are hints. The database is the truth.
 
 **Limits.** `max_active` caps running jobs per queue (0 is no cap). `rate_limit` is GCRA over claims. Both are enforced inside the claim transaction.
@@ -178,7 +199,7 @@ The token comes only from `SYSTOLE_TOKEN`, never a flag, because process lists s
 ## Security
 
 - Listens on `127.0.0.1:7717`. It refuses to listen anywhere else without `SYSTOLE_TOKEN`.
-- With a token set, everything except `/healthz` needs `Authorization: Bearer`. The dashboard asks for it and keeps it in session storage. Compare tokens in constant time.
+- With a token set, everything except `/healthz` and the dashboard's own page needs `Authorization: Bearer`. That page holds no data. It asks for the token and keeps it in session storage. Compare tokens in constant time.
 - Without a token, the server checks `Host` and `Origin` so a web page can't reach it through the browser.
 - No TLS: Blood's is unaudited. Put Caddy or nginx in front.
 - Payloads are data. The dashboard renders them as text, and MCP tools label them as untrusted.

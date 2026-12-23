@@ -1,0 +1,116 @@
+namespace systole.core
+
+/// The most rows of one kind that a tick handles, in chunks of `CHUNK`.
+priv const TICK_ROWS: i64 = 512
+
+/// Handles whatever is due at `now_ms`, at most 512 rows of each kind. Returns whether more is due
+/// right now.
+pub fn Group.tick(mut g: Group, keep: Retention) -> bool needs { sql.Db, Zones } fails { sql.Error } {
+    let done_before = g.now_ms - std.num.clamp(keep.done_ms, 0, MAX_TIME_MS)
+    let failed_before = g.now_ms - std.num.clamp(keep.failed_ms, 0, MAX_TIME_MS)
+    let more = expire_leases(mut g)?
+    more = promote(mut g)? || more
+    more = wake_queues(mut g)? || more
+    more = run_due_schedules(mut g)? || more
+    more = delete_finished(mut g, COMPLETED, done_before)? || more
+    more = delete_finished(mut g, CANCELLED, done_before)? || more
+    more = delete_finished(mut g, FAILED, failed_before)? || more
+    delete_expired_uniques(g.now_ms)? || more
+}
+
+priv fn due_jobs(state: i64, until: i64) -> Vec<Held> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(HELD)} FROM jobs WHERE state = $state AND wake_at <= $until ORDER BY wake_at LIMIT $CHUNK".query_as<Held>()?
+}
+
+priv fn any_due(state: i64, until: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    first_wake(state)? is .Some(at) && at <= until
+}
+
+priv fn first_wake(state: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT wake_at FROM jobs WHERE state = $state AND wake_at >= 0 ORDER BY wake_at LIMIT 1".scalar_opt<i64>()?
+}
+
+priv fn expire_leases(mut g: Group) -> bool needs { sql.Db } fails { sql.Error } {
+    for _round in 0..TICK_ROWS / CHUNK {
+        let due = due_jobs(ACTIVE, g.now_ms)?
+        for h in due { let _ = end_attempt(mut g, h, "lease expired", .Policy)? }
+        if due.len().to_i64() < CHUNK { return false }
+    }
+    any_due(ACTIVE, g.now_ms)?
+}
+
+/// Makes scheduled jobs that came due and waits that ran out claimable. Claims do this too, so a
+/// job never waits for the next tick.
+priv fn promote(mut g: Group) -> bool needs { sql.Db } fails { sql.Error } {
+    g.promoted = true
+    let more = false
+    for state in [SCHEDULED, WAITING] { more = promote_from(mut g, state)? || more }
+    more
+}
+
+priv fn promote_from(mut g: Group, state: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    for _round in 0..TICK_ROWS / CHUNK {
+        let due = due_jobs(state, g.now_ms)?
+        for h in due { release_job(mut g, h, h.wake_at ?? g.now_ms, h.attempt)? }
+        if due.len().to_i64() < CHUNK { return false }
+    }
+    any_due(state, g.now_ms)?
+}
+
+@derive(sql.Row)
+priv struct NameRow { priv name: str }
+
+/// Loads the queues whose rate limit has let up. `finish` names them and clears their wake time.
+priv fn wake_queues(mut g: Group) -> bool needs { sql.Db } fails { sql.Error } {
+    let due = sql"SELECT name FROM queues WHERE wake_at <= ${g.now_ms} ORDER BY wake_at LIMIT $CHUNK".query_as<NameRow>()?
+    for q in due { let _ = find_lane(mut g, q.name)? }
+    due.len().to_i64() == CHUNK
+}
+
+@derive(sql.Row)
+priv struct OldRow {
+    priv id: i64,
+    priv queue: str,
+    priv claim_no: i64,
+    priv parts: i64,
+}
+
+priv fn delete_finished(mut g: Group, state: i64, before: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    for _round in 0..TICK_ROWS / CHUNK {
+        let old = sql"SELECT id, queue, claim_no, parts FROM jobs WHERE state = $state AND wake_at <= $before ORDER BY wake_at LIMIT $CHUNK".query_as<OldRow>()?
+        for r in old {
+            if r.parts > 0 { drop_parts(r.id)? }
+            if r.claim_no > 0 { let _ = sql"DELETE FROM attempts WHERE job_id = ${r.id}".exec()? }
+            let _ = sql"DELETE FROM jobs WHERE id = ${r.id}".exec()?
+            let lane = open_lane(mut g, r.queue)?
+            count_move(mut g, lane, .Some(state), .None)
+        }
+        if old.len().to_i64() < CHUNK { return false }
+    }
+    any_due(state, before)?
+}
+
+priv fn delete_expired_uniques(now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    for _round in 0..TICK_ROWS / CHUNK {
+        let old = sql"SELECT id FROM uniques WHERE expires_at <= $now ORDER BY expires_at LIMIT $CHUNK".query_as<IdRow>()?
+        for r in old { let _ = sql"DELETE FROM uniques WHERE id = ${r.id}".exec()? }
+        if old.len().to_i64() < CHUNK { return false }
+    }
+    sql"SELECT expires_at FROM uniques WHERE expires_at >= 0 ORDER BY expires_at LIMIT 1".scalar_opt<i64>()? is .Some(at) && at <= now
+}
+
+/// When `Group.tick` next has something to do, including a delayed job coming due or a rate limit
+/// letting a queue with due jobs go on. `.None` when nothing is pending. Deleting old jobs is not
+/// counted, since how long they stay is up to `Retention`.
+pub fn next_wake() -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let next: Option<i64> = .None
+    for state in [SCHEDULED, ACTIVE, WAITING] { next = sooner(next, first_wake(state)?) }
+    next = sooner(next, sql"SELECT wake_at FROM queues WHERE wake_at >= 0 ORDER BY wake_at LIMIT 1".scalar_opt<i64>()?)
+    sooner(next, sql"SELECT next_at FROM schedules WHERE paused = 0 ORDER BY next_at LIMIT 1".scalar_opt<i64>()?)
+}
+
+priv fn sooner(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.min(x, y))
+}

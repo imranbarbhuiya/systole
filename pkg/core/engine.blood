@@ -12,48 +12,57 @@ pub service Zones {
 pub struct Group {
     pub now_ms: i64,
     priv changes: Changes,
+    priv lanes: Vec<Lane>,
+    priv lane_of: std.BTreeMap<str, u64>,
+    /// Whether jobs that came due were already made claimable.
+    priv promoted: bool,
 }
 
-/// Creates or upgrades the tables. Runs once, before anything else.
-pub fn migrate() needs { sql.Db } fails { sql.Error } {}
-
-pub fn Group.new(now_ms: i64) -> Group { Group { now_ms, changes: Changes { jobs: [], ready: [] } } }
+/// `now_ms` is Unix time. It is held between 1970 and 2200, so that no later sum can overflow.
+pub fn Group.new(now_ms: i64) -> Group {
+    Group {
+        now_ms: std.num.clamp(now_ms, 0, MAX_TIME_MS),
+        changes: Changes { jobs: [], ready: [] },
+        lanes: [],
+        lane_of: std.BTreeMap.new(),
+        promoted: false,
+    }
+}
 
 /// Applies one op. A refusal has written nothing, so the group can go on. A `sql.Error` means the
 /// whole transaction must be dropped.
 pub fn Group.apply(mut g: Group, move op: Op) -> Reply needs { sql.Db, Zones } fails { sql.Error } {
-    Reply.Refused { why: .NotFound }
+    try { apply_op(mut g, move op)? } catch {
+        Refusal.NotFound => Reply.Refused { why: .NotFound },
+        Refusal.LeaseLost => Reply.Refused { why: .LeaseLost },
+        Refusal.Conflict { message } => Reply.Refused { why: .Conflict { message } },
+        Refusal.Invalid { message } => Reply.Refused { why: .Invalid { message } },
+        _ => ?,
+    }
 }
 
-/// Handles whatever is due at `now_ms`, at most 512 rows of each kind. Returns whether more is due
-/// right now.
-pub fn Group.tick(mut g: Group, keep: Retention) -> bool needs { sql.Db, Zones } fails { sql.Error } { false }
+priv fn apply_op(mut g: Group, move op: Op) -> Reply needs { sql.Db, Zones } fails { sql.Error, Refusal } {
+    match op {
+        .Enqueue { jobs } => enqueue(mut g, jobs)?,
+        .Claim { queues, limit, worker, lease_ms } => claim(mut g, queues, limit, worker, lease_ms)?,
+        .Complete { items } => complete(mut g, items)?,
+        .Fail { lease, error, retry } => fail_job(mut g, lease, error, retry)?,
+        .Heartbeat { lease, lease_ms, progress } => heartbeat(mut g, lease, lease_ms, progress)?,
+        .SaveStep { lease, key, result } => save_step(mut g, lease, key, result)?,
+        .Wait { lease, signal, timeout_ms } => wait(mut g, lease, signal, timeout_ms)?,
+        .SendSignal { id, name, payload } => send_signal(mut g, id, name, payload)?,
+        .Cancel { id } => cancel(mut g, id)?,
+        .Retry { id } => retry_job(mut g, id)?,
+        .PatchQueue { name, patch } => patch_queue(mut g, name, patch)?,
+        .PutSchedule { schedule } => put_schedule(mut g, schedule)?,
+        .DeleteSchedule { name } => delete_schedule(name)?,
+        .RunSchedule { name } => run_schedule(mut g, name)?,
+    }
+}
 
 /// Writes what the group held back, such as queue counters, and returns its changes. Call it last,
 /// just before the commit.
-pub fn Group.finish(move g: Group) -> Changes needs { sql.Db } fails { sql.Error } { g.changes }
-
-/// When `Group.tick` next has something to do, including a delayed job coming due or a rate limit
-/// letting a queue with due jobs go on. `.None` when nothing is pending.
-pub fn next_wake() -> Option<i64> needs { sql.Db } fails { sql.Error } { .None }
-
-@derive(Eq, Show)
-pub struct JobFilter {
-    pub queue: Option<str> = .None,
-    pub name: Option<str> = .None,
-    pub state: Option<State> = .None,
-    /// Only jobs with a smaller id, for the next page.
-    pub before: Option<i64> = .None,
-    pub limit: i64 = 50,
+pub fn Group.finish(move g: Group) -> Changes needs { sql.Db } fails { sql.Error } {
+    store_lanes(mut g)?
+    g.changes
 }
-
-pub fn find_job(id: i64) -> Option<JobDetail> needs { sql.Db } fails { sql.Error } { .None }
-
-/// Newest first.
-pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Error } { [] }
-
-pub fn find_queue(name: str) -> Option<Queue> needs { sql.Db } fails { sql.Error } { .None }
-
-pub fn list_queues() -> Vec<Queue> needs { sql.Db } fails { sql.Error } { [] }
-
-pub fn list_schedules() -> Vec<Schedule> needs { sql.Db } fails { sql.Error } { [] }

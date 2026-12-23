@@ -1,0 +1,138 @@
+namespace systole.core
+
+/// One queue's row, loaded once per group and written back by `finish`.
+priv struct Lane {
+    priv name: str,
+    priv paused: bool,
+    priv max_active: i64,
+    priv rate: Option<RateLimit>,
+    /// GCRA's theoretical arrival time, in Unix nanoseconds.
+    priv tat: i64,
+    /// Jobs by stored state.
+    priv counts: [i64; 7],
+    /// When the rate limit next lets a due job go, if that is all that holds the queue back.
+    priv wake_at: Option<i64>,
+    /// Something happened that may have made the queue claimable.
+    priv nudged: bool = false,
+    priv changed: bool = false,
+}
+
+@derive(sql.Row)
+priv struct LaneRow {
+    priv paused: bool,
+    priv max_active: i64,
+    priv rate_limit: i64,
+    priv rate_per_ms: i64,
+    priv rate_tat: i64,
+    priv wake_at: Option<i64>,
+    priv ready: i64,
+    priv active: i64,
+    priv waiting: i64,
+    priv completed: i64,
+    priv failed: i64,
+    priv cancelled: i64,
+    priv scheduled: i64,
+}
+
+/// The queue's place in `g.lanes`, or `.None` when it doesn't exist.
+priv fn find_lane(mut g: Group, name: str) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    if g.lane_of.get_cloned(name) is .Some(at) { return .Some(at) }
+    let found = sql"SELECT paused, max_active, rate_limit, rate_per_ms, rate_tat, wake_at, ready, active, waiting, completed, failed, cancelled, scheduled FROM queues WHERE name = $name".query_opt<LaneRow>()?
+    let .Some(r) = found else { return .None }
+    .Some(add_lane(mut g, Lane {
+        name: name.clone(),
+        paused: r.paused,
+        max_active: r.max_active,
+        rate: rate_of(r.rate_limit, r.rate_per_ms),
+        tat: r.rate_tat,
+        counts: [r.ready, r.active, r.waiting, r.completed, r.failed, r.cancelled, r.scheduled],
+        wake_at: r.wake_at,
+    }))
+}
+
+/// Creates the queue if needed. This writes, so call it only once the op can't be refused.
+priv fn open_lane(mut g: Group, name: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    if find_lane(mut g, name)? is .Some(at) { return at }
+    let _ = sql"INSERT INTO queues(name, paused, max_active, rate_limit, rate_per_ms, rate_tat, ready, active, waiting, completed, failed, cancelled, scheduled) VALUES($name, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)".exec()?
+    add_lane(mut g, Lane { name: name.clone(), paused: false, max_active: 0, rate: .None, tat: 0, counts: [0; 7], wake_at: .None })
+}
+
+priv fn add_lane(mut g: Group, move lane: Lane) -> u64 {
+    let at = g.lanes.len()
+    g.lane_of.insert(lane.name.clone(), at)
+    g.lanes.push(move lane)
+    at
+}
+
+priv fn rate_of(limit: i64, per_ms: i64) -> Option<RateLimit> {
+    if limit > 0 && per_ms > 0 { .Some(RateLimit { limit, per_ms }) } else { .None }
+}
+
+/// Nanoseconds each claim costs, rounded up so the limit is never exceeded.
+priv fn rate_cost(r: RateLimit) -> i64 { (r.per_ms * 1_000_000 + r.limit - 1) / r.limit }
+
+/// The arrival time to charge from. It can't be further ahead than a full burst unless the clock
+/// went back, which must not block the queue.
+priv fn rate_base(l: Lane, r: RateLimit, now_ms: i64) -> i64 {
+    let now = now_ms * 1_000_000
+    std.num.clamp(l.tat, now, now + rate_cost(r) * r.limit)
+}
+
+/// How many claims the rate limit allows now.
+priv fn rate_room(l: Lane, now_ms: i64) -> i64 {
+    let .Some(r) = l.rate else { return std.i64.MAX }
+    let cost = rate_cost(r)
+    (now_ms * 1_000_000 + cost * r.limit - rate_base(l, r, now_ms)) / cost
+}
+
+/// How many jobs may be claimed from the queue now.
+priv fn lane_room(l: Lane, now_ms: i64) -> i64 {
+    if l.paused { return 0 }
+    let slots = if l.max_active == 0 { std.i64.MAX } else { std.num.max(l.max_active - l.counts[1], 0) }
+    std.num.min(l.counts[0], std.num.min(slots, rate_room(l, now_ms)))
+}
+
+/// When the rate limit lets the next job go, if nothing else holds the queue back.
+priv fn rate_wake(l: Lane, now_ms: i64) -> Option<i64> {
+    let .Some(r) = l.rate else { return .None }
+    if l.paused || l.counts[0] == 0 || (l.max_active > 0 && l.counts[1] >= l.max_active) { return .None }
+    if rate_room(l, now_ms) > 0 { return .None }
+    let free = rate_base(l, r, now_ms) - rate_cost(r) * (r.limit - 1)
+    .Some((free + 999_999) / 1_000_000)
+}
+
+priv fn charge_rate(mut l: Lane, claims: i64, now_ms: i64) {
+    if l.rate is .Some(r) {
+        l.tat = rate_base(l, r, now_ms) + claims * rate_cost(r)
+        l.changed = true
+    }
+}
+
+/// Counts a job that moved between stored states. `.None` is outside the table.
+priv fn count_move(mut g: Group, lane: u64, from: Option<i64>, to: Option<i64>) {
+    g.lanes[lane].changed = true
+    if from is .Some(s) {
+        if s == ACTIVE && g.lanes[lane].max_active > 0 && g.lanes[lane].counts[1] >= g.lanes[lane].max_active {
+            g.lanes[lane].nudged = true
+        }
+        g.lanes[lane].counts[s.to_u64()] -= 1
+    }
+    if to is .Some(s) {
+        g.lanes[lane].counts[s.to_u64()] += 1
+        if s == READY { g.lanes[lane].nudged = true }
+    }
+}
+
+/// Writes the changed queues back and names the ones that workers should look at.
+priv fn store_lanes(mut g: Group) needs { sql.Db } fails { sql.Error } {
+    for l in g.lanes {
+        let wake = rate_wake(l, g.now_ms)
+        let due = l.wake_at is .Some(at) && at <= g.now_ms
+        if (l.nudged || due) && lane_room(l, g.now_ms) > 0 { g.changes.ready.push(l.name.clone()) }
+        if !l.changed && wake == l.wake_at { continue }
+        let c = l.counts
+        let limit = if l.rate is .Some(r) { r.limit } else { 0 }
+        let per_ms = if l.rate is .Some(r) { r.per_ms } else { 0 }
+        let _ = sql"UPDATE queues SET paused = ${l.paused}, max_active = ${l.max_active}, rate_limit = $limit, rate_per_ms = $per_ms, rate_tat = ${l.tat}, wake_at = $wake, ready = ${c[0]}, active = ${c[1]}, waiting = ${c[2]}, completed = ${c[3]}, failed = ${c[4]}, cancelled = ${c[5]}, scheduled = ${c[6]} WHERE name = ${l.name}".exec()?
+    }
+}

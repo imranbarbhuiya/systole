@@ -1,0 +1,6 @@
+namespace systole.core
+
+/// Knows UTC only.
+layer Zones.Utc: Zones {
+    fn load(name: str) -> Option<time.TimeZone> { if name == "UTC" { .Some(time.TimeZone.utc()) } else { .None } }
+}

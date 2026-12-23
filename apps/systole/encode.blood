@@ -174,7 +174,10 @@ priv fn queues_json(queues: Vec<systole.core.Queue>) -> str {
 }
 
 priv fn template_json(mut out: str, job: systole.core.NewJob) {
-    out.push("{\"queue\":${json(job.queue)},\"name\":${json(job.name)},\"priority\":${job.priority},\"payload\":")
+    // An omitted name is valid on input. An explicitly empty one is not.
+    out.push("{\"queue\":${json(job.queue)}")
+    if !job.name.is_empty() { out.push(",\"name\":${json(job.name)}") }
+    out.push(",\"priority\":${job.priority},\"payload\":")
     out.push(job.payload)
     out.push(",\"max_attempts\":${job.max_attempts},\"backoff\":${backoff_json(job.backoff)}")
     match job.start {

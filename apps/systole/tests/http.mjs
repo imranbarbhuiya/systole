@@ -196,6 +196,8 @@ async function schedules() {
   const row = (await get("/v1/schedules")).schedules[0];
   assert.equal(row.name, "daily");
   assert.equal(row.last_job, null);
+  // Editing a schedule reuses the job template returned by the API.
+  await put(p, { cron: row.cron, timezone: row.timezone, job: row.job, paused: true });
   await post(p + "/run");
   assert.equal((await get("/v1/queues/scheduled")).counts.ready, 1);
   await put(p, { every_ms: 999, job: { queue: "x" } }, 400, "invalid");

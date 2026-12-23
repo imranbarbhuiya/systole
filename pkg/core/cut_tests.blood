@@ -37,9 +37,6 @@ priv fn digest() -> str needs { sql.Db } fails { sql.Error } {
     out
 }
 
-// A function may open a database only if it holds `sql.Db` already, so the tests provide an empty
-// one in memory that nothing uses.
-
 /// The files before a sweep, and the digest after every group.
 priv struct CutPlan {
     priv from: u64,
@@ -49,7 +46,7 @@ priv struct CutPlan {
     priv wants: Vec<str>,
 }
 
-priv fn cut_plan(from: u64, to: u64) -> CutPlan needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite, Zones } fails { sql.Error, std.sys.IoError } {
+priv fn cut_plan(from: u64, to: u64) -> CutPlan needs { std.sys.Fs, std.sys.Clock, Zones } fails { sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open("/db", .{}) } {
         migrate()?
         for n in 0..from { commit_group(n)? }
@@ -67,7 +64,7 @@ priv fn cut_plan(from: u64, to: u64) -> CutPlan needs { std.sys.Fs, std.sys.Cloc
     CutPlan { from, to, db, wal, wants }
 }
 
-priv fn cut_run(plan: CutPlan, sync: str, confirmed: Atomic<u64>) needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite, Zones } fails { sql.Error } {
+priv fn cut_run(plan: CutPlan, sync: str, confirmed: Atomic<u64>) needs { std.sys.Fs, std.sys.Clock, Zones } fails { sql.Error } {
     provide { sql.sqlite.Open("/db", .{}) } {
         sql.sqlite.Sqlite.pragma_exec("synchronous = $sync")?
         sql.sqlite.Sqlite.pragma_exec("fullfsync = ON")?
@@ -78,7 +75,7 @@ priv fn cut_run(plan: CutPlan, sync: str, confirmed: Atomic<u64>) needs { std.sy
     }
 }
 
-priv fn cut_found() -> str needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+priv fn cut_found() -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { sql.sqlite.Open("/db", .{}) } {
         if sql.sqlite.Sqlite.pragma_str("integrity_check")? == "ok" { digest()? } else { "broken" }
     }
@@ -88,7 +85,7 @@ priv fn as_io<T>(move r: Result<T, sql.Error>) -> T fails { std.sys.IoError } {
     match move r { .Ok(v) => v, .Err(_) => fail std.sys.io(.Invalid, "/db") }
 }
 
-layer CutRun(plan: CutPlan, sync: str): std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite, Zones } {
+layer CutRun(plan: CutPlan, sync: str): std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, Zones } {
     let confirmed: Atomic<u64> = Atomic.new(0u64)
 
     fn setup() fails { std.sys.IoError } {
@@ -114,7 +111,7 @@ priv fn check_sweep(s: std.sim.CutSweep) needs { std.test.Asserts } {
 }
 
 test "a confirmed enqueue survives a power cut at every disk write" {
-    provide { TestDb } {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
         let plan = provide { std.sys.MemFs } { cut_plan(0, 1)? }
         let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "FULL") } { std.sim.sim_fs_cut_sweep()? }
         check_sweep(s)
@@ -122,7 +119,7 @@ test "a confirmed enqueue survives a power cut at every disk write" {
 }
 
 test "a confirmed claim and step survive a power cut at every disk write" {
-    provide { TestDb } {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
         let plan = provide { std.sys.MemFs } { cut_plan(1, 2)? }
         let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "FULL") } { std.sim.sim_fs_cut_sweep()? }
         check_sweep(s)
@@ -130,7 +127,7 @@ test "a confirmed claim and step survive a power cut at every disk write" {
 }
 
 test "confirmed results and failures survive a power cut at every disk write" {
-    provide { TestDb } {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
         let plan = provide { std.sys.MemFs } { cut_plan(2, 3)? }
         let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "FULL") } { std.sim.sim_fs_cut_sweep()? }
         check_sweep(s)
@@ -138,7 +135,7 @@ test "confirmed results and failures survive a power cut at every disk write" {
 }
 
 test "groups confirmed one after another survive a power cut at every disk write" {
-    provide { TestDb } {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
         let plan = provide { std.sys.MemFs } { cut_plan(3, 5)? }
         let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "FULL") } { std.sim.sim_fs_cut_sweep()? }
         check_sweep(s)
@@ -146,7 +143,7 @@ test "groups confirmed one after another survive a power cut at every disk write
 }
 
 test "the sweep notices commits that aren't flushed" {
-    provide { TestDb } {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
         let plan = provide { std.sys.MemFs } { cut_plan(3, 5)? }
         let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "NORMAL") } { std.sim.sim_fs_cut_sweep()? }
         assert s.baseline() && !s.passed()

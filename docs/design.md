@@ -71,7 +71,7 @@ Times are Unix milliseconds. Payloads, results and errors are text. No partial o
 | `jobs.state` | 0 ready, 1 active, 2 waiting, 3 completed, 4 failed, 5 cancelled, 6 scheduled: a ready job whose `run_at` is ahead, kept apart so claims never walk past it |
 | `jobs.rank` | Claim order of a ready job in one number: `(100 - priority) * 2^43 + run_at`. The id in the states a job has left the line for |
 | `jobs.wake_at` | When a tick must next look at the job: `run_at` if scheduled, the end of the lease if active, the timeout if waiting, the finishing time once finished, null if ready |
-| `jobs.parts` | How many steps and signals the job has, so a claim reads them only if there are any |
+| `jobs.parts` | How many steps and signals the job has, so a claim reads them only if there are any. Each is saved with the count before it, which keeps them in order |
 | `queues.rate_tat` | GCRA's theoretical arrival time, in nanoseconds |
 | `queues.wake_at` | When the rate limit lets the next job go, if nothing else holds the queue back |
 | `uniques.expires_at` | Null when the key is held until its job finishes |

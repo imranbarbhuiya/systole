@@ -1,0 +1,28 @@
+name: Set up Blood
+description: Installs the pinned Blood compiler and fetches the locked packages. Blood's own action refuses Linux arm64.
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.local/blood
+          ~/.cache/blood/pkgs
+        key: blood-0.0.20-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
+    - shell: bash
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          macOS-ARM64) host=macos-arm64 sum=37dc883a2d77a5331526331da3afc10ed796ebaae739c5d676e05614f3cd4d92 ;;
+          Linux-X64) host=linux-x86_64 sum=84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7 ;;
+          Linux-ARM64) host=linux-arm64 sum=0a743a752bc9577bb88f3b4a73ca159025f5397d893754c868adaec1799b280c ;;
+        esac
+        if [ ! -x "$HOME/.local/blood/blood" ]; then
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-$host.tar.gz"
+          echo "$sum  $archive" | shasum -a 256 -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$archive" -C "$HOME/.local/blood" --strip-components=1
+        fi
+        echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+        "$HOME/.local/blood/blood" pkg fetch

@@ -5,40 +5,108 @@ namespace systole.core
 
 const CUT: i64 = 50_000_000
 
-priv fn cut_ops(group: u64) -> Vec<Op> {
-    let first = Lease { id: 1, claim_no: 1 }
-    let second = Lease { id: 2, claim_no: 1 }
-    match group {
-        0 => [.Enqueue { jobs: [NewJob { queue: "q", payload: text_of(9_000) }, NewJob { queue: "q", max_attempts: 1 }, NewJob { queue: "r", unique: .Some(Unique { key: "k" }) }] }],
-        1 => [.Claim { queues: ["q", "r"], limit: 3, worker: "w", lease_ms: 30_000 }, .SaveStep { lease: first, key: "one", result: "1" }],
-        2 => [.Complete { items: [Completion { lease: first, result: .Some("2") }] }, .Fail { lease: second, error: "x", retry: .Policy }],
-        3 => [.Wait { lease: Lease { id: 3, claim_no: 1 }, signal: .Some("go"), timeout_ms: 5_000 }, .Enqueue { jobs: [NewJob { queue: "q" } for _i in 0..20] }],
-        _ => [.SendSignal { id: 3, name: "go", payload: "1" }, .Retry { id: 2 }],
-    }
+/// What the writer does in one transaction: maybe a tick, then some ops.
+priv struct Step {
+    priv at: i64,
+    priv tick: bool = false,
+    priv ops: Vec<Op> = [],
 }
 
-/// One group in a transaction, the way the server does it.
-priv fn commit_group(n: u64) needs { sql.Db, Zones } fails { sql.Error } {
+/// Every op, everything a tick does, and retention.
+priv fn cut_steps() -> Vec<Step> {
+    let first = Lease { id: 1, claim_no: 1 }
+    let second = Lease { id: 2, claim_no: 1 }
+    let third = Lease { id: 3, claim_no: 1 }
+    let beat = NewSchedule { name: "beat", timing: .Every { ms: 10_000 }, job: NewJob { queue: "r", name: "beat" } }
+    let push = Push { url: "http://127.0.0.1:9/hook", secret: "whsec_YWJj" }
+    [
+        Step { at: CUT, ops: [
+            .Enqueue { jobs: [
+                NewJob { queue: "q", payload: text_of(9_000) }, NewJob { queue: "q", max_attempts: 1 },
+                NewJob { queue: "r", unique: .Some(Unique { key: "k" }) }, NewJob { queue: "q", unique: .Some(Unique { key: "w", for_ms: .Some(20_000) }) },
+                NewJob { queue: "q", start: .After { delay_ms: 6_000 } },
+            ] },
+            .PutSchedule { schedule: beat.clone() },
+        ] },
+        Step { at: CUT + 1, ops: [
+            .Claim { queues: ["q", "r"], limit: 9, worker: "w", lease_ms: 30_000 },
+            .SaveStep { lease: first, key: "one", result: "1" },
+            .Heartbeat { lease: second, lease_ms: 40_000, progress: .Some(50) },
+        ] },
+        Step { at: CUT + 2, ops: [
+            .Complete { items: [Completion { lease: first, result: .Some("2") }] },
+            .Fail { lease: second, error: "x", retry: .Policy },
+            .PatchQueue { name: "q", patch: QueuePatch { rate: .Set { to: .Some(RateLimit { limit: 1, per_ms: 5_000 }) }, push: .Set { to: .Some(push) } } },
+        ] },
+        Step { at: CUT + 3, ops: [
+            .Wait { lease: third, signal: .Some("go"), timeout_ms: 5_000 },
+            .Enqueue { jobs: [NewJob { queue: "q" } for _i in 0..4] },
+            .RunSchedule { name: "beat" },
+            .Claim { queues: ["q"], limit: 1, worker: "w", lease_ms: 1_000 },
+        ] },
+        Step { at: CUT + 4, ops: [
+            .SendSignal { id: 5, name: "go", payload: "1" },
+            .Retry { id: 2 },
+            .Fail { lease: Lease { id: 4, claim_no: 1 }, error: "y", retry: .Never },
+            .Cancel { id: 7 },
+        ] },
+        // Expires a lease, ends a wait and a delay, lets the rate limit up and fires the schedule.
+        Step { at: CUT + 10_000, tick: true },
+        Step { at: CUT + 10_001, ops: [.PutSchedule { schedule: NewSchedule { paused: true, ..beat } }] },
+        // Deletes the completed and cancelled jobs, and the key whose window has passed. Then the rest.
+        Step { at: CUT + 86_500_000, tick: true, ops: [.DeleteSchedule { name: "beat" }, .Cancel { id: 3 }] },
+        Step { at: CUT + 604_900_000, tick: true },
+    ]
+}
+
+/// One group in a transaction, the way the server does it. Fails if it does less than it should.
+priv fn commit_step(s: Step) needs { sql.Db, Zones } fails { sql.Error } {
     let tx = sql.Db.begin(.Immediate)?
     provide { sql.InTx(tx) } {
-        let g = Group.new(CUT + n.to_i64())
-        for op in cut_ops(n) { if g.apply(op.clone())? is .Refused(_) { fail .Usage } }
+        let g = Group.new(s.at)
+        if s.tick { let _ = g.tick(.{})? }
+        for op in s.ops {
+            match g.apply(op.clone())? {
+                .Refused { .. } => fail .Usage,
+                .Completed { refusals } => { for r in refusals { if r is .Some(_) { fail .Usage } } },
+                .Claimed { jobs } => if jobs.is_empty() { fail .Usage },
+                _ => (),
+            }
+        }
         let _ = Group.finish(move g)?
+        let _ = next_wake()?
     }
     sql.Db.commit(tx)?
 }
 
-/// Everything in the file, as text.
+/// Every column of every row in the file, as text.
 priv fn digest() -> str needs { sql.Db } fails { sql.Error } {
     let out: str = ""
-    for id in 1i64..25 { if find_job(id)? is .Some(d) { out.push("$d\n") } }
-    for q in list_queues()? { out.push("$q\n") }
-    out.push("${sql"SELECT count(*) FROM uniques".scalar<i64>()?}")
+    for table in ["jobs", "uniques", "queues", "schedules", "steps", "signals", "attempts", "sqlite_sequence", "schema_migrations"] {
+        let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT * FROM $table ORDER BY 1, 2", [], 0)? else { fail .Usage }
+        out.push("$table ${rows.columns}\n")
+        for r in rows.items { out.push("$r\n") }
+    }
     out
 }
 
-// A function may open a database only if it holds `sql.Db` already, so the tests provide an empty
-// one in memory that nothing uses.
+/// How the server opens its file.
+priv struct Settings {
+    priv sync: str = "FULL",
+    /// On for macOS only.
+    priv fullfsync: bool = true,
+    /// Pages in the log that start a checkpoint.
+    priv checkpoint: i64 = 1_000,
+}
+
+priv fn configure(c: Settings) needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = ${c.sync}")?
+    if c.fullfsync { sql.sqlite.Sqlite.pragma_exec("fullfsync = ON")? }
+    sql.sqlite.Sqlite.pragma_exec("wal_autocheckpoint = ${c.checkpoint}")?
+    let level = if c.sync == "FULL" { 2i64 } else { 1 }
+    if sql.sqlite.Sqlite.pragma_i64("synchronous")? != level { fail .Usage }
+    if (sql.sqlite.Sqlite.pragma_i64("fullfsync")? == 1) != c.fullfsync { fail .Usage }
+}
 
 /// The files before a sweep, and the digest after every group.
 priv struct CutPlan {
@@ -49,10 +117,13 @@ priv struct CutPlan {
     priv wants: Vec<str>,
 }
 
-priv fn cut_plan(from: u64, to: u64) -> CutPlan needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite, Zones } fails { sql.Error, std.sys.IoError } {
+/// With `empty_log`, everything before the sweep is already in the main file.
+priv fn cut_plan(from: u64, to: u64, empty_log: bool = false) -> CutPlan needs { std.sys.Fs, std.sys.Clock, Zones } fails { sql.Error, std.sys.IoError } {
+    let steps = cut_steps()
     provide { sql.sqlite.Open("/db", .{}) } {
         migrate()?
-        for n in 0..from { commit_group(n)? }
+        for n in 0..from { commit_step(steps[n])? }
+        if empty_log { sql.sqlite.Sqlite.pragma_exec("wal_checkpoint(TRUNCATE)")? }
     }
     let db = std.sys.Fs.read("/db")?
     let wal = std.sys.Fs.read("/db-wal")?
@@ -60,26 +131,28 @@ priv fn cut_plan(from: u64, to: u64) -> CutPlan needs { std.sys.Fs, std.sys.Cloc
     provide { sql.sqlite.Open("/db", .{}) } {
         wants.push(digest()?)
         for n in from..to {
-            commit_group(n)?
+            commit_step(steps[n])?
             wants.push(digest()?)
         }
     }
+    for i in 1..wants.len() { if wants[i] == wants[i - 1] { fail sql.Error.Usage } }
     CutPlan { from, to, db, wal, wants }
 }
 
-priv fn cut_run(plan: CutPlan, sync: str, confirmed: Atomic<u64>) needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite, Zones } fails { sql.Error } {
-    provide { sql.sqlite.Open("/db", .{}) } {
-        sql.sqlite.Sqlite.pragma_exec("synchronous = $sync")?
-        sql.sqlite.Sqlite.pragma_exec("fullfsync = ON")?
+priv fn cut_run(plan: CutPlan, c: Settings, confirmed: Atomic<u64>) needs { std.sys.Fs, std.sys.Clock, Zones } fails { sql.Error } {
+    let steps = cut_steps()
+    provide { sql.sqlite.Open("/db", readers: 2, trusted: true) } {
+        configure(c)?
         for n in plan.from..plan.to {
-            commit_group(n)?
+            commit_step(steps[n])?
             confirmed.store(n + 1 - plan.from, .SeqCst)
         }
     }
 }
 
-priv fn cut_found() -> str needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
-    provide { sql.sqlite.Open("/db", .{}) } {
+priv fn cut_found() -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open("/db", readers: 2, trusted: true) } {
+        migrate()?
         if sql.sqlite.Sqlite.pragma_str("integrity_check")? == "ok" { digest()? } else { "broken" }
     }
 }
@@ -88,7 +161,7 @@ priv fn as_io<T>(move r: Result<T, sql.Error>) -> T fails { std.sys.IoError } {
     match move r { .Ok(v) => v, .Err(_) => fail std.sys.io(.Invalid, "/db") }
 }
 
-layer CutRun(plan: CutPlan, sync: str): std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite, Zones } {
+layer CutRun(plan: CutPlan, c: Settings): std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, Zones } {
     let confirmed: Atomic<u64> = Atomic.new(0u64)
 
     fn setup() fails { std.sys.IoError } {
@@ -98,7 +171,7 @@ layer CutRun(plan: CutPlan, sync: str): std.sim.CutSweepTarget needs { std.sim.D
         std.sys.Fs.write_durable("/db-wal", plan.wal, .Stable)?
     }
 
-    fn run() fails { std.sys.IoError } { as_io(try cut_run(plan, sync, confirmed))? }
+    fn run() fails { std.sys.IoError } { as_io(try cut_run(plan, c, confirmed))? }
 
     fn verify() -> bool fails { std.sys.IoError } {
         let n = confirmed.load(.SeqCst)
@@ -113,42 +186,100 @@ priv fn check_sweep(s: std.sim.CutSweep) needs { std.test.Asserts } {
     assert s.passed()
 }
 
-test "a confirmed enqueue survives a power cut at every disk write" {
-    provide { TestDb } {
+test "new jobs and schedules survive a power cut at every disk write" {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
         let plan = provide { std.sys.MemFs } { cut_plan(0, 1)? }
-        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "FULL") } { std.sim.sim_fs_cut_sweep()? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
         check_sweep(s)
     }
 }
 
-test "a confirmed claim and step survive a power cut at every disk write" {
-    provide { TestDb } {
+test "claims, steps and heartbeats survive a power cut at every disk write" {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
         let plan = provide { std.sys.MemFs } { cut_plan(1, 2)? }
-        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "FULL") } { std.sim.sim_fs_cut_sweep()? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
         check_sweep(s)
     }
 }
 
-test "confirmed results and failures survive a power cut at every disk write" {
-    provide { TestDb } {
+test "results, failures and settings survive a power cut at every disk write" {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
         let plan = provide { std.sys.MemFs } { cut_plan(2, 3)? }
-        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "FULL") } { std.sim.sim_fs_cut_sweep()? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
         check_sweep(s)
     }
 }
 
-test "groups confirmed one after another survive a power cut at every disk write" {
-    provide { TestDb } {
-        let plan = provide { std.sys.MemFs } { cut_plan(3, 5)? }
-        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "FULL") } { std.sim.sim_fs_cut_sweep()? }
+test "waits and jobs run by hand survive a power cut at every disk write" {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
+        let plan = provide { std.sys.MemFs } { cut_plan(3, 4)? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
+        check_sweep(s)
+    }
+}
+
+test "signals, retries and cancels survive a power cut at every disk write" {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
+        let plan = provide { std.sys.MemFs } { cut_plan(4, 5)? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
+        check_sweep(s)
+    }
+}
+
+test "a busy tick survives a power cut at every disk write" {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
+        let plan = provide { std.sys.MemFs } { cut_plan(5, 6)? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
+        check_sweep(s)
+    }
+}
+
+test "deleting a schedule and expired jobs survives a power cut at every disk write" {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
+        let plan = provide { std.sys.MemFs } { cut_plan(7, 8)? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
+        check_sweep(s)
+    }
+}
+
+test "deleting failed jobs survives a power cut at every disk write" {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
+        let plan = provide { std.sys.MemFs } { cut_plan(8, 9)? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
+        check_sweep(s)
+    }
+}
+
+test "Linux's flushes survive a power cut at every disk write" {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
+        let plan = provide { std.sys.MemFs } { cut_plan(5, 6)? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings { fullfsync: false }) } { std.sim.sim_fs_cut_sweep()? }
+        check_sweep(s)
+    }
+}
+
+test "a checkpoint survives a power cut at every disk write" {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
+        let plan = provide { std.sys.MemFs } { cut_plan(6, 7, true)? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings { checkpoint: 1 }) } { std.sim.sim_fs_cut_sweep()? }
         check_sweep(s)
     }
 }
 
 test "the sweep notices commits that aren't flushed" {
-    provide { TestDb } {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
         let plan = provide { std.sys.MemFs } { cut_plan(3, 5)? }
-        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "NORMAL") } { std.sim.sim_fs_cut_sweep()? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings { sync: "NORMAL" }) } { std.sim.sim_fs_cut_sweep()? }
         assert s.baseline() && !s.passed()
+    }
+}
+
+test "the digest sees a unique key that points at another job" {
+    provide { TestDb } {
+        migrate()?
+        commit_step(cut_steps()[0])?
+        let before = digest()?
+        let _ = sql"UPDATE uniques SET job_id = 1 WHERE key = 'k'".exec()?
+        assert digest()? != before
     }
 }

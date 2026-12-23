@@ -32,7 +32,7 @@ priv fn tools_json() -> str {
 }
 
 priv fn invoke(ch: std.sync.Channel<Request>, name: str, args: std.json.Cursor)
-    -> Answer needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { std.json.Bad }
+    -> Answer needs { sql.Db, std.sys.Stdio } fails { std.json.Bad }
 {
     if name == "list_queues" || name == "list_schedules" {
         fields(args,[])?
@@ -83,7 +83,7 @@ priv fn rpc_result(id: str, result: str) -> Answer {
 }
 
 priv fn rpc_call(ch: std.sync.Channel<Request>, c: std.json.Cursor)
-    -> Answer needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { std.json.Bad }
+    -> Answer needs { sql.Db, std.sys.Stdio } fails { std.json.Bad }
 {
     fields(c,["id","jsonrpc","method","params"])?
     if c.field("jsonrpc")?.as_str()? != "2.0" { fail bad("jsonrpc 2.0") }
@@ -115,7 +115,7 @@ priv fn rpc_call(ch: std.sync.Channel<Request>, c: std.json.Cursor)
     rpc_result(id,"{\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":${value.status >= 400}}")
 }
 
-priv fn rpc(ch: std.sync.Channel<Request>, bytes: [u8]) -> Answer needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+priv fn rpc(ch: std.sync.Channel<Request>, bytes: [u8]) -> Answer needs { sql.Db, std.sys.Stdio } {
     let c = document(bytes) ?? return rpc_error("null",-32700,"Parse error")
     rpc_call(ch,c) catch {
         std.json.Bad { .. } => {

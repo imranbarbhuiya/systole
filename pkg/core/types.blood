@@ -10,6 +10,8 @@ pub enum State {
     Completed,
     Failed,
     Cancelled,
+    /// Ready, but not before its `run_at`.
+    Scheduled,
 }
 
 @derive(Copy, Eq, Show)
@@ -130,6 +132,7 @@ pub struct JobDetail {
 
 @derive(Copy, Eq, Show)
 pub struct Counts {
+    /// Scheduled jobs too.
     pub ready: i64 = 0,
     pub active: i64 = 0,
     pub waiting: i64 = 0,

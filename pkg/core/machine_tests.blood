@@ -6,20 +6,21 @@ const T: i64 = 1_000_000
 
 /// Puts job 1 in `state` and returns the lease of its last claim.
 priv fn arrange(state: State) -> Lease needs { sql.Db, Zones } fails { sql.Error } {
-    let id = put(T, NewJob { queue: "q", max_attempts: 1 })?
-    if state is .Ready { return Lease { id, claim_no: 0 } }
+    let start: Start = if state is .Scheduled { .After { delay_ms: 60_000 } } else { .Now }
+    let id = put(T, NewJob { queue: "q", max_attempts: 1, start })?
+    if state is .Ready | .Scheduled { return Lease { id, claim_no: 0 } }
     let lease = take(T, "q")?.lease
     match state {
         .Waiting => { let _ = run(T, .Wait { lease, signal: .Some("go"), timeout_ms: 60_000 })? },
         .Completed => { let _ = finish_one(T, lease)? },
         .Failed => { let _ = run(T, .Fail { lease, error: "no", retry: .Policy })? },
         .Cancelled => { let _ = run(T, .Cancel { id })? },
-        .Ready | .Active => (),
+        .Ready | .Active | .Scheduled => (),
     }
     lease
 }
 
-const ALL: [State; 6] = [.Ready, .Active, .Waiting, .Completed, .Failed, .Cancelled]
+const ALL: [State; 7] = [.Ready, .Active, .Waiting, .Completed, .Failed, .Cancelled, .Scheduled]
 
 /// The state job 1 is in after `op`, or `.None` if the op was refused, which must change nothing.
 priv fn after(from: State, op: (Lease) -> Op) -> Option<State> needs { sql.Db, Zones, std.test.Asserts } fails { sql.Error } {
@@ -82,7 +83,7 @@ test "cancel needs an unfinished job" {
         provide { TestDb } {
             migrate()?
             let to = after(from, { lease => Op.Cancel { id: lease.id } })?
-            assert to == if from is .Ready | .Active | .Waiting { Option.Some(State.Cancelled) } else { .None }
+            assert to == if from is .Ready | .Scheduled | .Active | .Waiting { Option.Some(State.Cancelled) } else { .None }
         }
     }
 }
@@ -105,6 +106,7 @@ test "a signal needs an unfinished job and wakes only a waiting one" {
             let want: Option<State> = match from {
                 .Ready | .Waiting => .Some(.Ready),
                 .Active => .Some(.Active),
+                .Scheduled => .Some(.Scheduled),
                 .Completed | .Failed | .Cancelled => .None,
             }
             assert to == want
@@ -157,7 +159,7 @@ test "a failed attempt comes back until none are left" {
         migrate()?
         let id = put(T, NewJob { queue: "q", max_attempts: 2, backoff: Backoff { kind: .Fixed, base_ms: 1_000 } })?
         let first = take(T, "q")?
-        assert run(T + 5, .Fail { lease: first.lease, error: "one", retry: .Policy })? == Reply.Moved { state: .Ready }
+        assert run(T + 5, .Fail { lease: first.lease, error: "one", retry: .Policy })? == Reply.Moved { state: .Scheduled }
         let back = job(id)?
         assert back.run_at >= T + 905 && back.run_at <= T + 1_105
         assert back.error == .Some("one") && back.worker == "" && back.lease_until == 0
@@ -179,7 +181,7 @@ test "a worker can choose the delay, or give up" {
         migrate()?
         let id = put(T, NewJob { queue: "q" })?
         let a = take(T, "q")?
-        assert run(T, .Fail { lease: a.lease, error: "x", retry: .After { delay_ms: 777 } })? == Reply.Moved { state: .Ready }
+        assert run(T, .Fail { lease: a.lease, error: "x", retry: .After { delay_ms: 777 } })? == Reply.Moved { state: .Scheduled }
         assert job(id)?.run_at == T + 777
         let b = take(T + 777, "q")?
         assert run(T + 777, .Fail { lease: b.lease, error: "x", retry: .After { delay_ms: 0 } })? == Reply.Moved { state: .Ready }
@@ -202,6 +204,8 @@ test "exponential backoff doubles up to its cap, within 10%" {
         }
     }
     assert exact < 50
+    // 10% either way of 1 ms is still 1 ms, not 0.
+    for id in 0..50 { assert backoff_delay(held_for_backoff(id.to_i64(), 1, Backoff { base_ms: 1, max_ms: 1 })) == 1 }
     let huge = held_for_backoff(1, 1_000, Backoff { base_ms: MAX_DELAY_MS, max_ms: MAX_DELAY_MS })
     assert backoff_delay(huge) > 0 && backoff_delay(huge) <= MAX_DELAY_MS
 }
@@ -209,7 +213,8 @@ test "exponential backoff doubles up to its cap, within 10%" {
 priv fn held_for_backoff(id: i64, attempt: i64, b: Backoff) -> Held {
     Held {
         id, queue: "q", state: 1, priority: 0, attempt, max_attempts: 1_000, claim_no: 1, worker: "", started_at: .None, wake_at: .None,
-        backoff: 1, backoff_base_ms: b.base_ms, backoff_max_ms: b.max_ms, unique_key: .None, unique_for: .None, wait_for: .None, parts: 0,
+        backoff: 1, backoff_base_ms: b.base_ms, backoff_max_ms: b.max_ms, unique_key: .None, unique_for: .None, wait_for: .None,
+        parts: 0, part_bytes: 0, was_active: .None,
     }
 }
 
@@ -264,6 +269,15 @@ test "a cancelled worker hears about it until the job moves on" {
         assert run(T + 9, .Heartbeat { lease: again, lease_ms: 5_000, progress: .None })? is .Extended { cancelled, .. } && cancelled
         let _ = tick(T + 8 + 86_400_000)?
         assert run(T + 9 + 86_400_000, beat.clone())? == refused(.NotFound)
+    }
+}
+
+test "a job cancelled before anyone had it answers no heartbeat" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(T, NewJob { queue: "q" })?
+        let _ = run(T, .Cancel { id })?
+        for claim_no in [0i64, 1] { assert run(T, .Heartbeat { lease: Lease { id, claim_no }, lease_ms: 5_000, progress: .None })? == refused(.LeaseLost) }
     }
 }
 

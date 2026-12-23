@@ -34,16 +34,16 @@ priv fn backoff_of(kind: i64, base_ms: i64, max_ms: i64) -> Backoff {
     Backoff { kind: if kind == 0 { .Fixed } else { .Exponential }, base_ms, max_ms }
 }
 
-priv fn schedule_of(r: ScheduleRow) -> Schedule {
+priv fn schedule_of(r: ScheduleRow) -> Schedule fails { sql.Error } {
     let timing: Timing = match r.cron {
         .Some(expr) => .Cron { expr: expr.clone(), timezone: r.timezone.clone() },
-        .None => .Every { ms: r.every_ms ?? MIN_EVERY_MS },
+        .None => .Every { ms: r.every_ms ?? 0 },
     }
     let unique: Option<Unique> = match r.unique_key {
         .Some(key) => .Some(Unique { key: key.clone(), for_ms: r.unique_for }),
         .None => .None,
     }
-    Schedule {
+    let s = Schedule {
         name: r.name.clone(),
         timing,
         job: NewJob {
@@ -61,15 +61,19 @@ priv fn schedule_of(r: ScheduleRow) -> Schedule {
         last_at: r.last_at,
         last_job: r.last_job,
     }
+    sane((try check_job(s.job, 0)).is_ok() && within(s.next_at, 0, MAX_STORED_MS))?
+    if s.timing is .Every(ms) { sane(within(ms, MIN_EVERY_MS, MAX_DELAY_MS))? }
+    s
 }
 
-/// The first run after `now`. `prev` is the run before it, which intervals count from.
+/// The first run after `now`, which may be past the end of core's clock and then never comes.
+/// `prev` is the run before it, which intervals count from.
 priv fn next_run(timing: Timing, prev: i64, now: i64) -> i64 needs { Zones } fails { Refusal } {
     match timing {
         .Every { ms } => {
             check_range("every_ms", ms, MIN_EVERY_MS, MAX_DELAY_MS)?
             let missed = std.num.max(now - prev, 0) / ms
-            std.num.min(prev + (missed + 1) * ms, MAX_TIME_MS)
+            prev + (missed + 1) * ms
         },
         .Cron { expr, timezone } => {
             check_name("timezone", timezone)?
@@ -84,7 +88,7 @@ priv fn next_run(timing: Timing, prev: i64, now: i64) -> i64 needs { Zones } fai
                 .First,
             )
             let .Some(ns) = next else { fail invalid("the cron expression never runs again") }
-            std.num.min(ns / 1_000_000, MAX_TIME_MS)
+            ns / 1_000_000
         },
     }
 }
@@ -102,7 +106,7 @@ priv fn put_schedule(mut g: Group, s: NewSchedule) -> Reply needs { sql.Db, Zone
     let next_at = next_run(s.timing, g.now_ms, g.now_ms)?
     let old = find_schedule(s.name)?
     if old is .Some(r) {
-        let was = schedule_of(r)
+        let was = schedule_of(r)?
         if was.timing == s.timing && was.paused == s.paused { next_at = was.next_at }
     }
     let j = s.job
@@ -133,7 +137,7 @@ priv fn run_schedule(mut g: Group, name: str) -> Reply needs { sql.Db } fails { 
 }
 
 priv fn fire(mut g: Group, r: ScheduleRow, next_at: i64) -> Enqueued needs { sql.Db } fails { sql.Error } {
-    let made = insert_job(mut g, schedule_of(r).job, later(g.now_ms, r.delay_ms), .Some(r.name.clone()))?
+    let made = insert_job(mut g, schedule_of(r)?.job, later(g.now_ms, r.delay_ms), .Some(r.name.clone()))?
     let _ = sql"UPDATE schedules SET next_at = $next_at, last_at = ${g.now_ms}, last_job = ${made.id} WHERE id = ${r.id}".exec()?
     made
 }
@@ -144,7 +148,8 @@ priv fn run_due_schedules(mut g: Group) -> bool needs { sql.Db, Zones } fails { 
     for _round in 0..TICK_ROWS / CHUNK {
         let due = sql"SELECT ${sql.frag(SCHEDULE)} FROM schedules WHERE paused = 0 AND next_at <= $now ORDER BY next_at LIMIT $CHUNK".query_as<ScheduleRow>()?
         for r in due {
-            match (try next_run(schedule_of(r).timing, r.next_at, now)) {
+            let s = schedule_of(r)?
+            match (try next_run(s.timing, r.next_at, now)) {
                 .Ok(at) => { let _ = fire(mut g, r, at)? },
                 // The zone is gone from the system. Try again soon instead of guessing the time.
                 .Err(_) => { let _ = sql"UPDATE schedules SET next_at = ${now + ZONE_RETRY_MS} WHERE id = ${r.id}".exec()? },
@@ -157,5 +162,5 @@ priv fn run_due_schedules(mut g: Group) -> bool needs { sql.Db, Zones } fails { 
 
 pub fn list_schedules() -> Vec<Schedule> needs { sql.Db } fails { sql.Error } {
     let rows = sql"SELECT ${sql.frag(SCHEDULE)} FROM schedules ORDER BY name".query_as<ScheduleRow>()?
-    [schedule_of(r) for r in rows]
+    [schedule_of(r)? for r in rows]
 }

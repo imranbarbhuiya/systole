@@ -79,7 +79,7 @@ Times are Unix milliseconds. Payloads, results and errors are text. No partial o
 | `queues.wake_at` | When the rate limit lets the next job go, if nothing else holds the queue back |
 | `uniques.expires_at` | Null when the key is held until its job finishes |
 
-`jobs_ready(queue, state, rank)` serves claims and `jobs_wake(state, wake_at)` every timer. More indexes cost more than they save: each one is written on every change of state.
+`jobs_ready(queue, state, rank)` serves claims and `jobs_wake(state, wake_at)` every timer. More indexes cost more than they save: each one is written on every change of state. `jobs(name, id)` made batches of 512 enqueues 26% slower, and listing a name no job has took as long as before.
 
 The `queues` counters change in the same transaction as the job, so stats are always exact and never scan `jobs`. `attempts` records failed attempts only, by claim number, since a retried job counts its attempts from 1 again. An index or column that measurements show is wrong gets changed here first.
 
@@ -233,7 +233,7 @@ The token comes only from `SYSTOLE_TOKEN`, never a flag, because process lists s
 ## Tests that must exist
 
 - State machine: every arrow above, and every refused arrow.
-- Model test: random ops against a simple in-memory model, with counters and invariants checked after every op.
-- Power cut at every disk write (`std.sim.sim_fs_cut_sweep`): after reopening, every confirmed op is present and `PRAGMA integrity_check` is `ok`.
+- Model test: random ops against a simple in-memory model, schedules and clocks that go back included, with every job, counter, unique key, schedule and event compared after each group.
+- Power cut at every disk write (`std.sim.sim_fs_cut_sweep`): after reopening, the file holds every confirmed group whole, and at most the next one, compared row by row. It covers every op, ticks, retention and a checkpoint, with the server's own settings. `PRAGMA integrity_check` is `ok`.
 - `kill -9` of the real server under load: every `201` is still there.
 - Two workers, one job: only one current lease.

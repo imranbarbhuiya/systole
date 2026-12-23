@@ -72,11 +72,11 @@ test "a claim stops when it has 16 MiB of payloads" {
 test "a claim counts steps and signals too, and always takes one job" {
     provide { TestDb } {
         migrate()?
-        let half = text_of(1_000_000)
-        for _i in 0..2 { let _ = put(D, NewJob { queue: "q" })? }
+        let part = text_of(1_000_000)
+        for _i in 0..2 { let _ = put(D, NewJob { queue: "q", payload: part.clone() })? }
         for c in take_all(D, "q", 2)? {
-            for i in 0..8 { let _ = run(D, .SaveStep { lease: c.lease, key: "s$i", result: half.clone() })? }
-            for i in 0..8 { let _ = run(D, .SendSignal { id: c.lease.id, name: "s$i", payload: half.clone() })? }
+            for i in 0..8 { let _ = run(D, .SaveStep { lease: c.lease, key: "s$i", result: part.clone() })? }
+            for i in 0..8 { let _ = run(D, .SendSignal { id: c.lease.id, name: "s$i", payload: part.clone() })? }
             let _ = run(D, .Wait { lease: c.lease, signal: .None, timeout_ms: 0 })?
         }
         let first = take_all(D, "q", 2)?

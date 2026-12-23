@@ -5,7 +5,7 @@ namespace systole.core
 const B: i64 = 60_000_000
 
 /// Runs everything that reads the damaged row and says whether at least one of them failed.
-priv fn notices() -> bool needs { sql.Db, Zones } fails { sql.Error } {
+priv fn notices() -> bool needs { sql.Db, Zones } {
     let lease = Lease { id: 1, claim_no: 1 }
     let bad = false
     for op in [
@@ -35,13 +35,13 @@ test "damaged jobs give an error" {
         provide { TestDb } {
             migrate()?
             let _ = put(B, NewJob { queue: "q" })?
-            assert !notices()?
+            assert !notices()
         }
         provide { TestDb } {
             migrate()?
             let _ = put(B, NewJob { queue: "q" })?
             sql.exec_script("UPDATE jobs SET $change")?
-            assert notices()?
+            assert notices()
         }
     }
 }
@@ -55,7 +55,7 @@ test "damaged queues give an error" {
             migrate()?
             let _ = put(B, NewJob { queue: "q" })?
             sql.exec_script("UPDATE queues SET $change")?
-            assert notices()?
+            assert notices()
         }
     }
 }
@@ -69,7 +69,7 @@ test "damaged schedules give an error" {
             migrate()?
             let _ = run(B, .PutSchedule { schedule: plan("s", .Every { ms: 1_000 }) })?
             sql.exec_script("UPDATE schedules SET $change")?
-            assert notices()?
+            assert notices()
         }
     }
 }

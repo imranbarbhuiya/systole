@@ -1,5 +1,5 @@
 /// The storage core's entry points. The server owns the transaction: it begins one, makes a
-/// `Group`, applies ops, calls `finish`, commits, and only then sends replies and events.
+/// `Group`, applies ops, calls `finish`, commits, and only then sends replies and changes.
 namespace systole.core
 
 /// Named time zones. The server reads the system's; tests supply their own.
@@ -11,13 +11,13 @@ pub service Zones {
 /// The work of one transaction. Drop it if the transaction fails.
 pub struct Group {
     pub now_ms: i64,
-    priv events: Vec<Event>,
+    priv changes: Changes,
 }
 
 /// Creates or upgrades the tables. Runs once, before anything else.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {}
 
-pub fn Group.new(now_ms: i64) -> Group { Group { now_ms, events: [] } }
+pub fn Group.new(now_ms: i64) -> Group { Group { now_ms, changes: Changes { jobs: [], ready: [] } } }
 
 /// Applies one op. A refusal has written nothing, so the group can go on. A `sql.Error` means the
 /// whole transaction must be dropped.
@@ -29,11 +29,12 @@ pub fn Group.apply(mut g: Group, move op: Op) -> Reply needs { sql.Db, Zones } f
 /// right now.
 pub fn Group.tick(mut g: Group, keep: Retention) -> bool needs { sql.Db, Zones } fails { sql.Error } { false }
 
-/// Writes what the group held back, such as queue counters, and returns its events. Call it last,
+/// Writes what the group held back, such as queue counters, and returns its changes. Call it last,
 /// just before the commit.
-pub fn Group.finish(move g: Group) -> Vec<Event> needs { sql.Db } fails { sql.Error } { g.events }
+pub fn Group.finish(move g: Group) -> Changes needs { sql.Db } fails { sql.Error } { g.changes }
 
-/// When `Group.tick` next has something to do. `.None` when nothing is pending.
+/// When `Group.tick` next has something to do, including a delayed job coming due or a rate limit
+/// letting a queue with due jobs go on. `.None` when nothing is pending.
 pub fn next_wake() -> Option<i64> needs { sql.Db } fails { sql.Error } { .None }
 
 @derive(Eq, Show)

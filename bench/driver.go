@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"runtime"
 	"strconv"
@@ -79,7 +80,10 @@ func postgres(addr string) adapter {
 	migrator := must(rivermigrate.New(driver, nil))
 	must(migrator.Migrate(ctx, rivermigrate.DirectionUp, nil))
 	// The producer also uses FetchCooldown to rate-limit NOTIFY.
-	config := &river.Config{FetchCooldown: time.Duration(o.RiverFetchCooldownMs) * time.Millisecond}
+	config := &river.Config{
+		FetchCooldown: time.Duration(o.RiverFetchCooldownMs) * time.Millisecond,
+		Logger:        slog.New(slog.NewTextHandler(os.Stderr, nil)),
+	}
 	if o.Role == "work" {
 		config.Workers = river.NewWorkers()
 		river.AddWorker(config.Workers, &worker{})

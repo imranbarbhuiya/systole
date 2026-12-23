@@ -143,7 +143,7 @@ def main():
     tools = args.tools or [k for k, v in cfg["tools"].items() if v.get("enabled", True)]
     args.out.mkdir(parents=True, exist_ok=False)
     meta = dict(mode=mode, seed=args.seed, config=cfg, tools=tools, host=metadata(),
-                run=os.getenv("GITHUB_RUN_ID"), command="python3 run.py " +
+                server_sha=os.getenv("SERVER_SHA"), run=os.getenv("GITHUB_RUN_ID"), command="python3 run.py " +
                 ("--official " if args.official else "") + f"--seed {args.seed} " + " ".join(args.tools))
     (args.out / "host.json").write_text(json.dumps(meta, indent=2))
     images, sizes = {}, {}

@@ -37,6 +37,6 @@
     "river": {"store":"postgres", "go":true, "flush":"Postgres synchronous_commit=on, fsync=on"},
     "faktory": {"store":"faktory", "go":true, "cmd":["/faktory","-b","0.0.0.0:7419","-d","/data"], "flush":"Embedded Redis RDB save 120 1 / 30 5"},
     "beanstalkd": {"store":"beanstalkd", "go":true, "singleOnly":true, "cmd":["/beanstalkd","-l","0.0.0.0","-b","/data","-f","0"], "flush":"Binlog fsync every write"},
-    "systole": {"store":"systole", "enabled":false, "cmd":["/systole","serve","--addr","0.0.0.0:7717","--data","/data/systole.db"], "flush":"SQLite synchronous=FULL"}
+    "systole": {"store":"systole", "ref":"server", "cmd":["/systole","serve","--addr","0.0.0.0:7717","--data","/data/systole.db"], "flush":"SQLite synchronous=FULL"}
   }
 }

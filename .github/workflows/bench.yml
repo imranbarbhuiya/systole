@@ -17,6 +17,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Read server ref
+        id: server
+        run: echo "ref=$(jq -r '.tools.systole.ref' settings.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.server.outputs.ref }}
+          path: server-src
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: Build Systole
+        working-directory: server-src
+        run: |
+          echo "SERVER_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          blood pkg fetch
+          blood build systole.app.main -o systole
+          ./systole version
+          cp systole ../bench/systole
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: bench/go.mod

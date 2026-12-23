@@ -130,7 +130,7 @@ else if (role === 'crash') {
         next += batch
         if (rate) {
           const target = start + first * 1000 / rate
-          while (performance.now() < target) await sleep(target - performance.now())
+          while (performance.now() < target) await sleep(Math.max(0, target - performance.now()))
           result.lagMs = Math.max(result.lagMs ?? 0, performance.now() - target)
         }
         const sent = now()

@@ -6,7 +6,7 @@ A push touching `bench/**` on the `bench` branch runs one quick validation round
 
 ## Reproduce
 
-From this directory with Docker (including Buildx and cgroup v2), Python 3.10+, Node 24.19.0 and Go 1.27.5:
+After placing the Linux Systole binary as described below (or selecting only external tools), run from this directory with Docker (including Buildx and cgroup v2), Python 3.10+, Node 24.19.0 and Go 1.27.5:
 
 ```sh
 npm ci --ignore-scripts
@@ -31,9 +31,9 @@ All workload knobs, store images, durability modes and worker overrides are in [
 | River 0.51.3, Postgres 19.0 | Insert and [InsertManyFast](https://riverqueue.com/docs/batch-insert) via COPY | MaxWorkers, completion subscription, 1 ms cooldown for both insert notifications and fetches. The default 100 ms cooldown caps each at ten per second. |
 | Faktory 1.10.0 including its Redis | Bundled Go client Push and PushBulk | One connection per lane, Fetch and Ack |
 | beanstalkd 1.13, go-beanstalk 0.2.0 | Put, single only | One connection per lane, Reserve and Delete |
-| Systole, disabled pending a Linux server | HTTP JSON single and batch | SSE ready events with 15 s fallback, claim up to concurrency and check every batch completion |
+| Systole, provisional build | HTTP JSON single and batch | SSE ready events with 15 s fallback, claim up to concurrency and check every batch completion |
 
-To exercise the disabled adapter, build a Linux binary for the Docker architecture, place it at `bench/systole` and run `python3 run.py --out out/http systole`. The HTTP contract tests use mocked responses. This system stays out of the default set until an end-to-end run succeeds.
+Actions builds the ref in `tools.systole.ref` using Blood 0.0.20 and records its resolved commit in `host.json`. Use that SHA to reproduce a particular run. For local tests, first build the Linux binary for the Docker architecture with `blood build systole.app.main -o systole` at that revision and place it at `bench/systole`. To exercise only the HTTP adapter use `python3 run.py --out out/http systole`.
 
 ## Reading the tables
 

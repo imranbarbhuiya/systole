@@ -24,7 +24,7 @@ def prepare(store):
     if store == "beanstalkd":
         return docker("build", "-q", "-", input=Path("Beanstalk.Dockerfile").read_bytes())
     return docker("build", "-q", "-f", "-", ".", input=b"""
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 COPY systole /systole
 """)
 
@@ -120,7 +120,7 @@ class Store:
                         if b"HI " not in sock.recv(100):
                             raise OSError()
                     elif self.store == "systole":
-                        sock.sendall(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                        sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                         if b"200" not in sock.recv(100):
                             raise OSError()
                     else:

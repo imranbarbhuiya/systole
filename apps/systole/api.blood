@@ -139,6 +139,7 @@ priv fn events(conn: http.ConnId, req: http.Request) -> http.Outcome needs { htt
         if query.len() > 1 || pair.0 != "queues" { fail bad("queues=a,b") }
         for q in pair.1.split(",") { topics.push(named(q.clone())?) }
     }
+    topics.push("\n")
     for q in topics {
         if !http.SseHub.subscribe(conn,q) {
             http.SseHub.unsubscribe_all(conn)
@@ -148,7 +149,7 @@ priv fn events(conn: http.ConnId, req: http.Request) -> http.Outcome needs { htt
     .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000, write_timeout_ms: 30_000 } }
 }
 
-priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>): http.Exchange needs { http.SseHub } {
+priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, max_streams: u64): http.Exchange needs { http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register(mut b)? }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -163,8 +164,8 @@ priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, 
         if req.head().content_length > limit(meta.route_id) { return .Reply(response(too_large())) }
         if meta.body_plan is .Worker {
             if is_read(meta.route_id,req.method()) {
-                if queries.in_flight() >= queries.max_in_flight() { return .Reply(response(overloaded())) }
-            } else if mutations.in_flight() >= mutations.max_in_flight() { return .Reply(response(overloaded())) }
+                if queries.in_flight() >= 64 { return .Reply(response(overloaded())) }
+            } else if mutations.in_flight() >= 512 { return .Reply(response(overloaded())) }
         }
         .Proceed
     }
@@ -173,6 +174,7 @@ priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, 
         if meta.route_id == HEALTH { return .Reply(response(Answer {})) }
         if meta.route_id == ROOT { return .Reply(dashboard()) }
         if meta.route_id == EVENTS {
+            if http.SseHub.subscriber_count("\n") >= max_streams { return .Reply(response(overloaded())) }
             return events(meta.conn_id,req) ?? http.Outcome.Reply(response(invalid("Invalid queues")))
         }
         .Reply(response(missing()))

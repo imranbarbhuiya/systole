@@ -35,14 +35,14 @@ priv fn register(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add_with_plan(.Get, "/metrics", METRICS, .Worker {})?
     b.add(.Get, "/v1/events", EVENTS, http.RoutePolicy { route_kind: .Sse, body_plan: .Discard })?
     b.add_with_plan(.Post, "/v1/jobs", ENQUEUE, .Worker {})?
-    b.add_with_plan(.Post, "/v1/jobs/batch", BATCH, .Worker {})?
+    b.add(.Post, "/v1/jobs/batch", BATCH, http.RoutePolicy { max_body: .Some(BATCH_LIMIT + 1), body_plan: .Worker {} })?
     b.add_with_plan(.Get, "/v1/jobs", JOBS, .Worker {})?
     b.add(.Get, "/v1/jobs/{id}", JOB, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
     b.add(.Post, "/v1/jobs/{id}/cancel", CANCEL, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
     b.add(.Post, "/v1/jobs/{id}/retry", RETRY, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
     b.add_with_plan(.Post, "/v1/claim", CLAIM, .Worker {})?
     b.add(.Post, "/v1/jobs/{id}/complete", COMPLETE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add_with_plan(.Post, "/v1/complete", COMPLETE_MANY, .Worker {})?
+    b.add(.Post, "/v1/complete", COMPLETE_MANY, http.RoutePolicy { max_body: .Some(BATCH_LIMIT + 1), body_plan: .Worker {} })?
     b.add(.Post, "/v1/jobs/{id}/fail", FAIL_JOB, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
     b.add(.Post, "/v1/jobs/{id}/heartbeat", HEARTBEAT, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
     b.add(.Put, "/v1/jobs/{id}/steps/{key}", SAVE_STEP, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?

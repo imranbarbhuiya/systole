@@ -28,6 +28,7 @@ priv fn add_pending(ch: std.sync.Channel<Request>, move item: Request) {
 
 test "a refusal leaves the other request committed and each gets its own answer" {
     provide { std.sys.Host, sql.sqlite.Memory, SystemZones, http.SseHub.None } {
+        durable()?
         systole.core.migrate()?
         let wake = std.sync.Channel.new<bool>(1)
         defer wake.release()
@@ -48,6 +49,7 @@ test "a refusal leaves the other request committed and each gets its own answer"
 
 test "a failed commit withholds every reply and closes admission" {
     provide { std.sys.Host, sql.sqlite.Memory, SystemZones, http.SseHub.None } {
+        durable()?
         systole.core.migrate()?
         let wake = std.sync.Channel.new<bool>(1)
         defer wake.release()

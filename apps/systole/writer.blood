@@ -147,6 +147,7 @@ priv fn commit_group(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>
     ops.reverse()
     let result = try sql.tx_write { tx =>
         provide { sql.InTx(tx.id()) } {
+            check_flush()?
             let group = systole.core.Group.new(now)
             while !ops.is_empty() {
                 let op = ops.pop() ?? break
@@ -182,6 +183,7 @@ priv fn tick(wake: std.sync.Channel<bool>, now: i64, keep: systole.core.Retentio
 {
     let (again, events, next) = sql.tx_write { tx =>
         provide { sql.InTx(tx.id()) } {
+            check_flush()?
             let group = systole.core.Group.new(now)
             let more = group.tick(keep)?
             let events = group.finish()?

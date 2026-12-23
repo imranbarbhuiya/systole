@@ -11,7 +11,7 @@ priv struct Config {
 
 priv struct Stop { message: str }
 
-priv fn serve(config: Config, token: str)
+priv fn serve(config: Config, token: str, connections: u64)
     needs { std.sys.Host, std.tasks.Tasks, sql.Db, http.SseHub, systole.core.Zones }
     fails { Stop, std.sys.IoError }
 {
@@ -22,9 +22,9 @@ priv fn serve(config: Config, token: str)
         config.workers + 5 > std.tasks.Tasks.carrier_limit() {
         fail Stop { message: "Invalid worker count for this host" }
     }
-    let mutations = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: 512 })
+    let mutations = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: CONNECTIONS + 512 })
     defer mutations.release()
-    let queries = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: 64 })
+    let queries = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: CONNECTIONS + 64 })
     defer queries.release()
     let writes = std.sync.Channel.new<Work>(512)
     defer { writes.close_drain { move x => cancel_work(move x) } }
@@ -35,8 +35,8 @@ priv fn serve(config: Config, token: str)
     let ch = std.sync.Channel.new<Request>(512)
     defer { ch.close_drain { move x => reject(move x) } }
     let (server, handle) = http.BoundServer.bind(http.ServerConfig {
-        addr: config.addr, port: config.port, max_conns: 2048,
-        config: .{ max_body: BATCH_LIMIT + 1, read_progress_ms: 30_000 },
+        addr: config.addr, port: config.port, max_conns: connections,
+        config: .{ max_body: BODY_LIMIT, idle_ms: 4_000, read_progress_ms: 4_000 },
     })?
     defer handle.release()
     let port = handle.port()
@@ -52,7 +52,7 @@ priv fn serve(config: Config, token: str)
             workers.push_linear(move task)
         }
         let delivery = fork { push_loop(wake,ch,handle,config.tls) }
-        let clean = provide { Lane(reads,writes,queries,mutations), Api(token,port,queries,mutations), http.Ticker.None, http.PipeLane.None } {
+        let clean = provide { Lane(reads,writes,queries,mutations,handle), Api(token,port,queries,mutations,stream_limit(connections)), http.Ticker.None, http.PipeLane.None } {
             try {
                 server.run_on_signals(signals)?
                 true
@@ -79,10 +79,12 @@ priv fn serve(config: Config, token: str)
     if !ok { fail Stop { message: "Server stopped" } }
 }
 
-priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks }
+priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks, ProcessLimits, std.os.Libc }
     fails { sql.Error, std.sys.IoError, Stop }
 {
     if !can_bind(config.addr,token) { fail Stop { message: "Set SYSTOLE_TOKEN to listen outside 127.0.0.1" } }
+    let connections = connection_limit()?
+    let _ = ProcessLimits.umask(0o077)
     // SQLite uses its own locks on the data inode. Reserve its canonical companion for the process lifetime.
     let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(config.data), .ReadWriteCreate, 0o600)?
     defer { std.sys.Fs.close_quiet(move file) }
@@ -91,20 +93,22 @@ priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks 
     defer { std.sys.Fs.close_quiet(move lock) }
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking) ?? fail Stop { message: "Data file is locked" }
 
+    protect(path,file,lock)?
+
     // Only open a locally owned Systole database. On a 98 MiB, 100k-row file with two
     // readers, sh apps/systole/tests/open.sh measured 72 ms warm vs 0.8 ms trusted. Skip the full tree walk
     // on restart. Never point --data at a database supplied by a client.
     provide { sql.sqlite.Open(path, readers: 2, trusted: true) } {
-        durable()?
-        systole.core.migrate()?
+        initialize()?
         provide { SystemZones, http.SseHub.Memory(.{ max_pending_per_conn: 256, max_topics_per_conn: 256, max_topics: 65536 }) } {
-            serve(config,token)?
+            serve(config,token,connections)?
         }
+        if sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?.busy != 0 { fail Stop { message: "Checkpoint busy" } }
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ProcessLimits, std.os.Libc } {
         let token = std.sys.Env.var("SYSTOLE_TOKEN") ?? ""
         let args = std.os.args()
         try {

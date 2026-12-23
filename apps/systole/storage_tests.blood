@@ -6,7 +6,7 @@ test "file-backed startup reads back the requested flush settings" {
         defer { dir.close_quiet() }
         let path = dir.join("jobs.db")?
         provide { sql.sqlite.Open(path, readers: 2, trusted: true) } {
-            durable()?
+            initialize()?
             assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
             if std.os.target() is .MacOs { assert sql.sqlite.Sqlite.pragma_i64("fullfsync")? == 1 }
         }
@@ -16,14 +16,45 @@ test "file-backed startup reads back the requested flush settings" {
 // Supply a locally generated fixture to time both modes without including process startup.
 test "compare file admission" {
     provide { std.sys.Host } {
-        let path = std.sys.Env.var("SYSTOLE_OPEN_FIXTURE") ?? return
+        let dir = std.r#test.TempDir.with_prefix("admission")?
+        defer { dir.close_quiet() }
+        let path = std.sys.Env.var("SYSTOLE_OPEN_FIXTURE") ?? dir.join("fixture.db")?
+        if !std.sys.Fs.exists(path)? {
+            provide { sql.sqlite.Open(path, readers: 2) } {
+                sql.Db.exec_script("CREATE TABLE t(id INTEGER PRIMARY KEY, x BLOB NOT NULL); INSERT INTO t VALUES(100000, zeroblob(1000))")?
+            }
+        }
+        assert (try check_database(path)) is .Err(_)
         for trust in [false,true,false,true] {
             let begin = std.sys.Clock.now()
             provide { sql.sqlite.Open(path, readers: 2, trusted: trust) } {
                 let elapsed = (std.sys.Clock.now() - begin) / 1000
                 std.sys.Stdio.eprintln("trusted $trust open $elapsed us")
-                durable()?
+                assert sql.scalar<i64>("SELECT length(x) FROM t WHERE id=100000",[])? == 1000
             }
         }
+    }
+}
+
+test "the writer refuses a connection with default replacement settings" {
+    provide { std.sys.Host, SystemZones, http.SseHub.None } {
+        let dir = std.r#test.TempDir.with_prefix("flush")?
+        defer { dir.close_quiet() }
+        let path = dir.join("jobs.db")?
+        let wake = std.sync.Channel.new<bool>(1)
+        defer wake.release()
+        let ch = std.sync.Channel.new<Request>(2)
+        defer { ch.close_drain { move x => reject(move x) } }
+        let answer = std.sync.Channel.new<systole.core.Reply>(1)
+        defer answer.release()
+        provide { sql.sqlite.Open(path, readers: 2, trusted: true) } {
+            initialize()?
+            sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+            assert (try tick(wake,123,.{})) is .Err(.Usage)
+            assert (try commit_group(wake,ch,enqueue_for_test(answer),123)) is .Err(.Usage)
+            assert answer.try_recv() is .Err(.Closed)
+            assert systole.core.find_job(1)?.is_none()
+        }
+        check_database(path)?
     }
 }

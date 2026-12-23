@@ -11,6 +11,8 @@ Systole is a background job server: one native program, one SQLite file, an HTTP
 3. **An old worker cannot overwrite a new one.** Every claim gets a new fencing number. Completing, failing or extending a job with an old one is refused with `lease_lost`.
 4. **When the disk misbehaves, the server stops.** After a failed commit or flush the result is unknown, so every waiting request gets `503 commit_unknown` and the process exits. It does not retry the flush.
 
+Before opening a writer, the server inspects an existing database through a read-only snapshot and rejects foreign schemas. The database, lock and SQLite sidecars are private to the owner (0600). Every group and timer tick verifies the flush settings inside the transaction, including after a connection replacement. A clean shutdown checkpoints and truncates the WAL so the main file is complete.
+
 ## Shape
 
 ```text
@@ -94,6 +96,10 @@ The writer also wakes for the nearest of: next due job, next expiring lease, nex
 ## HTTP API
 
 JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. Codes: `invalid` 400, `unauthorized` 401, `not_found` 404, `conflict` 409, `lease_lost` 409, `too_large` 413, `overloaded` 503, `commit_unknown` 503. Ids are strings. Unknown query parameters are invalid, including on writes. JSON strings must contain paired UTF-16 surrogate escapes or none, including in nested payloads and object keys.
+
+The server allows up to 2,048 connections and reserves one eighth for ordinary requests. At startup it tries to raise the open file limit to leave 64 descriptors free and logs smaller caps if the OS requires them. The HTTP request read deadline is four seconds, including idle sockets. A full stream or worker lane returns JSON `503 overloaded`.
+
+Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can reject a request before dispatch, for example for invalid HTTP framing or targets, unsupported methods, an oversized chunked body or a request above a route's transport limit. These protocol responses can be plain text. Application errors, including body lengths checked by the request handler, use the JSON shape above.
 
 | Route | Does |
 |---|---|

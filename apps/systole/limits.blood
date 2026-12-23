@@ -1,0 +1,34 @@
+namespace systole.app
+
+@repr(C)
+@derive(Copy)
+priv struct FileLimits { cur: u64, max: u64 }
+
+priv extern service ProcessLimits {
+    fn getrlimit(resource: i32, mut rl: FileLimits) -> i32 = "getrlimit"
+    fn setrlimit(resource: i32, rl: FileLimits) -> i32 = "setrlimit"
+    fn umask(mask: u32) -> u32 = "umask"
+}
+
+priv const CONNECTIONS: u64 = 2048
+// Leave room for SQLite, the listener, wake pipes, signals and outgoing hooks.
+priv const RESERVED: u64 = 64
+
+priv fn connection_limit() -> u64 needs { ProcessLimits, std.sys.Stdio } fails { Stop } {
+    let resource: i32 = if std.os.target() is .MacOs { 8 } else { 7 }
+    let rl = FileLimits { cur: 0, max: 0 }
+    if ProcessLimits.getrlimit(resource,mut rl) != 0 { fail Stop { message: "Cannot read open file limit" } }
+    let want = std.num.min(rl.max, CONNECTIONS + RESERVED)
+    if rl.cur < want {
+        let _ = ProcessLimits.setrlimit(resource,FileLimits { cur: want, max: rl.max })
+        if ProcessLimits.getrlimit(resource,mut rl) != 0 { fail Stop { message: "Cannot verify open file limit" } }
+    }
+    if rl.cur <= RESERVED + 8 { fail Stop { message: "Open file limit too low" } }
+    let n = std.num.min(CONNECTIONS, rl.cur - RESERVED)
+    if n < CONNECTIONS {
+        std.sys.Stdio.eprintln("Open file limit ${rl.cur} restricts HTTP to $n connections and ${stream_limit(n)} streams")
+    }
+    n
+}
+
+priv fn stream_limit(n: u64) -> u64 { n * 7 / 8 }

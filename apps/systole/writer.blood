@@ -1,7 +1,18 @@
 namespace systole.app
 
 priv layer SystemZones: systole.core.Zones needs { std.sys.Fs } {
-    fn load(name: str) -> Option<time.TimeZone> { (try time.load_system(name)).ok() }
+    fn load(name: str) -> Option<time.TimeZone> {
+        if name == "UTC" || name == "Etc/UTC" { return .Some(time.TimeZone.utc()) }
+        if !time.is_valid_zone_name(name) { return .None }
+        let direct: Option<time.TimeZone> = try time.load_system(name)
+        if direct.is_some() { return direct }
+        // Zone aliases can be symlinks. Only accept targets inside the system tree.
+        let dir = std.path.resolve(time.DEFAULT_ZONEINFO_DIR) ?? return .None
+        let path = std.path.resolve(std.path.join(dir,name)) ?? return .None
+        let canonical = path.strip_prefix("$dir/") ?? return .None
+        let zone: Option<time.TimeZone> = try time.load_from_dir(dir,canonical)
+        zone
+    }
 }
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } {

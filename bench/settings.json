@@ -30,7 +30,7 @@
     "systole": {"port":7717, "volume":"/data"}
   },
   "tools": {
-    "bullmq": {"store":"redis", "flush":"Redis default RDB snapshots, no AOF"},
+    "bullmq": {"store":"redis", "flush":"Redis RDB save 3600 1 / 300 100 / 60 10000, no AOF"},
     "bullmq-aof": {"store":"redis", "cmd":["redis-server","--appendonly","yes","--appendfsync","always"], "flush":"Redis AOF fsync always"},
     "pg-boss": {"store":"postgres", "flush":"Postgres synchronous_commit=on, fsync=on"},
     "graphile": {"store":"postgres", "flush":"Postgres synchronous_commit=on, fsync=on"},

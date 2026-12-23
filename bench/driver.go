@@ -78,9 +78,9 @@ func postgres(addr string) adapter {
 	driver := riverpgxv5.New(pool)
 	migrator := must(rivermigrate.New(driver, nil))
 	must(migrator.Migrate(ctx, rivermigrate.DirectionUp, nil))
-	config := &river.Config{}
+	// The producer also uses FetchCooldown to rate-limit NOTIFY.
+	config := &river.Config{FetchCooldown: time.Duration(o.RiverFetchCooldownMs) * time.Millisecond}
 	if o.Role == "work" {
-		config.FetchCooldown = time.Duration(o.RiverFetchCooldownMs) * time.Millisecond
 		config.Workers = river.NewWorkers()
 		river.AddWorker(config.Workers, &worker{})
 		config.Queues = map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: o.C}}
@@ -202,9 +202,18 @@ func faktory(addr string) adapter {
 }
 
 func rss(peak bool) int64 {
-	if !peak && runtime.GOOS == "linux" {
-		pages := strings.Fields(string(must(os.ReadFile("/proc/self/statm"))))
-		return int64(must(strconv.Atoi(pages[1])) * os.Getpagesize() / 1024)
+	if runtime.GOOS == "linux" {
+		// getrusage can include the parent's high water mark before exec.
+		field := "VmRSS:"
+		if peak {
+			field = "VmHWM:"
+		}
+		for _, line := range strings.Split(string(must(os.ReadFile("/proc/self/status"))), "\n") {
+			if strings.HasPrefix(line, field) {
+				return must(strconv.ParseInt(strings.Fields(line)[1], 10, 64))
+			}
+		}
+		panic("missing RSS in process status")
 	}
 	var usage syscall.Rusage
 	check(syscall.Getrusage(syscall.RUSAGE_SELF, &usage))

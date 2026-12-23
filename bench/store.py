@@ -108,6 +108,14 @@ class Store:
                         sock.sendall(b"PING\r\n")
                         if b"PONG" not in sock.recv(100):
                             raise OSError()
+                        values = self.execute("redis-cli", "--raw", "config", "get",
+                                              "save", "appendonly", "appendfsync").splitlines()
+                        policy = dict(zip(values[::2], values[1::2]))
+                        if self.tool == "bullmq-aof":
+                            if policy["appendonly"] != "yes" or policy["appendfsync"] != "always":
+                                raise RuntimeError("unexpected AOF policy")
+                        elif policy["appendonly"] != "no" or policy["save"] != "3600 1 300 100 60 10000":
+                            raise RuntimeError("unexpected snapshot policy")
                     elif self.store == "faktory":
                         if b"HI " not in sock.recv(100):
                             raise OSError()

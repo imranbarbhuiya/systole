@@ -1,0 +1,346 @@
+import {
+  JobCancelledError,
+  JobError,
+  LeaseLostError,
+  ParkSignal,
+  SystoleError,
+  WorkerStoppedError,
+  hasCode,
+} from "./errors.ts";
+import { checkName, encode, type Json, type Jsonify } from "./json.ts";
+import type { LeaseApi } from "./lease-api.ts";
+import { validate, type StandardSchema } from "./schema.ts";
+import { monotonic } from "./time.ts";
+import type { Claimed } from "./wire.ts";
+
+export interface JobInfo {
+  readonly id: string;
+  readonly queue: string;
+  readonly name: string;
+  /** 1 on the first try. Waking from a sleep or a wait does not count. */
+  readonly attempt: number;
+  readonly maxAttempts: number;
+}
+
+export type SignalResult<T> = { timedOut: false; payload: T } | { timedOut: true; payload?: undefined };
+
+export interface JobContext extends JobInfo {
+  /**
+   * Aborts when the job is cancelled, its lease is lost, it parks, or `stop()` runs out of time. Pass
+   * it to `fetch` and the like: after that, another worker may be running this job.
+   */
+  readonly signal: AbortSignal;
+
+  /** Shows a whole number, such as a percentage, on the job. */
+  progress(value: number): Promise<void>;
+
+  /**
+   * Runs `fn` once and saves its result. When the job runs again, the saved result comes back and
+   * `fn` does not run. A crash after `fn` and before the save repeats it, so make its effect safe to
+   * repeat. The result always comes back as JSON would carry it, the first time too.
+   */
+  step<T>(key: string, fn: () => T | Promise<T>): Promise<Jsonify<T>>;
+
+  /** Parks the job. It holds no worker meanwhile, and the handler then starts again from the top. */
+  sleep(key: string, ms: number): Promise<void>;
+
+  /** Parks the job until `systole.signal(id, name, payload)` or the timeout. */
+  waitForSignal(name: string, options: { timeoutMs: number }): Promise<SignalResult<Json>>;
+  waitForSignal<T>(name: string, options: { timeoutMs: number; schema: StandardSchema<unknown, T> }): Promise<SignalResult<T>>;
+}
+
+/** Leaves room for the longest prefix below within the server's 200 bytes. */
+const MAX_KEY = 190;
+
+/** One claim of one job: its lease, its heartbeats and what its handler may do. */
+export class Run implements JobInfo {
+  readonly id: string;
+  readonly queue: string;
+  readonly name: string;
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly lease: string;
+  /** What the handler gets. Its functions work when taken out of the object. */
+  readonly context: JobContext;
+
+  readonly #api: LeaseApi;
+  readonly #leaseMs: number;
+  readonly #steps = new Map<string, Json>();
+  readonly #signals = new Map<string, Json>();
+  readonly #used = new Set<string>();
+  readonly #running = new Set<string>();
+  readonly #waiting = new Set<Promise<unknown>>();
+  /** Aborts `signal`. The lease may still be ours, when the worker is stopping. */
+  readonly #handler = new AbortController();
+  /** Aborts when the lease is gone, and with it every request that needs it. */
+  readonly #lease = new AbortController();
+  /** The server's clock when it made the claim. */
+  readonly #claimedAt: number;
+  readonly #receivedAt = monotonic();
+  #leaseEnds: number;
+  #timer: ReturnType<typeof setTimeout> | undefined;
+  #beating: Promise<void> | undefined;
+  #settling = false;
+  #parking: Promise<void> | undefined;
+  /** Why the server says that the lease is gone. */
+  #gone: Error | undefined;
+
+  constructor(api: LeaseApi, claimed: Claimed, leaseMs: number, askedAt: number) {
+    this.id = claimed.id;
+    this.queue = claimed.queue;
+    this.name = claimed.name;
+    this.attempt = claimed.attempt;
+    this.maxAttempts = claimed.maxAttempts;
+    this.lease = claimed.lease;
+    this.#api = api;
+    this.#leaseMs = leaseMs;
+    this.#claimedAt = claimed.leaseUntil - leaseMs;
+    for (const { key, result } of claimed.steps) this.#steps.set(key, result);
+    for (const { name, payload } of claimed.signals) this.#signals.set(name, payload);
+    // Counted from before the request, so that we never think we hold a lease that has ended.
+    this.#leaseEnds = askedAt + leaseMs;
+    this.context = {
+      id: this.id,
+      queue: this.queue,
+      name: this.name,
+      attempt: this.attempt,
+      maxAttempts: this.maxAttempts,
+      signal: this.#handler.signal,
+      progress: (value) => this.#progress(value),
+      step: (key, fn) => this.#step(key, fn),
+      sleep: (key, ms) => this.#track(this.#sleep(key, ms)),
+      waitForSignal: <T>(name: string, options: { timeoutMs: number; schema?: StandardSchema<unknown, T> }) =>
+        // Without a schema `T` is `Json`, which is what the signal holds.
+        this.#track(this.#waitForSignal(name, options.timeoutMs, options.schema)) as Promise<SignalResult<T>>,
+    };
+    this.#schedule(leaseMs / 3);
+  }
+
+  /** Aborts when the lease is gone. Its reason says why. */
+  get leaseSignal(): AbortSignal {
+    return this.#lease.signal;
+  }
+
+  // For the handler
+
+  async #progress(value: number): Promise<void> {
+    if (!Number.isInteger(value)) throw new TypeError(`Progress must be a whole number, not ${value}`);
+    this.#lease.signal.throwIfAborted();
+    try {
+      await this.#leased(() => this.#api.heartbeat(this.lease, this.id, this.#leaseMs, { signal: this.#lease.signal, progress: value }));
+    } catch (error) {
+      // Nobody's work should fail over a progress bar.
+      if (!(error instanceof SystoleError && (error.outcomeUnknown || error.code === "overloaded"))) throw error;
+    }
+  }
+
+  async #step<T>(key: string, fn: () => T | Promise<T>): Promise<Jsonify<T>> {
+    checkKey("step key", key);
+    await this.#mayGoOn();
+    this.#handler.signal.throwIfAborted();
+    this.#use(key, "step key");
+    const saved = this.#steps.get(key);
+    // The type is what `fn` returns. A step saved by an older version of the handler may differ.
+    if (saved !== undefined) return saved as Jsonify<T>;
+    this.#running.add(key);
+    try {
+      const value = await fn();
+      return (await this.#save(key, encode(value))) as Jsonify<T>;
+    } catch (error) {
+      this.#used.delete(key); // It saved nothing, so the handler may try it again.
+      throw error;
+    } finally {
+      this.#running.delete(key);
+    }
+  }
+
+  /**
+   * Remembers a sleep or a wait until it is over, in case the handler returns without awaiting it.
+   * Its rejection counts as handled, because it would end the process otherwise.
+   */
+  #track<T>(waiting: Promise<T>): Promise<T> {
+    this.#waiting.add(waiting);
+    const over = () => void this.#waiting.delete(waiting);
+    waiting.then(over, over);
+    return waiting;
+  }
+
+  async #sleep(key: string, ms: number): Promise<void> {
+    checkKey("sleep key", key);
+    checkDuration("sleep", ms);
+    await this.#mayPark();
+    this.#use(`$sleep:${key}`, "sleep key");
+    const deadline = await this.#deadline(`$sleep:${key}`, ms);
+    const left = deadline - this.#serverNow();
+    if (left > 0) await this.#park(undefined, left);
+  }
+
+  async #waitForSignal(name: string, timeoutMs: number, schema: StandardSchema | undefined): Promise<SignalResult<unknown>> {
+    checkKey("signal name", name);
+    checkDuration("timeoutMs", timeoutMs);
+    await this.#mayPark();
+    // Before the signal: once a run went on without it, every later run must do the same.
+    if (this.#steps.has(`$timeout:${name}`)) return { timedOut: true };
+    const payload = this.#signals.get(name);
+    if (payload !== undefined) {
+      return { timedOut: false, payload: schema ? await validate(`The payload of signal "${name}"`, schema, payload) : payload };
+    }
+    const deadline = await this.#deadline(`$wait:${name}`, timeoutMs);
+    // Only the claim knows which signals are in, so only its time can say that this one is late.
+    if (this.#claimedAt >= deadline) {
+      await this.#save(`$timeout:${name}`, "true");
+      return { timedOut: true };
+    }
+    return this.#park(name, deadline - this.#serverNow());
+  }
+
+  /** Refuses to go on after the job parked, even if the handler swallowed the signal that said so. */
+  async #mayGoOn(): Promise<void> {
+    if (this.#parking) await this.#parking;
+    this.#lease.signal.throwIfAborted();
+  }
+
+  async #mayPark(): Promise<void> {
+    await this.#mayGoOn();
+    const [step] = this.#running;
+    if (step !== undefined) {
+      throw new JobError(`The job can't park while the step "${step}" runs. Await the step first.`, { retry: false });
+    }
+  }
+
+  #use(key: string, kind: string): void {
+    if (this.#used.has(key)) {
+      throw new JobError(`The ${kind} "${key}" is used twice. In a loop, add the index to it.`, { retry: false });
+    }
+    this.#used.add(key);
+  }
+
+  /** The server's clock, never ahead of it. */
+  #serverNow(): number {
+    return Math.floor(this.#claimedAt + monotonic() - this.#receivedAt);
+  }
+
+  async #deadline(key: string, ms: number): Promise<number> {
+    const saved = this.#steps.get(key) ?? (await this.#save(key, encode(this.#serverNow() + Math.ceil(ms))));
+    if (typeof saved !== "number") throw new JobError(`The step "${key}" holds no time`, { retry: false });
+    return saved;
+  }
+
+  /** Saves a step and returns what the server holds, which is the older result if there was one. */
+  async #save(key: string, text: string): Promise<Json> {
+    await this.#mayGoOn();
+    const result = await this.#leased(() => this.#api.saveStep(this.lease, this.id, key, text, this.#lease.signal));
+    this.#steps.set(key, result);
+    return result;
+  }
+
+  async #park(signal: string | undefined, ms: number): Promise<never> {
+    await this.#mayGoOn();
+    const timeoutMs = Math.max(1, Math.ceil(ms));
+    this.#parking = this.#leased(() => this.#api.wait(this.lease, this.id, signal, timeoutMs, this.#lease.signal), true).then(() =>
+      this.#detach(new ParkSignal()),
+    );
+    try {
+      await this.#parking;
+    } catch (error) {
+      this.#parking = undefined;
+      throw error;
+    }
+    throw this.#lease.signal.reason;
+  }
+
+  // For the worker
+
+  /** The handler has returned or thrown. From here on, losing the lease is news only to the last request. */
+  async settle(): Promise<void> {
+    await Promise.allSettled(this.#waiting);
+    this.#settling = true;
+  }
+
+  /** Aborts the handler's signal but keeps the lease. */
+  interrupt(): void {
+    this.#handler.abort(new WorkerStoppedError("The worker is stopping"));
+  }
+
+  /** Stops the heartbeats and every request of this run. */
+  close(): void {
+    this.#detach(new LeaseLostError("The worker let go of this job"));
+  }
+
+  /** Asks the server now whether the job is still ours. */
+  check(): Promise<void> {
+    if (this.#lease.signal.aborted) return Promise.resolve();
+    this.#beating ??= this.#beat().finally(() => (this.#beating = undefined));
+    return this.#beating;
+  }
+
+  async #beat(): Promise<void> {
+    clearTimeout(this.#timer);
+    const askedAt = monotonic();
+    let next = this.#leaseMs / 3;
+    try {
+      const { cancelled } = await this.#api.heartbeat(this.lease, this.id, this.#leaseMs, {
+        signal: this.#lease.signal,
+        timeoutMs: this.#leaseMs / 3,
+      });
+      if (cancelled) this.#gone = new JobCancelledError("The job was cancelled");
+      else this.#leaseEnds = askedAt + this.#leaseMs;
+    } catch (error) {
+      if (hasCode(error, "lease_lost") || hasCode(error, "not_found")) this.#gone ??= new LeaseLostError("The lease ended before the job did");
+      next = this.#leaseMs / 10;
+    }
+    // While the job's last request is out, a refused heartbeat may only mean that it got through.
+    if (this.#gone && !this.#settling && !this.#parking) this.#detach(this.#gone);
+    this.#schedule(next);
+  }
+
+  #schedule(ms: number): void {
+    if (this.#lease.signal.aborted) return;
+    clearTimeout(this.#timer);
+    const left = this.#leaseEnds - monotonic();
+    this.#timer = setTimeout(
+      () => {
+        if (monotonic() >= this.#leaseEnds) this.#detach(new LeaseLostError("No heartbeat reached the server before the lease ended"));
+        else void this.check();
+      },
+      Math.max(0, Math.min(ms, left)),
+    );
+  }
+
+  #detach(reason: unknown): void {
+    clearTimeout(this.#timer);
+    this.#lease.abort(reason);
+    this.#handler.abort(reason);
+  }
+
+  /** Runs a request that needs the lease. When the server refuses it, finds out why. */
+  async #leased<T>(request: () => Promise<T>, parks = false): Promise<T> {
+    try {
+      return await request();
+    } catch (error) {
+      this.#lease.signal.throwIfAborted();
+      if (!hasCode(error, "lease_lost")) throw error;
+      if (!parks && this.#parking) await this.#parking; // Parallel to a sleep that has just parked the job.
+      this.#lease.signal.throwIfAborted();
+      await this.check(); // A cancelled job says so here.
+      this.#detach(this.#gone ?? new LeaseLostError("The lease ended before the job did", { cause: error }));
+      throw this.#lease.signal.reason;
+    }
+  }
+}
+
+function checkKey(kind: string, key: string): void {
+  checkName(kind, key, MAX_KEY);
+  if (key.startsWith("$")) throw new TypeError(`The ${kind} "${key}" may not start with "$"`);
+}
+
+function checkDuration(what: string, ms: number): void {
+  if (!Number.isFinite(ms) || ms < 0) throw new TypeError(`${what} must be zero or more milliseconds, not ${ms}`);
+}
+
+/** Text for the job's `error` field. */
+export function describe(error: unknown): string {
+  const text = error instanceof Error ? (error.stack ?? `${error.name}: ${error.message}`) : `Thrown: ${String(error)}`;
+  return text.slice(0, 4_000);
+}
+

@@ -1,0 +1,154 @@
+namespace systole.core
+
+// The power fails at every write, sync and rename that a run makes. After reopening, the file must
+// hold every group whose commit returned, whole, and at most the one after it.
+
+const CUT: i64 = 50_000_000
+
+priv fn cut_ops(group: u64) -> Vec<Op> {
+    let first = Lease { id: 1, claim_no: 1 }
+    let second = Lease { id: 2, claim_no: 1 }
+    match group {
+        0 => [.Enqueue { jobs: [NewJob { queue: "q", payload: text_of(9_000) }, NewJob { queue: "q", max_attempts: 1 }, NewJob { queue: "r", unique: .Some(Unique { key: "k" }) }] }],
+        1 => [.Claim { queues: ["q", "r"], limit: 3, worker: "w", lease_ms: 30_000 }, .SaveStep { lease: first, key: "one", result: "1" }],
+        2 => [.Complete { items: [Completion { lease: first, result: .Some("2") }] }, .Fail { lease: second, error: "x", retry: .Policy }],
+        3 => [.Wait { lease: Lease { id: 3, claim_no: 1 }, signal: .Some("go"), timeout_ms: 5_000 }, .Enqueue { jobs: [NewJob { queue: "q" } for _i in 0..20] }],
+        _ => [.SendSignal { id: 3, name: "go", payload: "1" }, .Retry { id: 2 }],
+    }
+}
+
+/// One group in a transaction, the way the server does it.
+priv fn commit_group(n: u64) needs { sql.Db, Zones } fails { sql.Error } {
+    let tx = sql.Db.begin(.Immediate)?
+    provide { sql.InTx(tx) } {
+        let g = Group.new(CUT + n.to_i64())
+        for op in cut_ops(n) { if g.apply(op.clone())? is .Refused(_) { fail .Usage } }
+        let _ = Group.finish(move g)?
+    }
+    sql.Db.commit(tx)?
+}
+
+/// Everything in the file, as text.
+priv fn digest() -> str needs { sql.Db } fails { sql.Error } {
+    let out: str = ""
+    for id in 1i64..25 { if find_job(id)? is .Some(d) { out.push("$d\n") } }
+    for q in list_queues()? { out.push("$q\n") }
+    out.push("${sql"SELECT count(*) FROM uniques".scalar<i64>()?}")
+    out
+}
+
+// A function may open a database only if it holds `sql.Db` already, so the tests provide an empty
+// one in memory that nothing uses.
+
+/// The files before a sweep, and the digest after every group.
+priv struct CutPlan {
+    priv from: u64,
+    priv to: u64,
+    priv db: Vec<u8>,
+    priv wal: Vec<u8>,
+    priv wants: Vec<str>,
+}
+
+priv fn cut_plan(from: u64, to: u64) -> CutPlan needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite, Zones } fails { sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open("/db", .{}) } {
+        migrate()?
+        for n in 0..from { commit_group(n)? }
+    }
+    let db = std.sys.Fs.read("/db")?
+    let wal = std.sys.Fs.read("/db-wal")?
+    let wants: Vec<str> = []
+    provide { sql.sqlite.Open("/db", .{}) } {
+        wants.push(digest()?)
+        for n in from..to {
+            commit_group(n)?
+            wants.push(digest()?)
+        }
+    }
+    CutPlan { from, to, db, wal, wants }
+}
+
+priv fn cut_run(plan: CutPlan, sync: str, confirmed: Atomic<u64>) needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite, Zones } fails { sql.Error } {
+    provide { sql.sqlite.Open("/db", .{}) } {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = $sync")?
+        sql.sqlite.Sqlite.pragma_exec("fullfsync = ON")?
+        for n in plan.from..plan.to {
+            commit_group(n)?
+            confirmed.store(n + 1 - plan.from, .SeqCst)
+        }
+    }
+}
+
+priv fn cut_found() -> str needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    provide { sql.sqlite.Open("/db", .{}) } {
+        if sql.sqlite.Sqlite.pragma_str("integrity_check")? == "ok" { digest()? } else { "broken" }
+    }
+}
+
+priv fn as_io<T>(move r: Result<T, sql.Error>) -> T fails { std.sys.IoError } {
+    match move r { .Ok(v) => v, .Err(_) => fail std.sys.io(.Invalid, "/db") }
+}
+
+layer CutRun(plan: CutPlan, sync: str): std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite, Zones } {
+    let confirmed: Atomic<u64> = Atomic.new(0u64)
+
+    fn setup() fails { std.sys.IoError } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
+        confirmed.store(0, .SeqCst)
+        std.sys.Fs.write_durable("/db", plan.db, .Stable)?
+        std.sys.Fs.write_durable("/db-wal", plan.wal, .Stable)?
+    }
+
+    fn run() fails { std.sys.IoError } { as_io(try cut_run(plan, sync, confirmed))? }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let n = confirmed.load(.SeqCst)
+        let got = as_io(try cut_found())?
+        got == plan.wants[n] || (n + 1 < plan.wants.len() && got == plan.wants[n + 1])
+    }
+}
+
+priv fn check_sweep(s: std.sim.CutSweep) needs { std.test.Asserts } {
+    assert s.baseline() && s.edges() >= 4
+    assert s.first_bad() == (0u64, false)
+    assert s.passed()
+}
+
+test "a confirmed enqueue survives a power cut at every disk write" {
+    provide { TestDb } {
+        let plan = provide { std.sys.MemFs } { cut_plan(0, 1)? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "FULL") } { std.sim.sim_fs_cut_sweep()? }
+        check_sweep(s)
+    }
+}
+
+test "a confirmed claim and step survive a power cut at every disk write" {
+    provide { TestDb } {
+        let plan = provide { std.sys.MemFs } { cut_plan(1, 2)? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "FULL") } { std.sim.sim_fs_cut_sweep()? }
+        check_sweep(s)
+    }
+}
+
+test "confirmed results and failures survive a power cut at every disk write" {
+    provide { TestDb } {
+        let plan = provide { std.sys.MemFs } { cut_plan(2, 3)? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "FULL") } { std.sim.sim_fs_cut_sweep()? }
+        check_sweep(s)
+    }
+}
+
+test "groups confirmed one after another survive a power cut at every disk write" {
+    provide { TestDb } {
+        let plan = provide { std.sys.MemFs } { cut_plan(3, 5)? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "FULL") } { std.sim.sim_fs_cut_sweep()? }
+        check_sweep(s)
+    }
+}
+
+test "the sweep notices commits that aren't flushed" {
+    provide { TestDb } {
+        let plan = provide { std.sys.MemFs } { cut_plan(3, 5)? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, "NORMAL") } { std.sim.sim_fs_cut_sweep()? }
+        assert s.baseline() && !s.passed()
+    }
+}

@@ -479,9 +479,10 @@ test "random ops agree with the model" (seed: u64) {
         let dice = Dice { s: seed * 7_919 + 1 }
         let m = Model { jobs: [], queues: [], keys: [], next_id: 1 }
         let now: i64 = 1_700_000_000_000
+        let names: Vec<str> = ["a", "b", "c"]
+        let had: Vec<i64> = [0, 0, 0]
         for _group in 0..150 {
             now += match roll(mut dice, 40) { 0 => 86_400_000, 1 | 2 | 3 | 4 | 5 | 6 => 2_000 + roll(mut dice, 3_000).to_i64(), _ => roll(mut dice, 300).to_i64() }
-            let names: Vec<str> = ["a", "b", "c"]
             let before: Vec<i64> = [m_room(m, q, now) for q in names]
             let g = Group.new(now)
             let ticked = roll(mut dice, 3) == 0
@@ -508,6 +509,11 @@ test "random ops agree with the model" (seed: u64) {
             m_tick(mut m, now)?
             check_all(m)?
             for q in first.ready { assert m_room(m, q, now) > 0 }
+            for i in 0..names.len() {
+                let room = m_room(m, names[i], now)
+                assert had[i] > 0 || room == 0 || changes.ready.contains(names[i]) || first.ready.contains(names[i])
+                had[i] = room
+            }
             assert tick(now)? == Changes { jobs: [], ready: [] }
             assert next_wake()? == m_next_wake(m, now)
         }

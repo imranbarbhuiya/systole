@@ -22,14 +22,16 @@ priv fn serve(config: Config, token: str)
         config.workers + 5 > std.tasks.Tasks.carrier_limit() {
         fail Stop { message: "Invalid worker count for this host" }
     }
-    let pool = http.WorkerPool.new(http.WorkerConfig {
-        workers: config.workers, offload: .{ max_in_flight: 512 }, max_response_bytes: 268_435_456,
-    }) ?? fail Stop { message: "Cannot start HTTP workers" }
-    defer pool.release()
+    let mutations = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: 512 })
+    defer mutations.release()
+    let queries = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: 64 })
+    defer queries.release()
+    let writes = std.sync.Channel.new<Work>(512)
+    defer { writes.close_drain { move x => cancel_work(move x) } }
     let wake = std.sync.Channel.new<bool>(512)
     defer wake.release()
-    let reads = std.sync.Channel.new<Read>(512)
-    defer { reads.close_drain { move x => drop_read(move x) } }
+    let reads = std.sync.Channel.new<Work>(64)
+    defer { reads.close_drain { move x => cancel_work(move x) } }
     let ch = std.sync.Channel.new<Request>(512)
     defer { ch.close_drain { move x => reject(move x) } }
     let (server, handle) = http.BoundServer.bind(http.ServerConfig {
@@ -40,37 +42,39 @@ priv fn serve(config: Config, token: str)
     let port = handle.port()
     let host = std.sys.Ipv4Addr.from_bits(config.addr).text()
     std.sys.Stdio.eprintln("Listening on http://$host:$port")
-    let ok = provide { Workers(reads,ch,handle,config.tls) } {
-        scope {
-            let writer_task = fork { writer(wake,ch,config.keep,handle) }
-            let r1 = fork { reader(reads) }
-            let r2 = fork { reader(reads) }
-            let workers = fork { pool.run() }
-            let delivery = fork { push_loop(wake,ch,handle,config.tls) }
-            let clean = provide { http.WorkerLane.FromPool(pool), Api(token,port,pool), http.Ticker.None, http.PipeLane.None } {
-                try {
-                    server.run_on_signals(signals)?
-                    true
-                } catch {
-                    std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("HTTP error $kind"); false },
-                    err => {
-                        std.sys.Stdio.eprintln("Route conflict ($err)")
-                        false
-                    },
-                }
-            }
-            handle.shutdown()
-            pool.close()
-            workers.join_ok()
-            wake.close()
-            delivery.join_ok()
-            reads.close()
-            r1.join_ok()
-            r2.join_ok()
-            ch.close()
-            let committed = writer_task.join_ok()
-            clean && committed
+    let ok = scope {
+        let writer_task = fork { writer(wake,ch,config.keep,handle) }
+        let r1 = fork { reader(reads,ch,handle) }
+        let r2 = fork { reader(reads,ch,handle) }
+        let workers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        for _ in 0u64..config.workers {
+            let task = fork { decoder(writes,ch,handle,config.tls) }
+            workers.push_linear(move task)
         }
+        let delivery = fork { push_loop(wake,ch,handle,config.tls) }
+        let clean = provide { Lane(reads,writes,queries,mutations), Api(token,port,queries,mutations), http.Ticker.None, http.PipeLane.None } {
+            try {
+                server.run_on_signals(signals)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("HTTP error $kind"); false },
+                err => {
+                    std.sys.Stdio.eprintln("Route conflict ($err)")
+                    false
+                },
+            }
+        }
+        handle.shutdown()
+        writes.close()
+        for task in move workers { task.join_ok() }
+        wake.close()
+        delivery.join_ok()
+        reads.close()
+        r1.join_ok()
+        r2.join_ok()
+        ch.close()
+        let committed = writer_task.join_ok()
+        clean && committed
     }
     if !ok { fail Stop { message: "Server stopped" } }
 }

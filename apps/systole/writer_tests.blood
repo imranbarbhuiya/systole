@@ -6,11 +6,11 @@ priv layer FailCommit: sql.Db needs { sql.Db } {
 }
 
 priv fn pending(id: i64, answer: std.sync.Channel<systole.core.Reply>) -> Request {
-    Request { op: .Cancel(id), answer: answer.sink() }
+    Request { op: .Cancel(id), answer: .Waiter(answer.sink()) }
 }
 
 priv fn enqueue_for_test(answer: std.sync.Channel<systole.core.Reply>) -> Request {
-    Request { op: .Enqueue([systole.core.NewJob { queue: "q" }]), answer: answer.sink() }
+    Request { op: .Enqueue([systole.core.NewJob { queue: "q" }]), answer: .Waiter(answer.sink()) }
 }
 
 priv fn add_pending(ch: std.sync.Channel<Request>, move item: Request) {

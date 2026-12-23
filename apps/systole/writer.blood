@@ -17,9 +17,14 @@ priv fn durable() needs { sql.sqlite.Sqlite } fails { sql.Error } {
     }
 }
 
+priv enum Destination {
+    Waiter(std.sync.Sink<systole.core.Reply>),
+    Http { route: u32, job: http.OffloadJob<http.Outcome> },
+}
+
 priv struct Request {
     op: systole.core.Op,
-    answer: std.sync.Sink<systole.core.Reply>,
+    answer: Destination,
 }
 
 @derive(Copy)
@@ -28,7 +33,7 @@ priv enum WriteError { Overloaded, CommitUnknown }
 priv fn submit(ch: std.sync.Channel<Request>, move op: systole.core.Op) -> systole.core.Reply fails { WriteError } {
     let result = std.sync.Channel.new<systole.core.Reply>(1)
     defer result.release()
-    match ch.try_send(Request { op, answer: result.sink() }) {
+    match ch.try_send(Request { op, answer: .Waiter(result.sink()) }) {
         .Ok(_) => result.recv() catch { std.sync.ChannelClosed {} => fail .CommitUnknown },
         .Err(err) => {
             match move err {
@@ -47,8 +52,27 @@ priv fn submit(ch: std.sync.Channel<Request>, move op: systole.core.Op) -> systo
 
 priv fn reject(move req: Request) {
     let Request { op: _, answer } = move req
-    answer.close()
-    answer.release()
+    refuse(move answer, commit_unknown())
+}
+
+priv fn refuse(move dest: Destination, move value: Answer) {
+    match move dest {
+        .Waiter(sink) => {
+            sink.close()
+            sink.release()
+        },
+        .Http { job, .. } => { let _ = job.complete(.Reply(response(move value))) },
+    }
+}
+
+priv fn respond(move dest: Destination, move reply: systole.core.Reply) {
+    match move dest {
+        .Waiter(sink) => {
+            let _ = sink.send(move reply)
+            sink.release()
+        },
+        .Http { route, job } => { let _ = job.complete(.Reply(response(answer(reply,route)))) },
+    }
 }
 
 priv fn stop_writer(ch: std.sync.Channel<Request>) {
@@ -92,7 +116,7 @@ priv fn publish(events: systole.core.Changes) needs { http.SseHub } {
 priv fn commit_group(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, move first: Request, now: i64)
     needs { sql.Db, systole.core.Zones, http.SseHub } fails { sql.Error }
 {
-    let answers = Vec.new_linear<std.sync.Sink<systole.core.Reply>>()
+    let answers = Vec.new_linear<Destination>()
     let ops: Vec<systole.core.Op> = []
     let Request { op, answer } = move first
     answers.push_linear(move answer)
@@ -122,19 +146,15 @@ priv fn commit_group(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>
         }
     }
     if result is .Err(e) {
-        for sink in move answers {
-            sink.close()
-            sink.release()
-        }
+        for dest in move answers { refuse(move dest, commit_unknown()) }
         fail e
     }
     let i: u64 = 0
-    for sink in move answers {
+    for dest in move answers {
         match move (try replies.replace(i, .Done)) {
-            .Ok(reply) => { let _ = sink.send(move reply) },
-            .Err(_) => sink.close(),
+            .Ok(reply) => respond(move dest, move reply),
+            .Err(_) => refuse(move dest, commit_unknown()),
         }
-        sink.release()
         i += 1
     }
     if result is .Ok(events) {

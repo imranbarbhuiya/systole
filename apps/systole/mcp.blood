@@ -31,12 +31,12 @@ priv fn tools_json() -> str {
     out
 }
 
-priv fn invoke(reads: std.sync.Channel<Read>, ch: std.sync.Channel<Request>, name: str, args: std.json.Cursor)
-    -> Answer fails { std.json.Bad }
+priv fn invoke(ch: std.sync.Channel<Request>, name: str, args: std.json.Cursor)
+    -> Answer needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { std.json.Bad }
 {
     if name == "list_queues" || name == "list_schedules" {
         fields(args,[])?
-        return read_request(reads,if name == "list_queues" { QUEUES } else { SCHEDULES },"",[])
+        return read_request(if name == "list_queues" { QUEUES } else { SCHEDULES },"",[])
     }
     if name == "list_jobs" {
         fields(args,["queue","name","state","before","limit"])?
@@ -47,7 +47,7 @@ priv fn invoke(reads: std.sync.Channel<Read>, ch: std.sync.Channel<Request>, nam
             let value = if key == "limit" { json(f.value.as_i64()?) } else { f.value.as_str()? }
             pairs.push((key,value))
         }
-        return read_request(reads,JOBS,"",move pairs)
+        return read_request(JOBS,"",move pairs)
     }
     if name == "enqueue_job" { return write_api(ch,ENQUEUE,.Enqueue([new_job(args)?])) }
     if name == "run_schedule" {
@@ -68,7 +68,7 @@ priv fn invoke(reads: std.sync.Channel<Read>, ch: std.sync.Channel<Request>, nam
     }
     fields(args,["id"])?
     let id = positive(args.field("id")?.as_str()?)?
-    if name == "get_job" { return read_request(reads,JOB,"$id",[]) }
+    if name == "get_job" { return read_request(JOB,"$id",[]) }
     if name == "cancel_job" { return write_api(ch,CANCEL,.Cancel(id)) }
     if name == "retry_job" { return write_api(ch,RETRY,.Retry(id)) }
     fail bad("known tool")
@@ -82,8 +82,8 @@ priv fn rpc_result(id: str, result: str) -> Answer {
     Answer { body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
 }
 
-priv fn rpc_call(reads: std.sync.Channel<Read>, ch: std.sync.Channel<Request>, c: std.json.Cursor)
-    -> Answer fails { std.json.Bad }
+priv fn rpc_call(ch: std.sync.Channel<Request>, c: std.json.Cursor)
+    -> Answer needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { std.json.Bad }
 {
     fields(c,["id","jsonrpc","method","params"])?
     if c.field("jsonrpc")?.as_str()? != "2.0" { fail bad("jsonrpc 2.0") }
@@ -107,7 +107,7 @@ priv fn rpc_call(reads: std.sync.Channel<Read>, ch: std.sync.Channel<Request>, c
         let params = c.field("params")?
         fields(params,["name","arguments","_meta"])?
         let args = params.get_field("arguments")? ?? std.json.Cursor.new("{}")
-        invoke(reads,ch,params.field("name")?.as_str()?,args)?
+        invoke(ch,params.field("name")?.as_str()?,args)?
     } catch {
         std.json.Bad { .. } => return rpc_error(id,-32602,"Invalid tool or arguments"),
     }
@@ -115,9 +115,9 @@ priv fn rpc_call(reads: std.sync.Channel<Read>, ch: std.sync.Channel<Request>, c
     rpc_result(id,"{\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":${value.status >= 400}}")
 }
 
-priv fn rpc(reads: std.sync.Channel<Read>, ch: std.sync.Channel<Request>, bytes: [u8]) -> Answer {
+priv fn rpc(ch: std.sync.Channel<Request>, bytes: [u8]) -> Answer needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     let c = document(bytes) ?? return rpc_error("null",-32700,"Parse error")
-    rpc_call(reads,ch,c) ?? rpc_error("null",-32600,"Invalid request")
+    rpc_call(ch,c) ?? rpc_error("null",-32600,"Invalid request")
 }
 
 test "MCP exposes eleven tools with annotations" {

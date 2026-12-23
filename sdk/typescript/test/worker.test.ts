@@ -58,8 +58,9 @@ test("an idle worker waits for events, and survives a cut stream", async (t) => 
   const client = connect(network);
   const queue = newQueue();
   work(t, client, { queues: [queue], handlers: { job: () => "done" } });
-  await until("the stream opens", () => network.count("/v1/events") === 1);
-  await sleep(300);
+  // One claim at the start, and one when the stream opens.
+  await until("the stream opens", () => network.count("/v1/claim") === 2);
+  await sleep(100);
   const claims = network.count("/v1/claim");
   await sleep(300);
   assert.equal(network.count("/v1/claim"), claims, "claimed without an event");

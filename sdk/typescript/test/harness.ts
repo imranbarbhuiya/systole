@@ -19,7 +19,7 @@ export interface Sent {
 /** Faults happen in the client's network, so they work the same against any server. */
 export class Network {
   readonly sent: Sent[] = [];
-  readonly #streams = new Set<AbortController>();
+  readonly #streams = new Set<() => void>();
   /** `lost`: never arrives. `unanswered`: takes effect, but the answer is lost. */
   fault: (request: Sent) => "lost" | "unanswered" | Promise<void> | undefined = () => undefined;
 
@@ -30,9 +30,13 @@ export class Network {
     const fault = this.fault(request);
     if (fault === "lost") throw new TypeError("fetch failed");
     if (request.path.startsWith("/v1/events")) {
-      const cut = new AbortController();
-      this.#streams.add(cut);
-      return fetch(address, { ...init, signal: AbortSignal.any([cut.signal, ...(init.signal ? [init.signal] : [])]) });
+      const response = await fetch(address, init);
+      // Aborting the request would let events that are on their way through on some runtimes.
+      const pipe = new TransformStream<Uint8Array, Uint8Array>({
+        start: (controller) => void this.#streams.add(() => controller.error(new TypeError("terminated"))),
+      });
+      response.body?.pipeTo(pipe.writable).catch(() => {});
+      return new Response(pipe.readable, response);
     }
     const response = await fetch(address, init);
     if (fault === "unanswered") {
@@ -44,7 +48,7 @@ export class Network {
   };
 
   cutStreams(): void {
-    for (const stream of this.#streams) stream.abort(new TypeError("terminated"));
+    for (const cut of this.#streams) cut();
     this.#streams.clear();
   }
 

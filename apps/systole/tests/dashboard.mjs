@@ -65,8 +65,15 @@ try {
   assert.equal(resumed.state, "ready");
   assert.deepEqual(resumed.signals, [{ name: "approval", payload: { ok: true } }]);
   await page.getByText("Signals (1)", { exact: true }).waitFor();
+  const delayed = await api("POST", "jobs", { queue, delay_ms: 60000 });
+  await page.getByRole("navigation").getByRole("link", { name: "Jobs", exact: true }).click();
+  const filtered = page.waitForResponse(r => r.url().includes("state=scheduled") && r.status() === 200);
+  await page.locator("select").filter({ has: page.locator('option[value="scheduled"]') }).selectOption("scheduled");
+  await filtered;
+  await page.locator('[data-k="j:' + delayed.id + '"]').waitFor();
+  assert.equal(await page.locator("tr.job").count(), 1);
   assert.deepEqual(errors, []);
-  console.log("ok authenticated Chromium, live updates, pause, resume, retry, signal, console and CSP");
+  console.log("ok authenticated Chromium, live updates, pause, resume, retry, signal, scheduled filter, console and CSP");
 } finally {
   try { await browser?.close(); } finally {
     try { await s?.stop(); } finally { await rm(dir, { recursive: true, force: true }); }

@@ -797,7 +797,7 @@ function jobsView(_, q) {
 	const set = (k, v) => { location.hash = jobsLink({ ...f, [k]: v }); };
 	const qsel = h('select', { onchange: () => set('queue', qsel.value) });
 	const ssel = h('select', { value: f.state, onchange: () => set('state', ssel.value) },
-		h('option', { value: '' }, 'Any state'), STATES.slice(1).map((x) => h('option', { value: x }, x === 'ready' ? 'ready or scheduled' : x)));
+		h('option', { value: '' }, 'Any state'), STATES.map((x) => h('option', { value: x }, x === 'ready' ? 'ready or scheduled' : x)));
 	const name = h('input', { type: 'search', value: f.name, placeholder: 'exact name', onchange: () => set('name', name.value.trim()) });
 	const list = h('div', loading()), bulk = h('div.card.bulk.row', { hidden: true }), fresh = h('div');
 	const el = h('div.view',
@@ -1107,6 +1107,6 @@ listen();
 </html>
 "##)
         .with_content_type("text/html; charset=utf-8")
-        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-oMKvP27WHcMDWdAP60QQz/BOtsmfhCcuweU6W6HLXto='; style-src 'sha256-2+BmHh7Sm8SOVz8Mh7f4p4E/wNW8nMqxQ7DDuQ5DEdU='"#)
+        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-GmOVDjogvp2WoEUyG1nVtjdb0rR1pNrxsyj/USZJ1ys='; style-src 'sha256-2+BmHh7Sm8SOVz8Mh7f4p4E/wNW8nMqxQ7DDuQ5DEdU='"#)
         .with_header("X-Content-Type-Options", "nosniff")
 }

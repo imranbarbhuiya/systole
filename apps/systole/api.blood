@@ -40,6 +40,7 @@ priv fn filter_by(pairs: Vec<(str,str)>) -> systole.core.JobFilter fails { std.j
                 if f.limit > systole.core.MAX_LIST { fail bad("limit from 1 to 200") }
             },
             "state" => {
+                if v == "scheduled" { f.scheduled = true; continue }
                 let state: systole.core.State = match v {
                     "ready" => .Ready,
                     "active" => .Active,

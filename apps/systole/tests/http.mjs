@@ -168,6 +168,20 @@ async function events() {
   }
 }
 
+async function listFilters() {
+  const q = "filters";
+  const future = await enqueue(q, { delay_ms: 60000 });
+  const now = await enqueue(q);
+  const list = async state => (await get("/v1/jobs?queue=" + q + "&state=" + state)).jobs;
+  assert.deepEqual((await list("scheduled")).map(j => j.id), [future.id]);
+  assert.deepEqual((await list("ready")).map(j => j.id), [now.id, future.id]);
+  const [j] = await claim(q);
+  const error = "🍋".repeat(1002);
+  await post(job(j.id) + "/fail", { lease: j.lease, error, retry: false });
+  assert.equal((await list("failed"))[0].error, "🍋".repeat(1000));
+  assert.equal((await get(job(j.id))).error, error);
+}
+
 async function timers() {
   const queue = "timers";
   const { id } = await enqueue(queue, { max_attempts: 2, backoff: { kind: "fixed", base_ms: 5 } });
@@ -211,7 +225,7 @@ const dir = await mkdtemp(join(tmpdir(), "systole-"));
 try {
   s = await start(dir);
   try {
-    for (const test of [security, workflow, batches, events, schedules, timers]) {
+    for (const test of [security, workflow, batches, events, schedules, listFilters, timers]) {
       await test(dir);
       console.log("ok", test.name);
     }

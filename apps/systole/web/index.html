@@ -793,7 +793,7 @@ function jobsView(_, q) {
 	const set = (k, v) => { location.hash = jobsLink({ ...f, [k]: v }); };
 	const qsel = h('select', { onchange: () => set('queue', qsel.value) });
 	const ssel = h('select', { value: f.state, onchange: () => set('state', ssel.value) },
-		h('option', { value: '' }, 'Any state'), STATES.slice(1).map((x) => h('option', { value: x }, x === 'ready' ? 'ready or scheduled' : x)));
+		h('option', { value: '' }, 'Any state'), STATES.map((x) => h('option', { value: x }, x === 'ready' ? 'ready or scheduled' : x)));
 	const name = h('input', { type: 'search', value: f.name, placeholder: 'exact name', onchange: () => set('name', name.value.trim()) });
 	const list = h('div', loading()), bulk = h('div.card.bulk.row', { hidden: true }), fresh = h('div');
 	const el = h('div.view',

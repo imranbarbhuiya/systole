@@ -54,7 +54,8 @@ priv fn deliver(ch: std.sync.Channel<Request>, push: systole.core.Push, j: systo
         },
     }
     // If shutdown or a full channel prevents the acknowledgement, the lease will expire.
-    if !std.tasks.scope_cancelled() { let _ = try submit(ch,move op) }
+    if std.tasks.scope_cancelled() { return }
+    if (try submit(ch,move op)).is_err() { return }
 }
 
 priv const MAX_DELIVERIES: u64 = 8
@@ -129,7 +130,7 @@ priv fn schedule_push(work: std.sync.Channel<Delivery>, done: std.sync.Channel<s
     }
 }
 
-priv fn push_loop(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: http.ServerHandle, tls: bool)
+priv fn push_loop(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: http.ServerHandle, tls: bool, scheduler_done: std.sync.WaitFlag)
     needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks }
 {
     let work = std.sync.Channel.new<Delivery>(MAX_DELIVERIES)
@@ -147,6 +148,7 @@ priv fn push_loop(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, h
         // Cancel only this nested scope. The writer still drains normally.
         work.close()
         std.tasks.scope_token().cancel()
+        scheduler_done.notify_all()
         for task in move workers { task.join_ok() }
     }
 }

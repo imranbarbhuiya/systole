@@ -186,7 +186,8 @@ priv fn write_loop(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>,
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
     let deadline = now_ms()
-    while !ch.is_closed() {
+    // A close rejects new submissions. Drain operations admitted before it.
+    while true {
         let now = now_ms()
         if now >= deadline {
             deadline = tick(hints, now, keep)?

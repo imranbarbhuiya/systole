@@ -42,3 +42,7 @@ priv fn check_flush() needs { sql.Db } fails { sql.Error } {
     if sql.scalar<i64>("PRAGMA synchronous",[])? != 2 { fail sql.Error.Usage }
     if std.os.target() is .MacOs && sql.scalar<i64>("PRAGMA fullfsync",[])? != 1 { fail sql.Error.Usage }
 }
+
+priv fn checkpoint() needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    if sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?.busy != 0 { fail sql.Error.Busy }
+}

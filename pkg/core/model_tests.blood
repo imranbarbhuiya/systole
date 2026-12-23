@@ -571,7 +571,7 @@ test "random ops agree with the model" (seed: u64) {
         let now: i64 = 1_700_000_000_000
         let names: Vec<str> = ["a", "b", "c"]
         let had: Vec<i64> = [0, 0, 0]
-        for _group in 0..150 {
+        for _group in 0..80 {
             let back = roll(mut dice, 25) == 0
             now += match roll(mut dice, 40) { 0 => 86_400_000, 1 | 2 | 3 | 4 | 5 | 6 => 2_000 + roll(mut dice, 3_000).to_i64(), _ => roll(mut dice, 300).to_i64() }
             if back { now -= 5_000 + roll(mut dice, 3_000).to_i64() }

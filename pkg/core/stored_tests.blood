@@ -1,0 +1,88 @@
+namespace systole.core
+
+// Values that core never writes. A damaged file must give an error, since a trap kills the server.
+
+const B: i64 = 60_000_000
+
+/// Runs everything that reads the damaged row and says whether at least one of them failed.
+priv fn notices() -> bool needs { sql.Db, Zones } fails { sql.Error } {
+    let lease = Lease { id: 1, claim_no: 1 }
+    let bad = false
+    for op in [
+        Op.Claim { queues: ["q"], limit: 9, worker: "", lease_ms: 1_000 },
+        Op.Heartbeat { lease, lease_ms: 1_000, progress: .None },
+        Op.SaveStep { lease, key: "k", result: "1" },
+        Op.SendSignal { id: 1, name: "s", payload: "1" },
+        Op.Fail { lease, error: "x", retry: .Policy },
+        Op.Cancel { id: 1 },
+        Op.Retry { id: 1 },
+        Op.PutSchedule { schedule: plan("s", .Every { ms: 1_000 }) },
+        Op.RunSchedule { name: "s" },
+    ] { bad = (try run(B, op.clone())).is_err() || bad }
+    bad = (try tick(B)).is_err() || bad
+    bad = (try find_job(1)).is_err() || bad
+    bad = (try list_jobs(.{})).is_err() || bad
+    bad = (try list_queues()).is_err() || bad
+    (try list_schedules()).is_err() || bad
+}
+
+test "damaged jobs give an error" {
+    for change in [
+        "state = 7", "state = -1", "priority = 9223372036854775807", "attempt = -1", "attempt = 9223372036854775807",
+        "max_attempts = -9223372036854775808", "claim_no = 9223372036854775807", "part_bytes = 9223372036854775807", "parts = -5",
+        "state = 2, wake_at = -9223372036854775808", "state = 1, wake_at = 0, backoff_base_ms = 9223372036854775807",
+    ] {
+        provide { TestDb } {
+            migrate()?
+            let _ = put(B, NewJob { queue: "q" })?
+            assert !notices()?
+        }
+        provide { TestDb } {
+            migrate()?
+            let _ = put(B, NewJob { queue: "q" })?
+            sql.exec_script("UPDATE jobs SET $change")?
+            assert notices()?
+        }
+    }
+}
+
+test "damaged queues give an error" {
+    for change in [
+        "rate_limit = 1, rate_per_ms = 9223372036854775807", "rate_limit = 9223372036854775807, rate_per_ms = 1", "rate_limit = -1",
+        "max_active = -9223372036854775808", "ready = 9223372036854775807", "scheduled = 9223372036854775807",
+    ] {
+        provide { TestDb } {
+            migrate()?
+            let _ = put(B, NewJob { queue: "q" })?
+            sql.exec_script("UPDATE queues SET $change")?
+            assert notices()?
+        }
+    }
+}
+
+test "damaged schedules give an error" {
+    for change in [
+        "next_at = -9223372036854775808", "next_at = 9223372036854775807", "every_ms = 0", "every_ms = 9223372036854775807",
+        "every_ms = NULL", "delay_ms = 9223372036854775807", "priority = 9223372036854775807",
+    ] {
+        provide { TestDb } {
+            migrate()?
+            let _ = run(B, .PutSchedule { schedule: plan("s", .Every { ms: 1_000 }) })?
+            sql.exec_script("UPDATE schedules SET $change")?
+            assert notices()?
+        }
+    }
+}
+
+test "any stored rate time is safe" {
+    for tat in [std.i64.MIN, -1i64, std.i64.MAX] {
+        provide { TestDb } {
+            migrate()?
+            let _ = patch(B, "q", QueuePatch { rate: .Set { to: .Some(RateLimit { limit: 1, per_ms: 1_000 }) } })?
+            let _ = add(B, 2)?
+            let _ = sql"UPDATE queues SET rate_tat = $tat".exec()?
+            let _ = take_all(B, "q", 1)?
+            assert take_all(B + 1_000, "q", 1)?.len() == 1
+        }
+    }
+}

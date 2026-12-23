@@ -39,15 +39,31 @@ priv fn find_lane(mut g: Group, name: str) -> Option<u64> needs { sql.Db } fails
     if g.lane_of.get_cloned(name) is .Some(at) { return .Some(at) }
     let found = sql"SELECT paused, max_active, rate_limit, rate_per_ms, rate_tat, wake_at, ready, active, waiting, completed, failed, cancelled, scheduled FROM queues WHERE name = $name".query_opt<LaneRow>()?
     let .Some(r) = found else { return .None }
-    .Some(add_lane(mut g, Lane {
+    let counts: [i64; 7] = [r.ready, r.active, r.waiting, r.completed, r.failed, r.cancelled, r.scheduled]
+    check_queue(r.max_active, r.rate_limit, r.rate_per_ms, counts)?
+    let lane = Lane {
         name: name.clone(),
         paused: r.paused,
         max_active: r.max_active,
         rate: rate_of(r.rate_limit, r.rate_per_ms),
         tat: r.rate_tat,
-        counts: [r.ready, r.active, r.waiting, r.completed, r.failed, r.cancelled, r.scheduled],
+        counts,
         wake_at: r.wake_at,
-    }))
+    }
+    if lane.rate is .Some(rate) {
+        // Only a clock that went back leaves more than a full burst to wait for. Count from now.
+        let most = g.now_ms * 1_000_000 + rate_cost(rate) * rate.limit
+        if lane.tat > most {
+            lane.tat = most
+            lane.changed = true
+        }
+    }
+    .Some(add_lane(mut g, move lane))
+}
+
+priv fn check_queue(max_active: i64, limit: i64, per_ms: i64, counts: [i64; 7]) fails { sql.Error } {
+    sane(max_active >= 0 && within(limit, 0, MAX_RATE) && within(per_ms, 0, MAX_RATE_PER_MS))?
+    for n in counts { sane(within(n, 0, 1_000_000_000_000_000))? }
 }
 
 /// Creates the queue if needed. This writes, so call it only once the op can't be refused.
@@ -71,18 +87,14 @@ priv fn rate_of(limit: i64, per_ms: i64) -> Option<RateLimit> {
 /// Nanoseconds each claim costs, rounded up so the limit is never exceeded.
 priv fn rate_cost(r: RateLimit) -> i64 { (r.per_ms * 1_000_000 + r.limit - 1) / r.limit }
 
-/// The arrival time to charge from. It can't be further ahead than a full burst unless the clock
-/// went back, which must not block the queue.
-priv fn rate_base(l: Lane, r: RateLimit, now_ms: i64) -> i64 {
-    let now = now_ms * 1_000_000
-    std.num.clamp(l.tat, now, now + rate_cost(r) * r.limit)
-}
+/// The arrival time to charge from.
+priv fn rate_base(l: Lane, now_ms: i64) -> i64 { std.num.max(l.tat, now_ms * 1_000_000) }
 
 /// How many claims the rate limit allows now.
 priv fn rate_room(l: Lane, now_ms: i64) -> i64 {
     let .Some(r) = l.rate else { return std.i64.MAX }
     let cost = rate_cost(r)
-    (now_ms * 1_000_000 + cost * r.limit - rate_base(l, r, now_ms)) / cost
+    (now_ms * 1_000_000 + cost * r.limit - rate_base(l, now_ms)) / cost
 }
 
 /// How many jobs may be claimed from the queue now.
@@ -97,13 +109,13 @@ priv fn rate_wake(l: Lane, now_ms: i64) -> Option<i64> {
     let .Some(r) = l.rate else { return .None }
     if l.paused || l.counts[0] == 0 || (l.max_active > 0 && l.counts[1] >= l.max_active) { return .None }
     if rate_room(l, now_ms) > 0 { return .None }
-    let free = rate_base(l, r, now_ms) - rate_cost(r) * (r.limit - 1)
+    let free = rate_base(l, now_ms) - rate_cost(r) * (r.limit - 1)
     .Some((free + 999_999) / 1_000_000)
 }
 
 priv fn charge_rate(mut l: Lane, claims: i64, now_ms: i64) {
     if l.rate is .Some(r) {
-        l.tat = rate_base(l, r, now_ms) + claims * rate_cost(r)
+        l.tat = rate_base(l, now_ms) + claims * rate_cost(r)
         l.changed = true
     }
 }

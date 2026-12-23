@@ -53,6 +53,18 @@ test "a duplicate inside one batch gets the first one's id" {
     }
 }
 
+test "a window limits how often a job is added, not how many run" {
+    provide { TestDb } {
+        migrate()?
+        let _ = enqueue_one(U, keyed(.Some(10)))?
+        let _ = run(U, .Cancel { id: 1 })?
+        assert enqueue_one(U + 10, keyed(.None))? == Enqueued { id: 2, duplicate: false }
+        assert run(U + 10, .Retry { id: 1 })? == Reply.Moved { state: .Ready }
+        assert take_all(U + 10, "q", 5)?.len() == 2
+        assert enqueue_one(U + 11, keyed(.None))? == Enqueued { id: 2, duplicate: true }
+    }
+}
+
 test "a retry takes its unique key back, unless another job has it" {
     provide { TestDb } {
         migrate()?

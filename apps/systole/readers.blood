@@ -1,9 +1,9 @@
 namespace systole.app
 
 priv fn read_request(route: u32, move arg: str, move pairs: Vec<(str,str)>) -> Answer
-    needs { sql.Db, std.sys.Clock, std.sys.Stdio }
+    needs { sql.Db, std.sys.Stdio }
 {
-    read_api(route,arg,pairs,now_ms()) catch {
+    read_api(route,arg,pairs) catch {
         std.json.Bad { expected, .. } => invalid("Expected $expected"),
         err => {
             std.sys.Stdio.eprintln("Read failed ($err)")
@@ -13,7 +13,7 @@ priv fn read_request(route: u32, move arg: str, move pairs: Vec<(str,str)>) -> A
 }
 
 priv fn query(ch: std.sync.Channel<Request>, handle: http.ServerHandle, route: u32, req: http.Request) -> Answer
-    needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { std.json.Bad }
+    needs { sql.Db, std.sys.Stdio } fails { std.json.Bad }
 {
     if route == READY && handle.is_stopping() { return overloaded() }
     if req.body_bytes().len() > limit(route) { return too_large() }
@@ -22,7 +22,7 @@ priv fn query(ch: std.sync.Channel<Request>, handle: http.ServerHandle, route: u
 }
 
 priv fn reader(reads: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: http.ServerHandle)
-    needs { sql.Db, std.sys.Clock, std.sys.Stdio }
+    needs { sql.Db, std.sys.Stdio }
 {
     while true {
         let item = reads.recv() ?? break

@@ -40,8 +40,8 @@ priv fn filter_by(pairs: Vec<(str,str)>) -> systole.core.JobFilter fails { std.j
                 if f.limit > systole.core.MAX_LIST { fail bad("limit from 1 to 200") }
             },
             "state" => {
-                if v == "scheduled" { f.scheduled = true; continue }
                 let state: systole.core.State = match v {
+                    "scheduled" => .Scheduled,
                     "ready" => .Ready,
                     "active" => .Active,
                     "waiting" => .Waiting,
@@ -58,14 +58,14 @@ priv fn filter_by(pairs: Vec<(str,str)>) -> systole.core.JobFilter fails { std.j
     f
 }
 
-priv fn read_api(route: u32, arg: str, pairs: Vec<(str,str)>, now: i64) -> Answer
+priv fn read_api(route: u32, arg: str, pairs: Vec<(str,str)>) -> Answer
     needs { sql.Db } fails { std.json.Bad, sql.Error }
 {
-    if route == JOBS { return Answer { body: jobs_json(systole.core.list_jobs(filter_by(pairs)?)?,now) } }
+    if route == JOBS { return Answer { body: jobs_json(systole.core.list_jobs(filter_by(pairs)?)?) } }
     if !pairs.is_empty() { fail bad("no query parameters") }
     if route == JOB {
         let j = systole.core.find_job(positive(arg)?)? ?? return missing()
-        return Answer { body: job_json(j,now) }
+        return Answer { body: job_json(j) }
     }
     if route == QUEUE {
         let q = systole.core.find_queue(named(arg.clone())?)? ?? return missing()

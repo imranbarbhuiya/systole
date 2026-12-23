@@ -63,9 +63,46 @@ test "a claim stops when it has 16 MiB of payloads" {
         migrate()?
         let big = std.text.join(["0123456789abcdef" for _i in 0u64..65_536], "")
         for _i in 0..70 { let _ = put(D, NewJob { queue: "q", payload: big.clone() })? }
-        let got = take_all(D, "q", 70)?
-        assert got.len() == 64
-        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 6, active: 64 }
+        let _ = patch(D, "q", QueuePatch { rate: .Set { to: .Some(RateLimit { limit: 40, per_ms: 1_000 }) } })?
+        for want in [16u64, 16, 8] { assert take_all(D, "q", 70)?.len() == want }
+        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 30, active: 40 }
+    }
+}
+
+test "a claim counts steps and signals too, and always takes one job" {
+    provide { TestDb } {
+        migrate()?
+        let half = text_of(1_000_000)
+        for _i in 0..2 { let _ = put(D, NewJob { queue: "q" })? }
+        for c in take_all(D, "q", 2)? {
+            for i in 0..8 { let _ = run(D, .SaveStep { lease: c.lease, key: "s$i", result: half.clone() })? }
+            for i in 0..8 { let _ = run(D, .SendSignal { id: c.lease.id, name: "s$i", payload: half.clone() })? }
+            let _ = run(D, .Wait { lease: c.lease, signal: .None, timeout_ms: 0 })?
+        }
+        let first = take_all(D, "q", 2)?
+        assert first.len() == 1 && first[0].steps.len() == 8 && first[0].signals.len() == 8
+        assert take_all(D, "q", 2)?.len() == 1
+    }
+}
+
+test "a job's steps and signals hold 16 MiB together" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(D, NewJob { queue: "q" })?
+        let lease = take(D, "q")?.lease
+        let part = text_of(MAX_TEXT_BYTES - 1)
+        for i in 0..8 { let _ = run(D, .SaveStep { lease, key: "$i", result: part.clone() })? }
+        for i in 0..7 { let _ = run(D, .SendSignal { id, name: "$i", payload: part.clone() })? }
+        assert is_invalid(run(D, .SaveStep { lease, key: "xx", result: part.clone() })?)
+        assert is_invalid(run(D, .SendSignal { id, name: "xx", payload: part.clone() })?)
+        assert run(D, .SaveStep { lease, key: "0", result: part.clone() })? == Reply.Step { result: part.clone() }
+        assert run(D, .SendSignal { id, name: "x", payload: part.clone() })? == Reply.Moved { state: .Active }
+        assert is_invalid(run(D, .SaveStep { lease, key: "y", result: "" })?)
+        assert detail(id)?.steps.len() == 8 && detail(id)?.signals.len() == 8
+        // A completed job starts over when it is retried, with room for new ones.
+        let _ = finish_one(D, lease)?
+        let _ = run(D, .Retry { id })?
+        assert run(D, .SaveStep { lease: take(D, "q")?.lease, key: "y", result: part.clone() })? is .Step(_)
     }
 }
 
@@ -84,8 +121,8 @@ test "jobs are listed newest first without their payload and result" {
         assert ids(JobFilter { before: .Some(3) })? == [2, 1]
         assert ids(JobFilter { queue: .Some("a") })? == [4, 3, 1]
         assert ids(JobFilter { queue: .Some("a"), state: .Some(.Ready) })? == [4, 3]
-        assert ids(JobFilter { scheduled: true })? == [3]
-        assert ids(JobFilter { queue: .Some("b"), scheduled: true })?.is_empty()
+        assert ids(JobFilter { state: .Some(.Scheduled) })? == [3]
+        assert ids(JobFilter { queue: .Some("b"), state: .Some(.Scheduled) })?.is_empty()
         assert ids(JobFilter { state: .Some(.Completed) })? == [1]
         assert ids(JobFilter { name: .Some("x"), before: .Some(4), limit: 1 })? == [2]
         assert ids(JobFilter { queue: .Some("zzz") })?.is_empty()
@@ -93,6 +130,63 @@ test "jobs are listed newest first without their payload and result" {
         let one = list_jobs(JobFilter { state: .Some(.Completed) })?
         assert one[0].payload == "" && one[0].result is .None && one[0].finished_at == .Some(D)
         assert job(1)?.payload == "[1]" && job(1)?.result == .Some("7")
+    }
+}
+
+test "an error with a NUL is listed whole" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(D, .Enqueue { jobs: [NewJob { queue: "a" } for _i in 0..2] })?
+        let long = "é\0".repeat(2_000)
+        let xs = take_all(D, "a", 2)?
+        let _ = run(D, .Fail { lease: xs[0].lease, error: "a\0b", retry: .Never })?
+        let _ = run(D, .Fail { lease: xs[1].lease, error: long.clone(), retry: .Never })?
+        assert [j.error.clone() for j in list_jobs(.{})?] == [.Some("é\0".repeat(500)), .Some("a\0b")]
+        assert job(2)?.error == .Some(long)
+    }
+}
+
+test "ids of deleted jobs are not used again" {
+    provide { TestDb } {
+        migrate()?
+        let _ = add(D, 3)?
+        let xs = take_all(D, "q", 3)?
+        for c in xs { let _ = finish_one(D, c.lease)? }
+        let later = D + 86_400_000
+        let _ = tick(later)?
+        assert list_jobs(.{})?.is_empty()
+        assert put(later, NewJob { queue: "q" })? == 4
+        for c in xs { assert finish_one(later, c.lease)? == .Some(.NotFound) }
+    }
+}
+
+/// Retries job 1 between the first and the second read of a job.
+priv layer Interrupted: sql.Db needs { sql.Db, Zones } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let out = sql.Db.run(tx, kind, s, params, stmt_id)?
+        if s.contains("payload FROM jobs WHERE id") {
+            let t = sql.Db.begin(.Immediate)?
+            provide { sql.InTx(t) } {
+                let g = Group.new(D)
+                let _ = g.apply(.Retry { id: 1 })?
+                let _ = Group.finish(move g)?
+            }
+            sql.Db.commit(t)?
+        }
+        out
+    }
+    ..
+}
+
+test "a job that changes while it is read comes out as it was at one moment" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(D, NewJob { queue: "q" })?
+        let lease = take(D, "q")?.lease
+        let _ = run(D, .SaveStep { lease, key: "x", result: "1" })?
+        let _ = finish_one(D, lease)?
+        let seen = provide { Interrupted } { detail(id)? }
+        assert seen == detail(id)? && seen.job.state == .Ready && seen.steps.is_empty()
     }
 }
 

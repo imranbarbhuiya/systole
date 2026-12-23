@@ -1,7 +1,7 @@
 namespace systole.core
 
-// How a job's state is stored. The first six match `State`; a scheduled job is a ready one whose
-// `run_at` is still ahead, kept apart so claims never walk past it.
+// How a job's state is stored: its index in `State`. Scheduled jobs are kept apart from ready ones
+// so that claims never walk past them.
 priv const READY: i64 = 0
 priv const ACTIVE: i64 = 1
 priv const WAITING: i64 = 2
@@ -12,16 +12,19 @@ priv const SCHEDULED: i64 = 6
 
 priv fn state_of(stored: i64) -> State fails { sql.Error } {
     match stored {
-        0 | 6 => .Ready,
+        0 => .Ready,
         1 => .Active,
         2 => .Waiting,
         3 => .Completed,
         4 => .Failed,
         5 => .Cancelled,
+        6 => .Scheduled,
         _ => fail .Decode,
     }
 }
 
+// Frozen from the first release, v0.1.0, on: `sql.migrate` refuses a file whose migration has
+// changed since. Later changes go in a new migration.
 priv const V1: str = """
     CREATE TABLE jobs(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -31,7 +34,8 @@ priv const V1: str = """
       attempt INTEGER NOT NULL, max_attempts INTEGER NOT NULL,
       claim_no INTEGER NOT NULL, worker TEXT NOT NULL,
       backoff INTEGER NOT NULL, backoff_base_ms INTEGER NOT NULL, backoff_max_ms INTEGER NOT NULL,
-      unique_key TEXT, unique_for INTEGER, schedule TEXT, wait_for TEXT, parts INTEGER NOT NULL,
+      unique_key TEXT, unique_for INTEGER, schedule TEXT, wait_for TEXT,
+      parts INTEGER NOT NULL, part_bytes INTEGER NOT NULL, was_active INTEGER,
       created_at INTEGER NOT NULL, started_at INTEGER,
       progress INTEGER NOT NULL, error TEXT, result TEXT, payload TEXT NOT NULL
     );
@@ -54,6 +58,7 @@ priv const V1: str = """
     );
     CREATE UNIQUE INDEX queues_name ON queues(name);
     CREATE INDEX queues_wake ON queues(wake_at);
+    CREATE INDEX queues_push ON queues(push_url);
     CREATE TABLE schedules(
       id INTEGER PRIMARY KEY, name TEXT NOT NULL,
       cron TEXT, every_ms INTEGER, timezone TEXT NOT NULL,

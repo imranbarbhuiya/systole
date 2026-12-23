@@ -50,13 +50,14 @@ readers (read-only SQLite connections) answer GETs
  failed, cancelled, completed ── retry ──> ready
 ```
 
-A delayed job is `ready` with `run_at` in the future. The API shows it as `scheduled`.
+A ready job that must still wait for its `run_at` is `scheduled`. It becomes `ready` when that time comes. If the clock then goes back, a claim makes it `scheduled` again; a job that never had to wait stays claimable.
 
 - `attempt` counts started attempts and rises on claim. `max_attempts` defaults to 5.
 - A wait for a signal or a `sleep` gives the attempt back: resuming does not use one up.
 - `claim_no` rises on every claim and never goes down. The lease token is `"<id>.<claim_no>"`.
 - Retry delay: `min(base_ms * 2^(attempt-1), max_ms)` for `exponential`, `base_ms` for `fixed`. Defaults: exponential, 1 s, 1 h. The server spreads retries by up to ±10% using a hash of id and attempt, so it stays deterministic.
 - Lease default 30 s, allowed 1 s to 1 h. An expired lease is a failed attempt with error `lease expired`.
+- A lease ends when the server takes the job back, normally within a second of `lease_until`. Until then complete, fail, wait, step and heartbeat still count, however late: the work is done and nobody else has the job. After that they are `lease_lost`.
 - Only finished jobs can be retried and only unfinished ones cancelled; anything else is a `conflict`. A manual retry gives all attempts back. A failed or cancelled job keeps its steps and signals and goes on from there. A completed one drops them and starts over. If another job has taken its `unique_key` meanwhile, the retry is a `conflict`.
 - Order within a queue: `priority` descending, then `run_at`, then `id`. Priority is -100 to 100, default 0.
 
@@ -68,10 +69,12 @@ Times are Unix milliseconds. Payloads, results and errors are text. No partial o
 
 | Column | Meaning |
 |---|---|
-| `jobs.state` | 0 ready, 1 active, 2 waiting, 3 completed, 4 failed, 5 cancelled, 6 scheduled: a ready job whose `run_at` is ahead, kept apart so claims never walk past it |
+| `jobs.state` | 0 ready, 1 active, 2 waiting, 3 completed, 4 failed, 5 cancelled, 6 scheduled, kept apart from ready so claims never walk past it |
 | `jobs.rank` | Claim order of a ready job in one number: `(100 - priority) * 2^43 + run_at`. The id in the states a job has left the line for |
 | `jobs.wake_at` | When a tick must next look at the job: `run_at` if scheduled, the end of the lease if active, the timeout if waiting, the finishing time once finished, null if ready |
 | `jobs.parts` | How many steps and signals the job has, so a claim reads them only if there are any. Each is saved with the count before it, which keeps them in order |
+| `jobs.part_bytes` | Bytes of all its steps and signals, names included |
+| `jobs.was_active` | For a cancelled job, whether a worker had it. Only that worker's heartbeat hears `cancelled` |
 | `queues.rate_tat` | GCRA's theoretical arrival time, in nanoseconds |
 | `queues.wake_at` | When the rate limit lets the next job go, if nothing else holds the queue back |
 | `uniques.expires_at` | Null when the key is held until its job finishes |
@@ -80,7 +83,11 @@ Times are Unix milliseconds. Payloads, results and errors are text. No partial o
 
 The `queues` counters change in the same transaction as the job, so stats are always exact and never scan `jobs`. `attempts` records failed attempts only, by claim number, since a retried job counts its attempts from 1 again. An index or column that measurements show is wrong gets changed here first.
 
-`migrate` upgrades an older file and refuses one that a newer version wrote.
+`queues_push(push_url)` finds the queues that the server delivers itself, which `push_queues` returns. Updates never touch it.
+
+`migrate` upgrades an older file and refuses one that a newer version wrote. Migration 1 may change until the first release, v0.1.0. After that it is frozen, and every change is a new migration.
+
+Core checks stored states, limits and times when it reads them. A value it can't have written is a database error, not a crash.
 
 ## Tick
 
@@ -128,20 +135,20 @@ Enqueue body:
 }
 ```
 
-Only `queue` is required. `name` defaults to `""`, `payload` to `null`. `run_at` (Unix ms) replaces `delay_ms`; both is `invalid`. A `unique_key` blocks duplicates until its job finishes, or for `unique_for_ms` from creation if that is given. Queue, name, key and signal names: 1 to 200 bytes, no control characters. A body is at most 1 MiB, a batch 16 MiB. An unknown field is `invalid`, so typos fail loudly.
+Only `queue` is required. `name` defaults to `""`, `payload` to `null`. `run_at` (Unix ms) replaces `delay_ms`; both is `invalid`. A `unique_key` blocks duplicates until its job finishes, or for `unique_for_ms` from creation if that is given. Queue, name, key and signal names: 1 to 200 bytes, no control characters. A body is at most 1 MiB, a batch 16 MiB. An unknown field is `invalid`, so typos fail loudly. The window limits how often a job is added, not how many run, so an old job can be retried after its window even if a newer one has the key.
 
 Other limits, all checked in core:
 
 | What | Allowed |
 |---|---|
 | `max_attempts` | 1 to 1,000 |
-| Delays, waits, backoffs, intervals, `unique_for_ms` | Up to 10 years. Times end at the year 2200 |
+| Delays, waits, backoffs, intervals, `unique_for_ms` | Up to 10 years. Core's clock stops at the year 2200, so a lease, delay, wait or window that would end later is `invalid`, and a schedule doesn't run again |
 | Payload, result, step result, signal payload | 1 MiB each |
 | `error` | Cut to 64 KiB |
 | Worker | Up to 200 bytes, may be empty |
-| Claim | 1 to 100 queues, `limit` 1 to 1,000. It stops early after 16 MiB of payloads |
+| Claim | 1 to 100 queues, `limit` 1 to 1,000. It stops before the job that would take payloads, steps and signals past 16 MiB, but always takes one |
 | `progress` | 0 to 100 |
-| Steps and signals | 10,000 per job together |
+| Steps and signals | 10,000 per job together, and 16 MiB with their names; more bytes are `invalid`, more parts a `conflict` |
 | `max_active` | Up to 1,000,000 |
 | `rate_limit` | `limit` 1 to 1,000,000, `per_ms` 1 ms to 30 days. Up to `limit` claims may go at once |
 

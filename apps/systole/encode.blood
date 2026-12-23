@@ -113,9 +113,8 @@ priv fn backoff_json(b: systole.core.Backoff) -> str {
     "{\"kind\":\"$kind\",\"base_ms\":${b.base_ms},\"max_ms\":${b.max_ms}}"
 }
 
-priv fn job_fields(mut out: str, j: systole.core.Job, now: i64) {
-    let state = if j.state is .Ready && j.run_at > now { "scheduled" } else { state_name(j.state) }
-    out.push("{\"id\":\"${j.id}\",\"queue\":${json(j.queue)},\"name\":${json(j.name)},\"state\":\"$state\",")
+priv fn job_fields(mut out: str, j: systole.core.Job) {
+    out.push("{\"id\":\"${j.id}\",\"queue\":${json(j.queue)},\"name\":${json(j.name)},\"state\":\"${state_name(j.state)}\",")
     out.push("\"priority\":${j.priority},\"run_at\":${j.run_at},\"attempt\":${j.attempt},\"max_attempts\":${j.max_attempts},")
     let worker = if j.worker.is_empty() && j.started_at.is_none() { "null" } else { json(j.worker) }
     let lease = if j.state is .Active { json(j.lease_until) } else { "null" }
@@ -124,9 +123,9 @@ priv fn job_fields(mut out: str, j: systole.core.Job, now: i64) {
     out.push("\"started_at\":${json(j.started_at)},\"finished_at\":${json(j.finished_at)},\"progress\":${j.progress},\"error\":${json(j.error)}")
 }
 
-priv fn job_json(detail: systole.core.JobDetail, now: i64) -> str {
+priv fn job_json(detail: systole.core.JobDetail) -> str {
     let out = std.text.with_capacity(detail.job.payload.len() + 512)
-    job_fields(mut out,detail.job,now)
+    job_fields(mut out,detail.job)
     out.push(",\"payload\":")
     out.push(detail.job.payload)
     out.push(",\"result\":")
@@ -143,11 +142,11 @@ priv fn job_json(detail: systole.core.JobDetail, now: i64) -> str {
     out
 }
 
-priv fn jobs_json(jobs: Vec<systole.core.Job>, now: i64) -> str {
+priv fn jobs_json(jobs: Vec<systole.core.Job>) -> str {
     let out = "{\"jobs\":["
     for i in 0..jobs.len() {
         separator(mut out,i)
-        job_fields(mut out,jobs[i],now)
+        job_fields(mut out,jobs[i])
         out.push("}")
     }
     out.push("]}")

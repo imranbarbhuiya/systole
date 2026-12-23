@@ -18,8 +18,50 @@ test "a queue is ready when a job arrives, once per group" {
         assert add(Q0, 3)? == ["q"]
         assert add(Q0, 1)? == ["q"]
         assert tick(Q0)?.ready.is_empty()
-        let (_, changes) = run_noting(Q0, .Claim { queues: ["q"], limit: 1, worker: "", lease_ms: 1_000 })?
-        assert changes == Changes { jobs: [Event { id: 1, queue: "q", state: .Active }], ready: [] }
+        let (_, changes) = run_noting(Q0, .Claim { queues: ["q"], limit: 4, worker: "", lease_ms: 1_000 })?
+        assert changes.jobs.len() == 4 && changes.ready.is_empty()
+    }
+}
+
+/// Claims until nothing is named ready any more, and says how many jobs each claim took.
+priv fn drain(queues: Vec<str>, limit: i64) -> Vec<u64> needs { sql.Db, Zones, std.test.Asserts } fails { sql.Error } {
+    let took: Vec<u64> = []
+    while true {
+        let (reply, changes) = run_noting(Q0, .Claim { queues: queues.clone(), limit, worker: "", lease_ms: 1_000 })?
+        let .Claimed { jobs } = reply else { fail .Usage }
+        took.push(jobs.len())
+        if changes.ready.is_empty() { return took }
+        // Without a job for each time, this could go on for ever.
+        assert !jobs.is_empty()
+    }
+    took
+}
+
+test "a claim that stops short names the queue again until nothing is left" {
+    provide { TestDb } {
+        migrate()?
+        let big = text_of(1_000_000)
+        let _ = run(Q0, .Enqueue { jobs: [NewJob { queue: "a", payload: big.clone() } for _i in 0..40] })?
+        let _ = run(Q0, .Enqueue { jobs: [NewJob { queue: "b" } for _i in 0..3] })?
+        let (_, changes) = run_noting(Q0, .Claim { queues: ["a", "b"], limit: 50, worker: "", lease_ms: 1_000 })?
+        assert changes.ready == ["a", "b"]
+        assert drain(["a", "b"], 50)? == [16, 11]
+        let _ = add(Q0, 5)?
+        assert drain(["q"], 2)? == [2, 2, 1]
+    }
+}
+
+test "a claim that stops short doesn't name a queue that is held back" {
+    provide { TestDb } {
+        migrate()?
+        let big = text_of(1_000_000)
+        for q in ["capped", "slow", "paused"] { let _ = run(Q0, .Enqueue { jobs: [NewJob { queue: q.clone(), payload: big.clone() } for _i in 0..20] })? }
+        let _ = patch(Q0, "capped", QueuePatch { max_active: .Set { to: 16 } })?
+        let _ = patch(Q0, "slow", QueuePatch { rate: .Set { to: .Some(RateLimit { limit: 16, per_ms: 60_000 }) } })?
+        let _ = patch(Q0, "paused", QueuePatch { paused: .Set { to: true } })?
+        assert drain(["capped"], 16)? == [16]
+        assert drain(["slow"], 16)? == [16]
+        assert drain(["paused", "slow", "capped"], 16)? == [0]
     }
 }
 
@@ -31,6 +73,7 @@ test "a delayed job makes its queue ready when it comes due, and only then" {
         assert next_wake()? == .Some(Q0 + 500)
         assert tick(Q0 + 499)?.ready.is_empty()
         assert take_all(Q0 + 499, "q", 1)?.is_empty()
+        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 1, scheduled: 1 }
         assert tick(Q0 + 500)?.ready == ["q"]
         assert next_wake()? is .None
         assert tick(Q0 + 501)?.ready.is_empty()

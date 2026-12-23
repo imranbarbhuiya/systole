@@ -16,6 +16,8 @@ priv const MAX_NAME_BYTES: u64 = 200
 priv const MAX_ERROR_BYTES: u64 = 65_536
 priv const MAX_CLAIM_BYTES: i64 = 16_777_216
 priv const MAX_PARTS: i64 = 10_000
+/// Room in a claim for what the server's JSON puts around each step or signal.
+priv const PART_FRAME_BYTES: i64 = 32
 priv const MAX_PART_BYTES: i64 = 16_777_216
 priv const MAX_RATE: i64 = 1_000_000
 priv const MAX_RATE_PER_MS: i64 = 2_592_000_000

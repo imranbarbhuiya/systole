@@ -134,6 +134,8 @@ pub struct JobDetail {
 pub struct Counts {
     /// Scheduled jobs too.
     pub ready: i64 = 0,
+    /// How many of those must still wait, so a claim can't get them yet.
+    pub scheduled: i64 = 0,
     pub active: i64 = 0,
     pub waiting: i64 = 0,
     pub completed: i64 = 0,
@@ -287,7 +289,7 @@ pub struct Event {
 @derive(Eq, Show)
 pub struct Changes {
     pub jobs: Vec<Event>,
-    /// Queues that may have become claimable, each once.
+    /// Queues that may have become claimable, or that a claim left before they were empty, each once.
     pub ready: Vec<str>,
 }
 

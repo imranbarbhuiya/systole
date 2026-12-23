@@ -70,35 +70,37 @@ priv fn job_of(move r: JobRow) -> Job fails { sql.Error } {
 }
 
 priv fn find_steps(id: i64) -> Vec<StepResult> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT key, result FROM steps WHERE job_id = $id ORDER BY seq".query_as<StepResult>()?
+    steps_of(id).query_as<StepResult>()?
 }
+
+priv fn steps_of(id: i64) -> sql.Query { sql"SELECT key, result FROM steps WHERE job_id = $id ORDER BY seq" }
 
 priv fn find_signals(id: i64) -> Vec<Signal> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT name, payload FROM signals WHERE job_id = $id ORDER BY seq".query_as<Signal>()?
+    signals_of(id).query_as<Signal>()?
 }
 
-/// Everything about one job, as it was at one moment.
+priv fn signals_of(id: i64) -> sql.Query { sql"SELECT name, payload FROM signals WHERE job_id = $id ORDER BY seq" }
+
+/// Everything about one job, as it was at one moment. Call it outside a transaction.
 pub fn find_job(id: i64) -> Option<JobDetail> needs { sql.Db } fails { sql.Error } {
-    // Four reads, because a transaction would hold up the writer. An attempt, step or signal never
-    // comes or goes without a change to `Version`, so if that held still the reads fit together.
-    for _try in 0..20 {
-        let found = sql"SELECT ${sql.frag(JOB)}, error, NULL AS error_head, result, payload FROM jobs WHERE id = $id".query_opt<JobRow>()?
-        let .Some(row) = found else { return .None }
-        let before = Version { state: row.state, claim_no: row.claim_no, parts: row.parts }
-        let detail = JobDetail {
-            job: job_of(move row)?,
-            attempts: sql"SELECT attempt, worker, started_at, ended_at, error FROM attempts WHERE job_id = $id ORDER BY claim_no".query_as<Attempt>()?,
-            steps: find_steps(id)?,
-            signals: find_signals(id)?,
-        }
-        let after = sql"SELECT state, claim_no, parts FROM jobs WHERE id = $id".query_opt<Version>()?
-        if after == .Some(before) { return .Some(detail) }
-    }
-    fail .Busy
+    // `sql.tx` would take the writer's connection. A batch of queries stays on one reader, where a
+    // transaction holds nobody up.
+    let b = sql.batch()
+    let _ = b.query_all<IdRow>(sql"BEGIN")
+    let row_at = b.query_opt<JobRow>(sql"SELECT ${sql.frag(JOB)}, error, NULL AS error_head, result, payload FROM jobs WHERE id = $id")
+    let attempts_at = b.query_all<Attempt>(sql"SELECT attempt, worker, started_at, ended_at, error FROM attempts WHERE job_id = $id ORDER BY claim_no")
+    let steps_at = b.query_all<StepResult>(steps_of(id))
+    let signals_at = b.query_all<Signal>(signals_of(id))
+    let _ = b.query_all<IdRow>(sql"COMMIT")
+    let found = sql.Batch.run(move b)?
+    let .Some(row) = found.opt(row_at)? else { return .None }
+    .Some(JobDetail {
+        job: job_of(move row)?,
+        attempts: found.rows(attempts_at)?,
+        steps: found.rows(steps_at)?,
+        signals: found.rows(signals_at)?,
+    })
 }
-
-@derive(sql.Row, Copy, Eq)
-priv struct Version { priv state: i64, priv claim_no: i64, priv parts: i64 }
 
 priv const LIST_ERROR_CHARS: i64 = 1_000
 
@@ -178,6 +180,7 @@ priv fn queue_of(r: QueueRow) -> Queue fails { sql.Error } {
         push,
         counts: Counts {
             ready: r.ready + r.scheduled,
+            scheduled: r.scheduled,
             active: r.active,
             waiting: r.waiting,
             completed: r.completed,

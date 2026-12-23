@@ -44,14 +44,15 @@ priv fn find_held(id: i64) -> Held needs { sql.Db } fails { sql.Error, Refusal }
 
 priv fn check_held(h: Held) fails { sql.Error } {
     sane(within(h.state, READY, SCHEDULED) && within(h.priority, -100, 100))?
-    check_run(h.attempt, h.max_attempts, h.claim_no, h.part_bytes)?
-    sane(within(h.parts, 0, MAX_PARTS) && within(h.wake_at ?? 0, 0, MAX_STORED_MS))?
+    check_run(h.attempt, h.max_attempts, h.claim_no, h.parts, h.part_bytes)?
+    sane(within(h.wake_at ?? 0, 0, MAX_STORED_MS))?
     sane(within(h.backoff_base_ms, 0, MAX_DELAY_MS) && within(h.backoff_max_ms, 0, MAX_DELAY_MS))?
 }
 
-priv fn check_run(attempt: i64, max_attempts: i64, claim_no: i64, part_bytes: i64) fails { sql.Error } {
+priv fn check_run(attempt: i64, max_attempts: i64, claim_no: i64, parts: i64, part_bytes: i64) fails { sql.Error } {
     sane(within(max_attempts, 1, 1_000) && within(attempt, 0, max_attempts))?
-    sane(within(claim_no, 0, std.i64.MAX - 1) && within(part_bytes, 0, MAX_PART_BYTES))?
+    sane(within(claim_no, 0, std.i64.MAX - 1))?
+    sane(within(parts, 0, MAX_PARTS) && within(part_bytes, 0, MAX_PART_BYTES))?
 }
 
 /// The job, if the lease is still its current one.
@@ -163,7 +164,7 @@ priv fn claim(mut g: Group, queues: Vec<str>, limit: i64, worker: str, lease_ms:
             if rows.is_empty() { fail .Internal }
             let taken: i64 = 0
             for r in move rows {
-                check_run(r.attempt, r.max_attempts, r.claim_no, r.part_bytes)?
+                check_run(r.attempt, r.max_attempts, r.claim_no, r.parts, r.part_bytes)?
                 sane(r.attempt < r.max_attempts)?
                 // It came due, and then the clock went back. Jobs that never had to wait may go.
                 if r.run_at > std.num.max(g.now_ms, r.created_at) {
@@ -171,7 +172,7 @@ priv fn claim(mut g: Group, queues: Vec<str>, limit: i64, worker: str, lease_ms:
                     early += 1
                     continue
                 }
-                let size = r.payload.len().to_i64() + r.part_bytes
+                let size = r.payload.len().to_i64() + r.part_bytes + r.parts * PART_FRAME_BYTES
                 if !jobs.is_empty() && bytes + size > MAX_CLAIM_BYTES {
                     full = true
                     break
@@ -182,8 +183,9 @@ priv fn claim(mut g: Group, queues: Vec<str>, limit: i64, worker: str, lease_ms:
             }
             if taken > 0 { charge_rate(mut g.lanes[lane], taken, g.now_ms) }
         }
-        // There may be more to claim behind the ones put back, so have the workers ask again.
-        if early >= CHUNK { g.lanes[lane].nudged = true }
+        // Stopped short, so have the workers ask again. `finish` names the queue only if it still
+        // has something to claim. Every such claim moved a job, so this ends.
+        if full || early >= CHUNK || jobs.len().to_i64() == limit { g.lanes[lane].nudged = true }
     }
     .Claimed { jobs }
 }

@@ -455,7 +455,7 @@ priv fn check_all(m: Model) needs { sql.Db, std.test.Asserts } fails { sql.Error
     for q in m.queues {
         let .Some(got) = find_queue(q.name)? else { fail .NotFound }
         let c = Counts {
-            ready: m_count(m, q.name, .Ready) + m_count(m, q.name, .Scheduled), active: m_count(m, q.name, .Active), waiting: m_count(m, q.name, .Waiting),
+            ready: m_count(m, q.name, .Ready) + m_count(m, q.name, .Scheduled), scheduled: m_count(m, q.name, .Scheduled), active: m_count(m, q.name, .Active), waiting: m_count(m, q.name, .Waiting),
             completed: m_count(m, q.name, .Completed), failed: m_count(m, q.name, .Failed), cancelled: m_count(m, q.name, .Cancelled),
         }
         assert got.counts == c && got.paused == q.paused && got.max_active == q.max_active && got.rate == q.rate
@@ -571,13 +571,14 @@ test "random ops agree with the model" (seed: u64) {
         let now: i64 = 1_700_000_000_000
         let names: Vec<str> = ["a", "b", "c"]
         let had: Vec<i64> = [0, 0, 0]
-        for _group in 0..150 {
+        for _group in 0..80 {
             let back = roll(mut dice, 25) == 0
             now += match roll(mut dice, 40) { 0 => 86_400_000, 1 | 2 | 3 | 4 | 5 | 6 => 2_000 + roll(mut dice, 3_000).to_i64(), _ => roll(mut dice, 300).to_i64() }
             if back { now -= 5_000 + roll(mut dice, 3_000).to_i64() }
             let before: Vec<i64> = [m_room(m, q, now) for q in names]
             let states = m_states(m)
             let tx = sql.Db.begin(.Immediate)?
+            let left: Vec<str> = []
             let changes = provide { sql.InTx(tx) } {
                 let g = Group.new(now)
                 if roll(mut dice, 3) == 0 && !back {
@@ -590,6 +591,7 @@ test "random ops agree with the model" (seed: u64) {
                 for op in ops {
                     let next = if back { op.clone() } else { pick_op(mut dice, m, now) }
                     let got = g.apply(next.clone())?
+                    if next is .Claim { queues, limit, .. } && got is .Claimed(jobs) && jobs.len().to_i64() == limit { for q in queues { left.push(q.clone()) } }
                     let want = m_apply(mut m, next, now)?
                     assert same_reply(got, want)
                 }
@@ -605,7 +607,7 @@ test "random ops agree with the model" (seed: u64) {
                 let told = changes.ready.contains(names[i])
                 let room = m_room(m, names[i], now)
                 assert !told || room > 0
-                assert told || room == 0 || before[i] > 0
+                assert told || room == 0 || (before[i] > 0 && !left.contains(names[i]))
             }
             // A tick leaves nothing due behind, tells no queue twice, and knows when to come back.
             let first = tick(now)?

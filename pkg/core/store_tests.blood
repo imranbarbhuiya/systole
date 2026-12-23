@@ -160,33 +160,61 @@ test "ids of deleted jobs are not used again" {
     }
 }
 
-/// Retries job 1 between the first and the second read of a job.
-priv layer Interrupted: sql.Db needs { sql.Db, Zones } {
-    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
-        let out = sql.Db.run(tx, kind, s, params, stmt_id)?
-        if s.contains("payload FROM jobs WHERE id") {
-            let t = sql.Db.begin(.Immediate)?
-            provide { sql.InTx(t) } {
-                let g = Group.new(D)
-                let _ = g.apply(.Retry { id: 1 })?
-                let _ = Group.finish(move g)?
-            }
-            sql.Db.commit(t)?
+/// Saves a step and a signal of the same name at a time, until told to stop.
+priv fn save_pairs(lease: Lease, stop: std.sync.Atomic<bool>, saved: std.sync.Atomic<u64>) needs { sql.Db, Zones } fails { sql.Error } {
+    while !stop.load(.SeqCst) {
+        let n = saved.load(.SeqCst)
+        let tx = sql.Db.begin(.Immediate)?
+        provide { sql.InTx(tx) } {
+            let g = Group.new(D)
+            let _ = g.apply(.SaveStep { lease, key: "$n", result: "1" })?
+            let _ = g.apply(.SendSignal { id: lease.id, name: "$n", payload: "1" })?
+            let _ = Group.finish(move g)?
         }
-        out
+        sql.Db.commit(tx)?
+        saved.store(n + 1, .SeqCst)
     }
-    ..
 }
 
-test "a job that changes while it is read comes out as it was at one moment" {
+test "a job that keeps changing is read as it was at one moment" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Zones.Test } {
+        let dir = std.r#test.TempDir.with_prefix("systole-core")?
+        defer { dir.close_quiet() }
+        provide { sql.sqlite.Open(dir.join("jobs.db")?, readers: 2, trusted: true) } {
+            migrate()?
+            let id = put(D, NewJob { queue: "q" })?
+            let lease = take(D, "q")?.lease
+            // Enough that a save always comes in between two reads.
+            let big = text_of(1_000_000)
+            for i in 0..14 { let _ = run(D, .SaveStep { lease, key: "big$i", result: big.clone() })? }
+            let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+            let saved: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let torn: u64 = 0
+            let failed: u64 = 0
+            scope {
+                let writer = fork { try save_pairs(lease, stop, saved) }
+                for i in 0..2_000 {
+                    if i >= 20 && saved.load(.SeqCst) >= 20 { break }
+                    match (try detail(id)) {
+                        .Ok(d) => if d.steps.len() != d.signals.len() + 14 { torn += 1 },
+                        .Err(_) => failed += 1,
+                    }
+                }
+                stop.store(true, .SeqCst)
+                assert writer.join_ok().is_ok()
+            }
+            assert (torn, failed) == (0u64, 0u64)
+            assert saved.load(.SeqCst) >= 20
+        }
+    }
+}
+
+test "a claim counts what the JSON around each step takes" {
     provide { TestDb } {
         migrate()?
-        let id = put(D, NewJob { queue: "q" })?
-        let lease = take(D, "q")?.lease
-        let _ = run(D, .SaveStep { lease, key: "x", result: "1" })?
-        let _ = finish_one(D, lease)?
-        let seen = provide { Interrupted } { detail(id)? }
-        assert seen == detail(id)? && seen.job.state == .Ready && seen.steps.is_empty()
+        for _i in 0..60 { let _ = put(D, NewJob { queue: "q" })? }
+        let _ = sql"UPDATE jobs SET parts = 10000".exec()?
+        assert take_all(D, "q", 60)?.len() == 52
     }
 }
 

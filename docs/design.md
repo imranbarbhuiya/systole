@@ -60,7 +60,7 @@ A ready job that must still wait for its `run_at` is `scheduled`. It becomes `re
 - Retry delay: `min(base_ms * 2^(attempt-1), max_ms)` for `exponential`, `base_ms` for `fixed`. Defaults: exponential, 1 s, 1 h. The server spreads retries by up to ±10% using a hash of id and attempt, so it stays deterministic.
 - Lease default 30 s, allowed 1 s to 1 h. An expired lease is a failed attempt with error `lease expired`.
 - A lease ends when the server takes the job back, normally within a second of `lease_until`. Until then complete, fail, wait, step and heartbeat still count, however late: the work is done and nobody else has the job. After that they are `lease_lost`.
-- Only finished jobs can be retried and only unfinished ones cancelled; anything else is a `conflict`. A manual retry gives all attempts back. A failed or cancelled job keeps its steps and signals and goes on from there. A completed one drops them and starts over. If another job has taken its `unique_key` meanwhile, the retry is a `conflict`.
+- Only finished jobs can be retried and only unfinished ones cancelled; anything else is a `conflict`. A manual retry gives all attempts back. A failed or cancelled job keeps its steps and signals and goes on from there. A completed one drops them and starts over. If another job has taken its `unique_key` meanwhile, the retry is a `conflict`, unless the key had a window (`unique_for_ms`): then both may run.
 - Order within a queue: `priority` descending, then `run_at`, then `id`. Priority is -100 to 100, default 0.
 
 ## Schema
@@ -86,6 +86,8 @@ Times are Unix milliseconds. Payloads, results and errors are text. No partial o
 The `queues` counters change in the same transaction as the job, so stats are always exact and never scan `jobs`. `attempts` records failed attempts only, by claim number, since a retried job counts its attempts from 1 again. An index or column that measurements show is wrong gets changed here first.
 
 `queues_push(push_url)` finds the queues that the server delivers itself, which `push_queues` returns. Updates never touch it.
+
+`find_job` reads in one transaction on a reader's connection, so the job, its attempts, steps and signals fit together however fast they change, and the writer never waits for it.
 
 `migrate` upgrades an older file and refuses one that a newer version wrote. Migration 1 may change until the first release, v0.1.0. After that it is frozen, and every change is a new migration.
 
@@ -152,7 +154,7 @@ Other limits, all checked in core:
 | Payload, result, step result, signal payload | 1 MiB each |
 | `error` | Cut to 64 KiB |
 | Worker | Up to 200 bytes, may be empty |
-| Claim | 1 to 100 queues, `limit` 1 to 1,000. It stops before the job that would take payloads, steps and signals past 16 MiB, but always takes one |
+| Claim | 1 to 100 queues, `limit` 1 to 1,000. It stops before the job that would take payloads, steps and signals past 16 MiB, counting 32 bytes more for each step and signal, but always takes one |
 | `progress` | 0 to 100 |
 | Steps and signals | 10,000 per job together, and 16 MiB with their names; more bytes are `invalid`, more parts a `conflict` |
 | `max_active` | Up to 1,000,000 |
@@ -181,7 +183,7 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 
 **Idle workers don't poll.** A worker opens one event stream, and claims when it sees `ready`, plus once every 15 s in case an event was dropped. Cancellation hints trigger a lease check. A separate task publishes changes, with at most one ready hint per queue per commit. If its bounded channel fills, the writer drops hints. The database is the truth.
 
-A queue gets a `ready` event whenever a claim that would have found nothing may now find a job: a job arrives or comes back, a delayed job comes due, a slot under `max_active` frees, the rate limit allows another claim, or the queue is resumed. The stream sends a comment every 15 s, so clients can tell a quiet server from a dead connection.
+A queue gets a `ready` event whenever a claim that would have found nothing may now find a job: a job arrives or comes back, a delayed job comes due, a slot under `max_active` frees, the rate limit allows another claim, or the queue is resumed. A claim that stops at its `limit` or at 16 MiB names each of its queues that still has a job to give, so a worker that got less than it asked for claims again at once. The stream sends a comment every 15 s, so clients can tell a quiet server from a dead connection.
 
 **Cancelling a running job** ends its lease for everything except `heartbeat`, which answers `"cancelled": true` until the job is claimed again, retried or deleted. `complete` and `fail` answer `lease_lost`.
 

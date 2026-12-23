@@ -40,7 +40,7 @@ test "with more than 512 expired leases, the rest can still answer" {
         assert finish_one(C + 30_001, xs[512].lease)? is .None
         assert finish_one(C + 30_001, xs[0].lease)? == .Some(.LeaseLost)
         let _ = tick(C + 30_001)?
-        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 512, completed: 1 }
+        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 512, scheduled: 512, completed: 1 }
     }
 }
 
@@ -86,7 +86,7 @@ test "jobs behind many that came due too early are found by asking again" {
         let (first, changes) = run_noting(C + 1, ask.clone())?
         assert first == Reply.Claimed { jobs: [] } && changes.ready == ["q"]
         assert run(C + 1, ask.clone())? is .Claimed(got) && got.len() == 1 && got[0].lease.id == last
-        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 300, active: 1 }
+        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 300, scheduled: 300, active: 1 }
     }
 }
 

@@ -28,11 +28,20 @@ def build(tmp):
     replace(app / "readers.blood", "let a = query(", """std.sys.Stdio.eprintln("reading")
         std.sys.Clock.sleep(std.time.seconds(1))
         let a = query(""")
+    replace(app / "readers.blood", "needs { sql.Db, std.sys.Stdio }\n{\n    while true",
+            "needs { sql.Db, std.sys.Stdio, std.sys.Clock }\n{\n    while true")
     writer = app / "writer.blood"
     replace(writer, "let deadline = now_ms()", """let fail_next = false
     let deadline = now_ms()""")
     call = "commit_group(hints, ch, move first, now_ms())?"
-    replace(writer, call, "provide { CommitProbe(fail_next) } { " + call + " }\n                fail_next = true")
+    replace(writer, "let next = " + call, """if fail_next { std.sys.Clock.sleep(std.time.millis(300)) }
+                let next = provide { CommitProbe(fail_next) } { """ + call + " }\n                fail_next = true")
+    replace(writer, "    ops.reverse()", """    std.sys.Stdio.eprintln("group ${ops.len()}")
+    ops.reverse()""")
+    replace(writer, "    needs { sql.Db, systole.core.Zones, Hints } fails { sql.Error }\n{\n    let answers",
+            "    needs { sql.Db, systole.core.Zones, Hints, std.sys.Stdio } fails { sql.Error }\n{\n    let answers")
+    replace(writer, "Hints, std.sys.Clock } fails { sql.Error }",
+            "Hints, std.sys.Clock, std.sys.Stdio } fails { sql.Error }")
     with writer.open("a") as f:
         f.write("""
 priv layer CommitProbe(broken: bool): sql.Db needs { sql.Db } {
@@ -52,9 +61,9 @@ def verify(process):
         return process.stderr.readline().strip()
 
     port = int(line().rsplit(b":", 1)[1])
-    connections = [http.client.HTTPConnection("127.0.0.1", port, timeout=4) for _ in range(3)]
+    connections = [http.client.HTTPConnection("127.0.0.1", port, timeout=4) for _ in range(10)]
     try:
-        a, b, writer = connections
+        a, b, writer = connections[:3]
         for reader in (a, b):
             reader.request("GET", "/readyz")
             assert line() == b"reading"
@@ -62,16 +71,20 @@ def verify(process):
         r = writer.getresponse()
         assert r.status == 201, r.read()
         r.read()
+        assert line() == b"group 1"
         assert not select.select([a.sock, b.sock], [], [], 0)[0], "Readers blocked a write"
         print("ok write completed before both blocked reads")
         for reader in (a, b):
             assert reader.getresponse().status == 200
-        writer.request("POST", "/v1/jobs", '{"queue":"probe"}')
-        r = writer.getresponse()
-        assert r.status == 503, r.read()
-        assert json.loads(r.read())["error"]["code"] == "commit_unknown"
+        for conn in connections[2:]:
+            conn.request("POST", "/v1/jobs", '{"queue":"probe"}')
+        assert line() == b"group 8"
+        for conn in connections[2:]:
+            r = conn.getresponse()
+            assert r.status == 503, r.read()
+            assert json.loads(r.read())["error"]["code"] == "commit_unknown"
         assert process.wait(timeout=8) == 1
-        print("ok 503 commit_unknown, exit 1")
+        print("ok 8 x 503 commit_unknown, exit 1")
     finally:
         for conn in connections:
             conn.close()

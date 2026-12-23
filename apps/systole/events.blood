@@ -1,0 +1,85 @@
+namespace systole.app
+
+// Only the publisher ever enters the hub. The queue never holds payloads and
+// a full queue drops hints, so no slow subscriber can block the writer.
+priv service Hints {
+    fn offer(move changes: systole.core.Changes)
+}
+
+priv layer Outgoing(handle: http.ServerHandle, notices: std.sync.Channel<systole.core.Changes>): Hints {
+    fn offer(move changes: systole.core.Changes) {
+        handle.wake()
+        if !changes.jobs.is_empty() || !changes.ready.is_empty() {
+            let _ = notices.try_send(move changes)
+        }
+    }
+}
+
+priv fn broadcast(topic: str, frame: http.SseFrame) needs { http.SseHub } {
+    let _ = http.SseHub.publish("",frame)
+    let _ = http.SseHub.publish(topic,frame)
+}
+
+priv fn publish(events: systole.core.Changes) needs { http.SseHub } {
+    let jobs = http.SseHub.subscriber_count("jobs") > 0
+    for e in events.jobs {
+        if !jobs && !(e.state is .Cancelled) { continue }
+        let q = std.json.encode(e.queue)
+        let topic = "q/${e.queue}"
+        if e.state is .Cancelled {
+            broadcast(topic,http.SseFrame { event: "cancelled", data: "{\"id\":\"${e.id}\",\"queue\":$q}" })
+        }
+        if jobs {
+            let data = "{\"id\":\"${e.id}\",\"queue\":$q,\"state\":\"${state_name(e.state)}\"}"
+            let frame = http.SseFrame { event: "job", data }
+            let _ = http.SseHub.publish("j/",frame)
+            let _ = http.SseHub.publish("j/${e.queue}",frame)
+        }
+    }
+    for queue in events.ready {
+        let q = std.json.encode(queue)
+        broadcast("q/$queue",http.SseFrame { event: "ready", data: "{\"queue\":$q}" })
+    }
+}
+
+priv fn publisher(notices: std.sync.Channel<systole.core.Changes>, handle: http.ServerHandle) needs { http.SseHub } {
+    while !handle.is_stopping() {
+        let changes = notices.recv() ?? break
+        publish(changes)
+        handle.wake()
+    }
+}
+
+priv fn events(conn: http.ConnId, req: http.Request) -> http.Outcome needs { http.SseHub } fails { std.json.Bad } {
+    let query = params(req)?
+    let queues: Vec<str> = []
+    let jobs = false
+    let seen_jobs = false
+    for pair in query {
+        if pair.0 == "queues" && queues.is_empty() {
+            for q in pair.1.split(",") { queues.push(named(q.clone())?) }
+            if queues.is_empty() { fail bad("queues=a,b") }
+        } else if pair.0 == "jobs" && !seen_jobs && (pair.1 == "true" || pair.1 == "false") {
+            seen_jobs = true
+            jobs = pair.1 == "true"
+        } else { fail bad("queues=a,b or jobs=true") }
+    }
+    let topics: Vec<str> = ["streams"]
+    if jobs { topics.push("jobs") }
+    if queues.is_empty() {
+        topics.push("")
+        if jobs { topics.push("j/") }
+    } else {
+        for q in queues {
+            topics.push("q/$q")
+            if jobs { topics.push("j/$q") }
+        }
+    }
+    for topic in topics {
+        if !http.SseHub.subscribe(conn,topic) {
+            http.SseHub.unsubscribe_all(conn)
+            return .Reply(response(overloaded()))
+        }
+    }
+    .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000, write_timeout_ms: 30_000 } }
+}

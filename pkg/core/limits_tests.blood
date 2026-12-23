@@ -106,8 +106,13 @@ test "ops on a running job are checked before the lease" {
         assert is_invalid(run(L, .Wait { lease, signal: .None, timeout_ms: std.i64.MAX })?)
         assert is_invalid(run(L, .SendSignal { id, name: "\u{1}", payload: "1" })?)
         assert is_invalid(run(L, .SendSignal { id, name: "s", payload: big.clone() })?)
+        assert find_job(id)? == before
         assert finish_one(L, lease)? is .None
-        assert before is .Some(d) && d.job.state == .Active
+        // A bad request is `invalid` even if the lease is long gone.
+        assert is_invalid(run(L, .Heartbeat { lease, lease_ms: 999, progress: .None })?)
+        assert is_invalid(run(L, .SaveStep { lease, key: "", result: "1" })?)
+        assert is_invalid(run(L, .Wait { lease, signal: .None, timeout_ms: -1 })?)
+        assert is_invalid(run(L, .Fail { lease, error: "", retry: .After { delay_ms: -5 } })?)
         let _ = put(L, NewJob { queue: "q" })?
         let next = take(L, "q")?.lease
         let reply = run(L, .Complete { items: [Completion { lease: next, result: .Some(big) }] })?
@@ -120,14 +125,16 @@ test "numbers at the ends of i64 never trap" {
     for now in [std.i64.MIN, -1i64, 0, MAX_TIME_MS, std.i64.MAX] {
         provide { TestDb } {
             migrate()?
-            let _ = put(now, NewJob { queue: "q", start: .After { delay_ms: MAX_DELAY_MS }, backoff: Backoff { base_ms: MAX_DELAY_MS, max_ms: MAX_DELAY_MS } })?
-            let _ = put(now, NewJob { queue: "q", unique: .Some(Unique { key: "k", for_ms: .Some(MAX_DELAY_MS) }) })?
+            let _ = put(now, NewJob { queue: "q", backoff: Backoff { base_ms: MAX_DELAY_MS, max_ms: MAX_DELAY_MS } })?
+            let far = run(now, .Enqueue { jobs: [NewJob { queue: "q", start: .After { delay_ms: MAX_DELAY_MS }, unique: .Some(Unique { key: "k", for_ms: .Some(MAX_DELAY_MS) }) }] })?
+            assert is_invalid(far) == (now >= MAX_TIME_MS)
             let _ = run(now, .PutSchedule { schedule: NewSchedule { name: "s", timing: .Every { ms: MAX_DELAY_MS }, job: NewJob { queue: "q" } } })?
             let _ = run(now, .PutSchedule { schedule: NewSchedule { name: "c", timing: .Cron { expr: "@yearly", timezone: "America/New_York" }, job: NewJob { queue: "q" } } })?
             let _ = run(now, .PatchQueue { name: "q", patch: QueuePatch { rate: .Set { to: .Some(RateLimit { limit: MAX_RATE, per_ms: MAX_RATE_PER_MS }) } } })?
-            let jobs = take_all(now, "q", 9)?
-            assert jobs.len() >= 1
-            assert run(now, .Fail { lease: jobs[0].lease, error: "", retry: .Policy })? is .Moved(_)
+            let _ = run(now, .PutSchedule { schedule: NewSchedule { name: "l", timing: .Cron { expr: "0 0 29 2 *", timezone: "UTC" }, job: NewJob { queue: "q" } } })?
+            let claim = run(now, .Claim { queues: ["q"], limit: 9, worker: "", lease_ms: 30_000 })?
+            assert is_invalid(claim) == (now >= MAX_TIME_MS)
+            if claim is .Claimed(jobs) { assert run(now, .Fail { lease: jobs[0].lease, error: "", retry: .Policy })? is .Moved(_) }
             for n in [std.i64.MIN, std.i64.MAX] {
                 let lease = Lease { id: n, claim_no: n }
                 assert finish_one(now, lease)? == .Some(.NotFound)

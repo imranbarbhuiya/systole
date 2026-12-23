@@ -143,11 +143,9 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
 
   #onEvent({ event, data }: ServerEvent): void {
     if (event === "ready") return this.#look();
-    if (event !== "job") return;
+    if (event !== "cancelled") return;
     try {
-      const job = new Fields(data);
-      if (job.state() !== "cancelled") return;
-      const id = job.string("id");
+      const id = new Fields(data).string("id");
       for (const run of this.#runs.keys()) if (run.id === id) void run.check();
     } catch {
       // An event we can't read is a lost hint. The next heartbeat brings the same news.

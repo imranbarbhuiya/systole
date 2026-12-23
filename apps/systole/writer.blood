@@ -98,6 +98,7 @@ priv fn stop_writer(ch: std.sync.Channel<Request>) {
 
 priv fn state_name(state: systole.core.State) -> str {
     match state {
+        .Scheduled => "scheduled",
         .Ready => "ready",
         .Active => "active",
         .Waiting => "waiting",
@@ -107,25 +108,9 @@ priv fn state_name(state: systole.core.State) -> str {
     }
 }
 
-priv fn publish(events: systole.core.Changes) needs { http.SseHub } {
-    for e in events.jobs {
-        let q = std.json.encode(e.queue)
-        let data = "{\"id\":\"${e.id}\",\"queue\":$q,\"state\":\"${state_name(e.state)}\"}"
-        let job = http.SseFrame { event: "job", data }
-        let _ = http.SseHub.publish("", job)
-        let _ = http.SseHub.publish(e.queue, job)
-    }
-    for queue in events.ready {
-        let q = std.json.encode(queue)
-        let ready = http.SseFrame { event: "ready", data: "{\"queue\":$q}" }
-        let _ = http.SseHub.publish("", ready)
-        let _ = http.SseHub.publish(queue, ready)
-    }
-}
-
 // Keep every return channel outside the transaction so a failure can wake the whole group.
 priv fn commit_group(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, move first: Request, now: i64) -> Option<i64>
-    needs { sql.Db, systole.core.Zones, http.SseHub } fails { sql.Error }
+    needs { sql.Db, systole.core.Zones, Hints } fails { sql.Error }
 {
     let answers = Vec.new_linear<Destination>()
     let ops: Vec<systole.core.Op> = []
@@ -147,6 +132,7 @@ priv fn commit_group(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>
     ops.reverse()
     let result = try sql.tx_write { tx =>
         provide { sql.InTx(tx.id()) } {
+            check_flush()?
             let group = systole.core.Group.new(now)
             while !ops.is_empty() {
                 let op = ops.pop() ?? break
@@ -172,44 +158,44 @@ priv fn commit_group(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>
         i += 1
     }
     let (events, next) = result?
-    publish(events)
     if changed || !events.ready.is_empty() { let _ = wake.try_send(changed) }
+    Hints.offer(move events)
     next
 }
 
 priv fn tick(wake: std.sync.Channel<bool>, now: i64, keep: systole.core.Retention) -> i64
-    needs { sql.Db, systole.core.Zones, http.SseHub } fails { sql.Error }
+    needs { sql.Db, systole.core.Zones, Hints } fails { sql.Error }
 {
     let (again, events, next) = sql.tx_write { tx =>
         provide { sql.InTx(tx.id()) } {
+            check_flush()?
             let group = systole.core.Group.new(now)
             let more = group.tick(keep)?
             let events = group.finish()?
             (more, move events, systole.core.next_wake()?)
         }
     }?
-    publish(events)
     if !events.ready.is_empty() { let _ = wake.try_send(false) }
+    Hints.offer(move events)
     if again { return now }
     let latest = now.checked_add(1000) ?? std.i64.MAX
     std.num.min(latest, next ?? latest)
 }
 
-priv fn write_loop(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, keep: systole.core.Retention, handle: http.ServerHandle)
-    needs { sql.Db, systole.core.Zones, http.SseHub, std.sys.Clock } fails { sql.Error }
+priv fn write_loop(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, keep: systole.core.Retention)
+    needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
     let deadline = now_ms()
-    while !ch.is_closed() {
+    // A close rejects new submissions. Drain operations admitted before it.
+    while true {
         let now = now_ms()
         if now >= deadline {
             deadline = tick(hints, now, keep)?
-            handle.wake()
         }
         let delay = std.num.clamp(deadline.checked_sub(now_ms()) ?? 0, 0, 1000)
         match move ch.recv_timeout(delay.to_u64() * 1_000_000) {
             .Ok(first) => {
                 let next = commit_group(hints, ch, move first, now_ms())?
-                handle.wake()
                 deadline = std.num.min(deadline, next ?? deadline)
             },
             .Err(.Timeout) => deadline = now_ms(),
@@ -219,9 +205,9 @@ priv fn write_loop(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>,
 }
 
 priv fn writer(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, keep: systole.core.Retention, handle: http.ServerHandle) -> bool
-    needs { sql.Db, systole.core.Zones, http.SseHub, std.sys.Clock, std.sys.Stdio }
+    needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock, std.sys.Stdio }
 {
-    match (try write_loop(hints, ch, keep, handle)) {
+    match (try write_loop(hints, ch, keep)) {
         .Ok(_) => true,
         .Err(e) => {
             stop_writer(ch)

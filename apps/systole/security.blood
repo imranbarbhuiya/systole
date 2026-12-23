@@ -15,7 +15,12 @@ priv fn can_bind(addr: u32, token: str) -> bool {
 priv fn link_local(addr: str) -> bool {
     match http.parse_ip(addr) {
         .Some(.V4(ip)) => ip >> 16 == 0xa9fe,
-        .Some(.V6 { hi, lo }) => hi >> 54 == 0x3fa || (hi == 0 && lo >> 32 == 0xffff && (lo >> 16 & 0xffff) == 0xa9fe),
+        .Some(.V6 { hi, lo }) => {
+            // IPv4-compatible, IPv4-mapped and well-known NAT64 prefixes.
+            let embedded = (hi == 0 && (lo >> 32 == 0 || lo >> 32 == 0xffff)) ||
+                (hi == 0x0064ff9b00000000 && lo >> 32 == 0)
+            hi >> 54 == 0x3fa || (embedded && (lo >> 16 & 0xffff) == 0xa9fe)
+        },
         .None => false,
     }
 }
@@ -40,6 +45,8 @@ priv fn secret_key(secret: str) -> Vec<u8> fails { std.json.Bad } {
 
 priv fn valid_push(push: systole.core.Push, tls: bool) -> bool {
     let u = http.parse_url(push.url) ?? return false
+    // The dialer cannot connect to literal IPv6 hosts yet.
+    if u.host.contains(":") { return false }
     (tls || u.scheme is .Http) && !link_local(u.host) && (try secret_key(push.secret)).is_ok()
 }
 
@@ -69,6 +76,10 @@ test "bind and authorization policy" {
     assert !authorized("", 7717, "localhost:80", .None, "")
     assert link_local("169.254.169.254")
     assert link_local("fe80::42")
+    assert link_local("::ffff:169.254.12.7")
+    assert link_local("::169.254.12.7")
+    assert link_local("64:ff9b::a9fe:0042")
+    assert !link_local("64:ff9b::a9ff:0042")
     assert !link_local("127.0.0.1")
 }
 

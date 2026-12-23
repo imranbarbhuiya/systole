@@ -29,7 +29,7 @@ try {
   });
   page.setDefaultTimeout(5000);
   await page.addInitScript(key => sessionStorage.setItem("systole.token", key), token);
-  const live = page.waitForResponse(r => r.url() === s.url + "/v1/events" && r.status() === 200);
+  const live = page.waitForResponse(r => r.url() === s.url + "/v1/events?jobs=true" && r.status() === 200);
   await page.goto(s.url + "/#/queues");
   await live;
   await page.locator("body[data-conn=live]").waitFor();

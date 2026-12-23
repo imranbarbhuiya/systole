@@ -1,0 +1,48 @@
+namespace systole.app
+
+// Opening the writer switches journal mode and can change the database even
+// if migration fails. Inspect the schema through a read-only snapshot first.
+priv fn check_database(path: str) needs { std.sys.Fs } fails { Stop } {
+    let foreign = Stop { message: "Expected a Systole database" }
+    let db = bsqlite.Database.open(path) ?? fail foreign
+    defer db.close()
+    let tables = db.query("SELECT name FROM sqlite_schema WHERE type = 'table' LIMIT 1") ?? fail foreign
+    if tables.is_empty() { return }
+    let version = db.query("SELECT checksum FROM schema_migrations WHERE version = 1 AND name = 'tables'") ?? fail foreign
+    if version.is_empty() { fail foreign }
+    let _ = db.query("SELECT queue,claim_no,rank,wake_at FROM jobs LIMIT 0") ?? fail foreign
+}
+
+priv fn restrict_file(fd: std.os.Fd) needs { std.os.Libc } fails { Stop } {
+    std.os.fchmod(fd.borrow().raw_fd(),0o600) ?? fail Stop { message: "Could not set database file permissions" }
+}
+
+priv fn protect(path: str, file: std.os.Fd, lock: std.os.Fd) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, Stop } {
+    if std.sys.Fs.stat_fd(file)?.len != 0 { check_database(path)? }
+    restrict_file(file)?
+    restrict_file(lock)?
+    for suffix in ["-wal","-shm","-journal"] {
+        let sidecar = "$path$suffix"
+        if std.sys.Fs.exists(sidecar)? {
+            let fd = std.sys.Fs.open(sidecar,.ReadWriteNoFollow)?
+            defer { std.sys.Fs.close_quiet(move fd) }
+            restrict_file(fd)?
+        }
+    }
+}
+
+priv fn initialize() needs { sql.sqlite.Sqlite, sql.Db } fails { sql.Error } {
+    durable()?
+    systole.core.migrate()?
+}
+
+// Connection replacement resets synchronous to NORMAL. Check inside the
+// transaction so these reads and the following changes use the same writer.
+priv fn check_flush() needs { sql.Db } fails { sql.Error } {
+    if sql.scalar<i64>("PRAGMA synchronous",[])? != 2 { fail sql.Error.Usage }
+    if std.os.target() is .MacOs && sql.scalar<i64>("PRAGMA fullfsync",[])? != 1 { fail sql.Error.Usage }
+}
+
+priv fn checkpoint() needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    if sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?.busy != 0 { fail sql.Error.Busy }
+}

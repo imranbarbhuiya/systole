@@ -27,7 +27,7 @@ test "a delayed job makes its queue ready when it comes due, and only then" {
     provide { TestDb } {
         migrate()?
         let (_, changes) = run_noting(Q0, .Enqueue { jobs: [NewJob { queue: "q", start: .After { delay_ms: 500 } }] })?
-        assert changes.ready.is_empty()
+        assert changes == Changes { jobs: [Event { id: 1, queue: "q", state: .Scheduled }], ready: [] }
         assert next_wake()? == .Some(Q0 + 500)
         assert tick(Q0 + 499)?.ready.is_empty()
         assert take_all(Q0 + 499, "q", 1)?.is_empty()
@@ -173,6 +173,19 @@ test "rate limits hold at the ends of what is allowed" {
             assert rate_room(l, now) == 0
             assert rate_wake(l, now) is .Some(at) && at > now && rate_room(l, at) >= 1
         }
+    }
+}
+
+test "only queues with a push target are listed for delivery" {
+    provide { TestDb } {
+        migrate()?
+        let push = Push { url: "http://127.0.0.1:9/hook", secret: "whsec_YWJj" }
+        for name in ["a", "b", "c"] { let _ = patch(Q0, name, QueuePatch { push: .Set { to: .Some(push.clone()) } })? }
+        let _ = add(Q0, 2)?
+        let _ = patch(Q0, "b", QueuePatch { push: .Set { to: .None } })?
+        let _ = put(Q0, NewJob { queue: "c" })?
+        assert [q.name.clone() for q in push_queues()?] == ["a", "c"]
+        assert push_queues()?[1] == Queue { name: "c", paused: false, max_active: 0, rate: .None, push: .Some(push), counts: Counts { ready: 1 } }
     }
 }
 

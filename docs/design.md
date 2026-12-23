@@ -11,12 +11,14 @@ Systole is a background job server: one native program, one SQLite file, an HTTP
 3. **An old worker cannot overwrite a new one.** Every claim gets a new fencing number. Completing, failing or extending a job with an old one is refused with `lease_lost`.
 4. **When the disk misbehaves, the server stops.** After a failed commit or flush the result is unknown, so every waiting request gets `503 commit_unknown` and the process exits. It does not retry the flush.
 
+Before opening a writer, the server inspects an existing database through a read-only snapshot and rejects foreign schemas. The database, lock and SQLite sidecars are private to the owner (0600). Every group and timer tick verifies the flush settings inside the transaction, including after a connection replacement. A clean shutdown checkpoints and truncates the WAL so the main file is complete.
+
 ## Shape
 
 ```text
 HTTP reactor ── worker threads ── ops channel ──> writer (one thread, owns writes)
      │                 ^                              │ BEGIN, apply up to 512 ops, COMMIT + flush
-     │                 └───────── replies ────────────┘ then reply, then publish events
+     │                 └───────── replies ────────────┘ then reply, wake the reactor and queue hints
      └── SSE hub (idle workers and dashboards wait here, no thread each)
 readers (read-only SQLite connections) answer GETs
 ```
@@ -50,13 +52,14 @@ readers (read-only SQLite connections) answer GETs
  failed, cancelled, completed ── retry ──> ready
 ```
 
-A delayed job is `ready` with `run_at` in the future. The API shows it as `scheduled`.
+A ready job that must still wait for its `run_at` is `scheduled`. It becomes `ready` when that time comes. If the clock then goes back, a claim makes it `scheduled` again; a job that never had to wait stays claimable.
 
 - `attempt` counts started attempts and rises on claim. `max_attempts` defaults to 5.
 - A wait for a signal or a `sleep` gives the attempt back: resuming does not use one up.
 - `claim_no` rises on every claim and never goes down. The lease token is `"<id>.<claim_no>"`.
 - Retry delay: `min(base_ms * 2^(attempt-1), max_ms)` for `exponential`, `base_ms` for `fixed`. Defaults: exponential, 1 s, 1 h. The server spreads retries by up to ±10% using a hash of id and attempt, so it stays deterministic.
 - Lease default 30 s, allowed 1 s to 1 h. An expired lease is a failed attempt with error `lease expired`.
+- A lease ends when the server takes the job back, normally within a second of `lease_until`. Until then complete, fail, wait, step and heartbeat still count, however late: the work is done and nobody else has the job. After that they are `lease_lost`.
 - Only finished jobs can be retried and only unfinished ones cancelled; anything else is a `conflict`. A manual retry gives all attempts back. A failed or cancelled job keeps its steps and signals and goes on from there. A completed one drops them and starts over. If another job has taken its `unique_key` meanwhile, the retry is a `conflict`.
 - Order within a queue: `priority` descending, then `run_at`, then `id`. Priority is -100 to 100, default 0.
 
@@ -68,19 +71,25 @@ Times are Unix milliseconds. Payloads, results and errors are text. No partial o
 
 | Column | Meaning |
 |---|---|
-| `jobs.state` | 0 ready, 1 active, 2 waiting, 3 completed, 4 failed, 5 cancelled, 6 scheduled: a ready job whose `run_at` is ahead, kept apart so claims never walk past it |
+| `jobs.state` | 0 ready, 1 active, 2 waiting, 3 completed, 4 failed, 5 cancelled, 6 scheduled, kept apart from ready so claims never walk past it |
 | `jobs.rank` | Claim order of a ready job in one number: `(100 - priority) * 2^43 + run_at`. The id in the states a job has left the line for |
 | `jobs.wake_at` | When a tick must next look at the job: `run_at` if scheduled, the end of the lease if active, the timeout if waiting, the finishing time once finished, null if ready |
-| `jobs.parts` | How many steps and signals the job has, so a claim reads them only if there are any |
+| `jobs.parts` | How many steps and signals the job has, so a claim reads them only if there are any. Each is saved with the count before it, which keeps them in order |
+| `jobs.part_bytes` | Bytes of all its steps and signals, names included |
+| `jobs.was_active` | For a cancelled job, whether a worker had it. Only that worker's heartbeat hears `cancelled` |
 | `queues.rate_tat` | GCRA's theoretical arrival time, in nanoseconds |
 | `queues.wake_at` | When the rate limit lets the next job go, if nothing else holds the queue back |
 | `uniques.expires_at` | Null when the key is held until its job finishes |
 
-`jobs_ready(queue, state, rank)` serves claims and `jobs_wake(state, wake_at)` every timer. More indexes cost more than they save: each one is written on every change of state.
+`jobs_ready(queue, state, rank)` serves claims and `jobs_wake(state, wake_at)` every timer. More indexes cost more than they save: each one is written on every change of state. `jobs(name, id)` made batches of 512 enqueues 26% slower, and listing a name no job has took as long as before.
 
 The `queues` counters change in the same transaction as the job, so stats are always exact and never scan `jobs`. `attempts` records failed attempts only, by claim number, since a retried job counts its attempts from 1 again. An index or column that measurements show is wrong gets changed here first.
 
-`migrate` upgrades an older file and refuses one that a newer version wrote.
+`queues_push(push_url)` finds the queues that the server delivers itself, which `push_queues` returns. Updates never touch it.
+
+`migrate` upgrades an older file and refuses one that a newer version wrote. Migration 1 may change until the first release, v0.1.0. After that it is frozen, and every change is a new migration.
+
+Core checks stored states, limits and times when it reads them. A value it can't have written is a database error, not a crash.
 
 ## Tick
 
@@ -93,7 +102,11 @@ The writer also wakes for the nearest of: next due job, next expiring lease, nex
 
 ## HTTP API
 
-JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. Codes: `invalid` 400, `unauthorized` 401, `not_found` 404, `conflict` 409, `lease_lost` 409, `too_large` 413, `overloaded` 503, `commit_unknown` 503. Ids are strings.
+JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. Codes: `invalid` 400, `unauthorized` 401, `not_found` 404, `conflict` 409, `lease_lost` 409, `too_large` 413, `overloaded` 503, `commit_unknown` 503. Ids are strings. Unknown query parameters are invalid, including on writes. JSON strings must contain paired UTF-16 surrogate escapes or none, including in nested payloads and object keys.
+
+The server allows up to 2,048 connections and reserves one eighth for ordinary requests. At startup it tries to raise the open file limit to leave 64 descriptors free and logs smaller caps if the OS requires them. The HTTP request read deadline is four seconds, including idle sockets. A full stream or worker lane returns JSON `503 overloaded`.
+
+Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can reject a request before dispatch, for example for invalid HTTP framing or targets, unsupported methods, an oversized chunked body or a request above a route's transport limit. These protocol responses can be plain text. Application errors, including body lengths checked by the request handler, use the JSON shape above.
 
 | Route | Does |
 |---|---|
@@ -112,7 +125,7 @@ JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. C
 | `POST /v1/jobs/{id}/signals/{name}` | Any JSON body. Saved even if the job isn't waiting yet; first one wins |
 | `GET /v1/queues`, `GET/PUT /v1/queues/{q}` | Stats; `{"paused"?,"max_active"?,"rate_limit"?: {"limit","per_ms"} or null, "push"?: {"url","secret"} or null}`. Reads never return the secret |
 | `GET /v1/schedules`, `PUT/DELETE /v1/schedules/{name}`, `POST /v1/schedules/{name}/run` | `{"cron" or "every_ms","timezone"?,"job":{..},"paused"?}` |
-| `GET /v1/events?queues=a,b` | SSE. `ready` `{"queue"}` when a queue has work; `job` `{"id","queue","state"}` on changes. Without `queues`, every queue |
+| `GET /v1/events?queues=a,b&jobs=true` | SSE. `ready` `{"queue"}` and `cancelled` `{"id","queue"}` by default. `jobs=true` adds `job` `{"id","queue","state"}` on changes. Without `queues`, every queue |
 | `GET /healthz`, `/readyz`, `/metrics` | Metrics in Prometheus text |
 | `GET /` | Dashboard, embedded in the program |
 | `POST /mcp` | MCP server for agents |
@@ -128,20 +141,20 @@ Enqueue body:
 }
 ```
 
-Only `queue` is required. `name` defaults to `""`, `payload` to `null`. `run_at` (Unix ms) replaces `delay_ms`; both is `invalid`. A `unique_key` blocks duplicates until its job finishes, or for `unique_for_ms` from creation if that is given. Queue, name, key and signal names: 1 to 200 bytes, no control characters. A body is at most 1 MiB, a batch 16 MiB. An unknown field is `invalid`, so typos fail loudly.
+Only `queue` is required. `name` defaults to `""`, `payload` to `null`. `run_at` (Unix ms) replaces `delay_ms`; both is `invalid`. A `unique_key` blocks duplicates until its job finishes, or for `unique_for_ms` from creation if that is given. Queue, name, key and signal names: 1 to 200 bytes, no control characters. A body is at most 1 MiB, a batch 16 MiB. An unknown field is `invalid`, so typos fail loudly. The window limits how often a job is added, not how many run, so an old job can be retried after its window even if a newer one has the key.
 
 Other limits, all checked in core:
 
 | What | Allowed |
 |---|---|
 | `max_attempts` | 1 to 1,000 |
-| Delays, waits, backoffs, intervals, `unique_for_ms` | Up to 10 years. Times end at the year 2200 |
+| Delays, waits, backoffs, intervals, `unique_for_ms` | Up to 10 years. Core's clock stops at the year 2200, so a lease, delay, wait or window that would end later is `invalid`, and a schedule doesn't run again |
 | Payload, result, step result, signal payload | 1 MiB each |
 | `error` | Cut to 64 KiB |
 | Worker | Up to 200 bytes, may be empty |
-| Claim | 1 to 100 queues, `limit` 1 to 1,000. It stops early after 16 MiB of payloads |
+| Claim | 1 to 100 queues, `limit` 1 to 1,000. It stops before the job that would take payloads, steps and signals past 16 MiB, but always takes one |
 | `progress` | 0 to 100 |
-| Steps and signals | 10,000 per job together |
+| Steps and signals | 10,000 per job together, and 16 MiB with their names; more bytes are `invalid`, more parts a `conflict` |
 | `max_active` | Up to 1,000,000 |
 | `rate_limit` | `limit` 1 to 1,000,000, `per_ms` 1 ms to 30 days. Up to `limit` claims may go at once |
 
@@ -166,7 +179,7 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 
 `state` is `scheduled`, `ready`, `active`, `waiting`, `completed`, `failed` or `cancelled`. Filtering by `ready` includes scheduled jobs, `scheduled` gives only those.
 
-**Idle workers don't poll.** A worker opens one event stream, and claims when it sees `ready`, plus once every 15 s in case an event was dropped. Events are hints. The database is the truth.
+**Idle workers don't poll.** A worker opens one event stream, and claims when it sees `ready`, plus once every 15 s in case an event was dropped. Cancellation hints trigger a lease check. A separate task publishes changes, with at most one ready hint per queue per commit. If its bounded channel fills, the writer drops hints. The database is the truth.
 
 A queue gets a `ready` event whenever a claim that would have found nothing may now find a job: a job arrives or comes back, a delayed job comes due, a slot under `max_active` frees, the rate limit allows another claim, or the queue is resumed. The stream sends a comment every 15 s, so clients can tell a quiet server from a dead connection.
 
@@ -195,13 +208,15 @@ Five-field cron and the `@daily` style presets, through Blood's `schedule` and `
 
 A queue with `push` needs no worker: the server claims its jobs and POSTs each to `url`. `2xx` completes the job, with a JSON body kept as the result. `410` fails it for good. Anything else, or no answer in the lease time, is a failed attempt. `Retry-After` in seconds sets the delay.
 
+The server reads only push queues for delivery. Up to eight webhooks run concurrently, at most two from any one queue. A stop interrupts outstanding deliveries and leaves their leases to expire, so the next server can retry them. Once database work drains, shutdown waits at most one second for cancelled network calls before checkpointing and exiting.
+
 Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp`, and `webhook-signature: v1,<base64 HMAC-SHA256 of "id.timestamp.body">`. The secret is `whsec_` plus base64. The body is `{"id","queue","name","attempt","payload"}`.
 
-`http` URLs only, until Blood's TLS is audited. `https` needs `--allow-unaudited-tls`. Redirects are not followed. Private and loopback addresses are allowed, since the operator who holds the token sets the URL; link-local ones (cloud metadata) are refused after the name is resolved.
+`http` URLs only, until Blood's TLS is audited. `https` needs `--allow-unaudited-tls`. Redirects are not followed. Private and loopback addresses are allowed, since the operator who holds the token sets the URL; link-local ones (cloud metadata) are refused after the name is resolved, including IPv4-compatible, IPv4-mapped and well-known NAT64 representations. IPv6 literals are invalid in push URLs until the client can dial them.
 
 ## MCP
 
-`POST /mcp` (streamable HTTP, JSON replies, no sessions) and `systole mcp` (stdio, talks to a running server). Tools: `list_queues`, `list_jobs`, `get_job`, `enqueue_job`, `retry_job`, `cancel_job`, `pause_queue`, `resume_queue`, `send_signal`, `list_schedules`, `run_schedule`. Read tools carry `readOnlyHint`, `cancel_job` `destructiveHint`. Same auth as the API.
+`POST /mcp` (streamable HTTP, JSON replies, no sessions) and `systole mcp` (stdio, talks to a running server). Tools: `list_queues`, `list_jobs`, `get_job`, `enqueue_job`, `retry_job`, `cancel_job`, `pause_queue`, `resume_queue`, `send_signal`, `list_schedules`, `run_schedule`. Read tools carry `readOnlyHint`, `cancel_job` `destructiveHint`. Same auth as the API. JSON-RPC errors echo a readable string or number request id, otherwise the id is null.
 
 ## Command line
 
@@ -226,7 +241,7 @@ The token comes only from `SYSTOLE_TOKEN`, never a flag, because process lists s
 ## Tests that must exist
 
 - State machine: every arrow above, and every refused arrow.
-- Model test: random ops against a simple in-memory model, with counters and invariants checked after every op.
-- Power cut at every disk write (`std.sim.sim_fs_cut_sweep`): after reopening, every confirmed op is present and `PRAGMA integrity_check` is `ok`.
+- Model test: random ops against a simple in-memory model, schedules and clocks that go back included, with every job, counter, unique key, schedule and event compared after each group.
+- Power cut at every disk write (`std.sim.sim_fs_cut_sweep`): after reopening, the file holds every confirmed group whole, and at most the next one, compared row by row. It covers every op, ticks, retention and a checkpoint, with the server's own settings. `PRAGMA integrity_check` is `ok`.
 - `kill -9` of the real server under load: every `201` is still there.
 - Two workers, one job: only one current lease.

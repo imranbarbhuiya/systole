@@ -427,7 +427,7 @@ async function listen() {
 	if (live.state !== 'down') conn('connecting');
 	try {
 		const used = token;
-		const res = await fetch('/v1/events', { signal: ctl.signal, cache: 'no-store', headers: { Accept: 'text/event-stream', ...(used && { Authorization: 'Bearer ' + used }) } });
+		const res = await fetch('/v1/events?jobs=true', { signal: ctl.signal, cache: 'no-store', headers: { Accept: 'text/event-stream', ...(used && { Authorization: 'Bearer ' + used }) } });
 		if (res.status === 401) {
 			if (used === token) await needToken().catch(() => {});
 			return declined ? undefined : listen();

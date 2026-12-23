@@ -150,7 +150,11 @@ async function events() {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 5000);
   try {
-    const stream = await fetch(s.url + "/v1/events?queues=listen,second", { signal: ctrl.signal });
+    for (const query of ["jobs=1", "jobs=true&jobs=true", "queues=q&queues=r"]) {
+      await get("/v1/events?" + query, 400, "invalid");
+    }
+    const worker = await fetch(s.url + "/v1/events?queues=listen", { signal: ctrl.signal });
+    const stream = await fetch(s.url + "/v1/events?queues=listen,second&jobs=true", { signal: ctrl.signal });
     assert.equal(stream.status, 200);
     assert.match(stream.headers.get("content-type"), /text\/event-stream/);
     await enqueue("other");
@@ -161,7 +165,17 @@ async function events() {
       text += Buffer.from(chunk).toString();
       if (/event: *ready/.test(text) && /event: *job/.test(text) && text.includes('"queue":"listen"')) break;
     }
+    assert.match(text, /"state":"scheduled"/);
     assert.ok(!text.includes("other") && text.includes('"id":"' + id + '"'), text);
+    await post(job(id) + "/cancel");
+    let hints = "";
+    for await (const chunk of worker.body) {
+      hints += Buffer.from(chunk).toString();
+      if (/event: *cancelled/.test(hints)) break;
+    }
+    assert.match(hints, /event: *ready/);
+    assert.doesNotMatch(hints, /event: *job/);
+    assert.ok(hints.includes(JSON.stringify({id,queue:"listen"})), hints);
   } finally {
     ctrl.abort();
     clearTimeout(timer);

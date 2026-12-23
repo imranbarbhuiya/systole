@@ -1,0 +1,122 @@
+namespace systole.core
+
+// Late answers, clocks that go back, and the end of core's clock.
+
+const C: i64 = 50_000_000
+
+test "a late answer counts until a tick takes the job back" {
+    provide { TestDb } {
+        migrate()?
+        let _ = add(C, 5)?
+        let xs = take_all(C, "q", 5)?
+        let late = C + 30_000
+        assert run(late, .Heartbeat { lease: xs[0].lease, lease_ms: 1_000, progress: .None })? == Reply.Extended { lease_until: late + 1_000, cancelled: false }
+        assert run(late, .Fail { lease: xs[1].lease, error: "x", retry: .Never })? == Reply.Moved { state: .Failed }
+        assert run(late, .Wait { lease: xs[2].lease, signal: .None, timeout_ms: 1_000 })? == Reply.Moved { state: .Waiting }
+        assert run(late, .SaveStep { lease: xs[3].lease, key: "k", result: "1" })? == Reply.Step { result: "1" }
+        assert finish_one(late, xs[4].lease)? is .None
+        let _ = tick(late)?
+        let lost = refused(.LeaseLost)
+        let old = xs[3].lease
+        assert run(late, .Heartbeat { lease: old, lease_ms: 1_000, progress: .None })? == lost
+        assert run(late, .Fail { lease: old, error: "x", retry: .Never })? == lost
+        assert run(late, .Wait { lease: old, signal: .None, timeout_ms: 1_000 })? == lost
+        assert run(late, .SaveStep { lease: old, key: "k", result: "1" })? == lost
+        assert finish_one(late, old)? == .Some(.LeaseLost)
+        // The heartbeat moved its lease on, so the tick left that job alone.
+        assert finish_one(late, xs[0].lease)? is .None
+    }
+}
+
+test "with more than 512 expired leases, the rest can still answer" {
+    provide { TestDb } {
+        migrate()?
+        let _ = add(C, 513)?
+        let xs = take_all(C, "q", 513)?
+        let g = Group.new(C + 30_000)
+        assert g.tick(.{})?
+        let _ = Group.finish(move g)?
+        assert next_wake()? == .Some(C + 30_000)
+        assert finish_one(C + 30_001, xs[512].lease)? is .None
+        assert finish_one(C + 30_001, xs[0].lease)? == .Some(.LeaseLost)
+        let _ = tick(C + 30_001)?
+        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 512, completed: 1 }
+    }
+}
+
+test "a rate limited queue moves on after the clock goes back" {
+    provide { TestDb } {
+        migrate()?
+        let _ = patch(C, "q", QueuePatch { rate: .Set { to: .Some(RateLimit { limit: 1, per_ms: 1_000 }) } })?
+        let _ = add(C, 3)?
+        let _ = finish_one(C + 900_000, take(C + 900_000, "q")?.lease)?
+        assert take_all(C, "q", 1)?.is_empty()
+        assert next_wake()? == .Some(C + 1_000)
+        assert tick(C + 1_000)?.ready == ["q"]
+        assert take_all(C + 1_000, "q", 1)?.len() == 1
+        assert take_all(C + 1_999, "q", 1)?.is_empty()
+        assert take_all(C + 2_000, "q", 1)?.len() == 1
+    }
+}
+
+test "a sleep that ended can't be claimed after the clock goes back before its end" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(C, NewJob { queue: "q", priority: 5 })?
+        let _ = run(C, .Wait { lease: take(C, "q")?.lease, signal: .None, timeout_ms: 1_000 })?
+        assert tick(C + 1_000)?.ready == ["q"]
+        // This one never had to wait, so it may go although its time is ahead too.
+        let _ = put(C + 1_000, NewJob { queue: "q" })?
+        let (reply, changes) = run_noting(C + 999, .Claim { queues: ["q"], limit: 5, worker: "", lease_ms: 60_000 })?
+        assert reply is .Claimed(got) && got.len() == 1 && got[0].lease.id == 2
+        assert changes.jobs[0] == Event { id, queue: "q", state: .Scheduled }
+        assert job(id)?.state == .Scheduled && next_wake()? == .Some(C + 1_000)
+        assert tick(C + 1_000)?.ready == ["q"]
+        assert take(C + 1_000, "q")?.lease.id == id
+    }
+}
+
+test "jobs behind many that came due too early are found by asking again" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(C, .Enqueue { jobs: [NewJob { queue: "q", priority: 5, start: .After { delay_ms: 1_000 } } for _i in 0..300] })?
+        let last = put(C, NewJob { queue: "q" })?
+        let _ = tick(C + 1_000)?
+        let ask = Op.Claim { queues: ["q"], limit: 300, worker: "", lease_ms: 60_000 }
+        let (first, changes) = run_noting(C + 1, ask.clone())?
+        assert first == Reply.Claimed { jobs: [] } && changes.ready == ["q"]
+        assert run(C + 1, ask.clone())? is .Claimed(got) && got.len() == 1 && got[0].lease.id == last
+        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 300, active: 1 }
+    }
+}
+
+test "at the end of core's clock nothing fires twice and nothing new starts" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(C, .PutSchedule { schedule: plan("s", .Every { ms: 1_000 }) })?
+        let lease = { let _ = put(C, NewJob { queue: "r" })?; take(MAX_TIME_MS - 30_000, "r")?.lease }
+        assert tick(MAX_TIME_MS)?.jobs.len() == 2
+        assert finish_one(MAX_TIME_MS, lease)? == .Some(.LeaseLost)
+        assert tick(MAX_TIME_MS)?.jobs.is_empty() && next_wake()? is .None
+        let end = MAX_TIME_MS - 100
+        assert is_invalid(run(end, .Claim { queues: ["q"], limit: 1, worker: "", lease_ms: 1_000 })?)
+        assert is_invalid(run(end, .Enqueue { jobs: [NewJob { queue: "q", start: .After { delay_ms: 101 } }] })?)
+        assert is_invalid(run(end, .Enqueue { jobs: [keyed(.Some(101))] })?)
+        assert run(end, .Enqueue { jobs: [NewJob { queue: "q", start: .After { delay_ms: 100 } }] })? is .Enqueued(_)
+    }
+}
+
+test "a running job can't ask for more time than core's clock has" {
+    provide { TestDb } {
+        migrate()?
+        let start = MAX_TIME_MS - 1_000
+        let id = put(start, NewJob { queue: "q" })?
+        let lease = { let .Claimed { jobs } = run(start, .Claim { queues: ["q"], limit: 1, worker: "", lease_ms: 1_000 })? else { fail sql.Error.Usage }; jobs[0].lease }
+        assert is_invalid(run(start, .Heartbeat { lease, lease_ms: 1_001, progress: .None })?)
+        assert is_invalid(run(start, .Wait { lease, signal: .None, timeout_ms: 1_001 })?)
+        assert is_invalid(run(start, .Fail { lease, error: "x", retry: .After { delay_ms: 1_001 } })?)
+        assert job(id)?.state == .Active
+        assert run(start, .Fail { lease, error: "x", retry: .Policy })? is .Moved(_)
+        assert job(id)?.run_at == MAX_TIME_MS
+    }
+}

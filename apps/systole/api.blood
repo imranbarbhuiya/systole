@@ -40,8 +40,8 @@ priv fn filter_by(pairs: Vec<(str,str)>) -> systole.core.JobFilter fails { std.j
                 if f.limit > systole.core.MAX_LIST { fail bad("limit from 1 to 200") }
             },
             "state" => {
-                if v == "scheduled" { f.scheduled = true; continue }
                 let state: systole.core.State = match v {
+                    "scheduled" => .Scheduled,
                     "ready" => .Ready,
                     "active" => .Active,
                     "waiting" => .Waiting,
@@ -58,14 +58,14 @@ priv fn filter_by(pairs: Vec<(str,str)>) -> systole.core.JobFilter fails { std.j
     f
 }
 
-priv fn read_api(route: u32, arg: str, pairs: Vec<(str,str)>, now: i64) -> Answer
+priv fn read_api(route: u32, arg: str, pairs: Vec<(str,str)>) -> Answer
     needs { sql.Db } fails { std.json.Bad, sql.Error }
 {
-    if route == JOBS { return Answer { body: jobs_json(systole.core.list_jobs(filter_by(pairs)?)?,now) } }
+    if route == JOBS { return Answer { body: jobs_json(systole.core.list_jobs(filter_by(pairs)?)?) } }
     if !pairs.is_empty() { fail bad("no query parameters") }
     if route == JOB {
         let j = systole.core.find_job(positive(arg)?)? ?? return missing()
-        return Answer { body: job_json(j,now) }
+        return Answer { body: job_json(j) }
     }
     if route == QUEUE {
         let q = systole.core.find_queue(named(arg.clone())?)? ?? return missing()
@@ -131,24 +131,7 @@ priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, h
     }
 }
 
-priv fn events(conn: http.ConnId, req: http.Request) -> http.Outcome needs { http.SseHub } fails { std.json.Bad } {
-    let query = params(req)?
-    let topics: Vec<str> = []
-    if query.is_empty() { topics.push("") }
-    for pair in query {
-        if query.len() > 1 || pair.0 != "queues" { fail bad("queues=a,b") }
-        for q in pair.1.split(",") { topics.push(named(q.clone())?) }
-    }
-    for q in topics {
-        if !http.SseHub.subscribe(conn,q) {
-            http.SseHub.unsubscribe_all(conn)
-            return .Reply(response(overloaded()))
-        }
-    }
-    .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000, write_timeout_ms: 30_000 } }
-}
-
-priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>): http.Exchange needs { http.SseHub } {
+priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, max_streams: u64): http.Exchange needs { http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register(mut b)? }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -157,11 +140,14 @@ priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, 
             !authorized(token,port,req.header("Host") ?? "",req.header("Origin"),req.header("Authorization") ?? "") {
             return .Reply(response(error(401,"unauthorized","Invalid credentials or origin")))
         }
+        if meta.route_id != EVENTS && meta.route_id != JOBS && !req.query().is_empty() {
+            return .Reply(response(invalid("Unexpected query parameters")))
+        }
         if req.head().content_length > limit(meta.route_id) { return .Reply(response(too_large())) }
         if meta.body_plan is .Worker {
             if is_read(meta.route_id,req.method()) {
-                if queries.in_flight() >= queries.max_in_flight() { return .Reply(response(overloaded())) }
-            } else if mutations.in_flight() >= mutations.max_in_flight() { return .Reply(response(overloaded())) }
+                if queries.in_flight() >= 64 { return .Reply(response(overloaded())) }
+            } else if mutations.in_flight() >= 512 { return .Reply(response(overloaded())) }
         }
         .Proceed
     }
@@ -170,7 +156,8 @@ priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, 
         if meta.route_id == HEALTH { return .Reply(response(Answer {})) }
         if meta.route_id == ROOT { return .Reply(dashboard()) }
         if meta.route_id == EVENTS {
-            return events(meta.conn_id,req) ?? http.Outcome.Reply(response(invalid("Invalid queues")))
+            if http.SseHub.subscriber_count("streams") >= max_streams { return .Reply(response(overloaded())) }
+            return events(meta.conn_id,req) ?? http.Outcome.Reply(response(invalid("Invalid event filters")))
         }
         .Reply(response(missing()))
     }

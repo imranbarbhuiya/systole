@@ -6,8 +6,6 @@ pub struct JobFilter {
     pub name: Option<str> = .None,
     /// `Ready` includes scheduled jobs.
     pub state: Option<State> = .None,
-    /// Only scheduled jobs, whatever `state` says.
-    pub scheduled: bool = false,
     /// Only jobs with a smaller id, for the next page.
     pub before: Option<i64> = .None,
     pub limit: i64 = 50,
@@ -25,6 +23,7 @@ priv struct JobRow {
     priv attempt: i64,
     priv max_attempts: i64,
     priv claim_no: i64,
+    priv parts: i64,
     priv worker: str,
     priv backoff: i64,
     priv backoff_base_ms: i64,
@@ -35,11 +34,13 @@ priv struct JobRow {
     priv started_at: Option<i64>,
     priv progress: i64,
     priv error: Option<str>,
+    /// The start of `error`, when only that was read.
+    priv error_head: Option<Vec<u8>>,
     priv result: Option<str>,
     priv payload: str,
 }
 
-priv const JOB: str = "id, queue, name, state, wake_at, priority, run_at, attempt, max_attempts, claim_no, worker, backoff, backoff_base_ms, backoff_max_ms, unique_key, schedule, created_at, started_at, progress"
+priv const JOB: str = "id, queue, name, state, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, unique_key, schedule, created_at, started_at, progress"
 
 priv fn job_of(move r: JobRow) -> Job fails { sql.Error } {
     let finished_at: Option<i64> = if is_finished(r.state) { r.wake_at } else { .None }
@@ -62,32 +63,59 @@ priv fn job_of(move r: JobRow) -> Job fails { sql.Error } {
         started_at: r.started_at,
         finished_at,
         progress: r.progress,
-        error: r.error,
+        error: if r.error_head is .Some(b) { .Some(first_chars(b, LIST_ERROR_CHARS)) } else { r.error },
         result: r.result,
         payload: r.payload,
     }
 }
 
 priv fn find_steps(id: i64) -> Vec<StepResult> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT key, result FROM steps WHERE job_id = $id ORDER BY at, key".query_as<StepResult>()?
+    sql"SELECT key, result FROM steps WHERE job_id = $id ORDER BY seq".query_as<StepResult>()?
 }
 
 priv fn find_signals(id: i64) -> Vec<Signal> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT name, payload FROM signals WHERE job_id = $id ORDER BY at, name".query_as<Signal>()?
+    sql"SELECT name, payload FROM signals WHERE job_id = $id ORDER BY seq".query_as<Signal>()?
 }
 
+/// Everything about one job, as it was at one moment.
 pub fn find_job(id: i64) -> Option<JobDetail> needs { sql.Db } fails { sql.Error } {
-    let found = sql"SELECT ${sql.frag(JOB)}, error, result, payload FROM jobs WHERE id = $id".query_opt<JobRow>()?
-    let .Some(row) = found else { return .None }
-    .Some(JobDetail {
-        job: job_of(move row)?,
-        attempts: sql"SELECT attempt, worker, started_at, ended_at, error FROM attempts WHERE job_id = $id ORDER BY claim_no".query_as<Attempt>()?,
-        steps: find_steps(id)?,
-        signals: find_signals(id)?,
-    })
+    // Four reads, because a transaction would hold up the writer. An attempt, step or signal never
+    // comes or goes without a change to `Version`, so if that held still the reads fit together.
+    for _try in 0..20 {
+        let found = sql"SELECT ${sql.frag(JOB)}, error, NULL AS error_head, result, payload FROM jobs WHERE id = $id".query_opt<JobRow>()?
+        let .Some(row) = found else { return .None }
+        let before = Version { state: row.state, claim_no: row.claim_no, parts: row.parts }
+        let detail = JobDetail {
+            job: job_of(move row)?,
+            attempts: sql"SELECT attempt, worker, started_at, ended_at, error FROM attempts WHERE job_id = $id ORDER BY claim_no".query_as<Attempt>()?,
+            steps: find_steps(id)?,
+            signals: find_signals(id)?,
+        }
+        let after = sql"SELECT state, claim_no, parts FROM jobs WHERE id = $id".query_opt<Version>()?
+        if after == .Some(before) { return .Some(detail) }
+    }
+    fail .Busy
 }
+
+@derive(sql.Row, Copy, Eq)
+priv struct Version { priv state: i64, priv claim_no: i64, priv parts: i64 }
 
 priv const LIST_ERROR_CHARS: i64 = 1_000
+
+/// The first `n` characters of UTF-8 text, given at least `4 * n` bytes of it or all of it. SQL's
+/// own `substr` stops text at a NUL.
+priv fn first_chars(bytes: Vec<u8>, n: i64) -> str {
+    let seen: i64 = 0
+    let end: u64 = 0
+    while end < bytes.len() {
+        if bytes[end] & 0xc0 != 0x80 {
+            if seen == n { break }
+            seen += 1
+        }
+        end += 1
+    }
+    std.text.from_utf8_lossy(bytes[0..end])
+}
 
 /// Newest first, at most 200. `payload` is always `""` and `result` `.None`, because they can be
 /// large: this never reads them. `error` is cut to 1,000 characters. Use `find_job` for all of it.
@@ -102,9 +130,9 @@ pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Err
             .Completed => [COMPLETED],
             .Failed => [FAILED],
             .Cancelled => [CANCELLED],
+            .Scheduled => [SCHEDULED],
         },
     }
-    if filter.scheduled { states = [SCHEDULED] }
     let picked = if states.is_empty() { sql.frag("") } else { sql.in_list(sql.frag("state"), states.view_of()) }
     let only = sql.where_all([
         sql.opt(filter.queue, { q => sql.eq(sql.frag("queue"), q) }),
@@ -112,7 +140,7 @@ pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Err
         sql.opt(filter.name, { n => sql.eq(sql.frag("name"), n) }),
         sql.opt(filter.before, { id => sql.lt(sql.frag("id"), id) }),
     ])
-    let rows = sql"SELECT ${sql.frag(JOB)}, substr(error, 1, $LIST_ERROR_CHARS) AS error, NULL AS result, '' AS payload FROM jobs $only ORDER BY id DESC LIMIT $limit".query_as<JobRow>()?
+    let rows = sql"SELECT ${sql.frag(JOB)}, NULL AS error, substr(CAST(error AS BLOB), 1, ${LIST_ERROR_CHARS * 4}) AS error_head, NULL AS result, '' AS payload FROM jobs $only ORDER BY id DESC LIMIT $limit".query_as<JobRow>()?
     let jobs: Vec<Job> = Vec.with_capacity(rows.len())
     for r in move rows { jobs.push(job_of(move r)?) }
     jobs
@@ -138,7 +166,8 @@ priv struct QueueRow {
 
 priv const QUEUE: str = "name, paused, max_active, rate_limit, rate_per_ms, push_url, push_secret, ready, active, waiting, completed, failed, cancelled, scheduled"
 
-priv fn queue_of(r: QueueRow) -> Queue {
+priv fn queue_of(r: QueueRow) -> Queue fails { sql.Error } {
+    check_queue(r.max_active, r.rate_limit, r.rate_per_ms, [r.ready, r.active, r.waiting, r.completed, r.failed, r.cancelled, r.scheduled])?
     let push: Option<Push> = .None
     if r.push_url is .Some(url) && r.push_secret is .Some(secret) { push = .Some(Push { url: url.clone(), secret: secret.clone() }) }
     Queue {
@@ -161,10 +190,16 @@ priv fn queue_of(r: QueueRow) -> Queue {
 pub fn find_queue(name: str) -> Option<Queue> needs { sql.Db } fails { sql.Error } {
     let found = sql"SELECT ${sql.frag(QUEUE)} FROM queues WHERE name = $name".query_opt<QueueRow>()?
     let .Some(r) = found else { return .None }
-    .Some(queue_of(r))
+    .Some(queue_of(r)?)
 }
 
 pub fn list_queues() -> Vec<Queue> needs { sql.Db } fails { sql.Error } {
     let rows = sql"SELECT ${sql.frag(QUEUE)} FROM queues ORDER BY name".query_as<QueueRow>()?
-    [queue_of(r) for r in rows]
+    [queue_of(r)? for r in rows]
+}
+
+/// The queues that the server delivers itself, without reading any other.
+pub fn push_queues() -> Vec<Queue> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT ${sql.frag(QUEUE)} FROM queues WHERE push_url > ''".query_as<QueueRow>()?
+    [queue_of(r)? for r in rows]
 }

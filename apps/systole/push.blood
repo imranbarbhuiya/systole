@@ -32,56 +32,143 @@ priv fn push_result(lease: systole.core.Lease, res: http.ClientResponse) -> syst
     .Fail { lease, error: "HTTP ${res.status}", retry }
 }
 
+priv fn send_hook(req: http.ClientRequest) -> http.ClientResponse
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { http.ClientError }
+{
+    provide { http.DnsLookup, SafeLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
+        http.Client.execute(req)?
+    }
+}
+
 priv fn deliver(ch: std.sync.Channel<Request>, push: systole.core.Push, j: systole.core.Claimed)
-    needs { http.Client, std.sys.Clock }
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     let failed = systole.core.Op.Fail { lease: j.lease, error: "Webhook delivery failed", retry: .Policy }
     let request: Option<http.ClientRequest> = try push_request(push,j,now_ms())
     let op = match request {
         .None => move failed,
-        .Some(req) => match (try http.Client.execute(req)) {
+        .Some(req) => match (try send_hook(req)) {
             .Ok(res) => push_result(j.lease,res),
             .Err(_) => move failed,
         },
     }
     // If shutdown or a full channel prevents the acknowledgement, the lease will expire.
+    if std.tasks.scope_cancelled() { return }
     if (try submit(ch,move op)).is_err() { return }
 }
 
-priv fn push_loop(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: http.ServerHandle, tls: bool)
-    needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots }
+priv const MAX_DELIVERIES: u64 = 8
+priv const PER_QUEUE: u64 = 2
+
+priv struct Delivery { push: systole.core.Push, job: systole.core.Claimed }
+
+priv fn courier(work: std.sync.Channel<Delivery>, done: std.sync.Channel<str>, wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>)
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
-    provide { http.DnsLookup, SafeLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
-        let scan = true
-        let configured = false
-        while !handle.is_stopping() && !ch.is_closed() {
-            // A queue patch invalidates the configuration even when no push queues
-            // existed before. Check periodically in case a bounded hint was dropped.
-            if !scan {
-                match wake.recv_timeout(15_000_000_000) {
-                    .Err(.Closed) => return,
-                    .Ok(changed) => if !changed && !configured { continue },
-                    .Err(.Timeout) => (),
-                }
+    while !std.tasks.scope_cancelled() {
+        let item = work.recv() ?? break
+        if work.is_closed() { break }
+        deliver(ch,item.push,item.job)
+        let _ = done.try_send(item.job.queue.clone())
+        let _ = wake.try_send(false)
+    }
+}
+
+// Only the scheduler updates the active list. Work plus completed messages
+// can never exceed the number of slots, even with a slow or stuck endpoint.
+priv fn schedule_push(work: std.sync.Channel<Delivery>, done: std.sync.Channel<str>,
+                      wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: http.ServerHandle, tls: bool)
+    needs { sql.Db }
+{
+    let active: Vec<str> = []
+    let configured = false
+    let cursor: u64 = 0
+    let first = true
+    while !handle.is_stopping() && !ch.is_closed() {
+        let refresh = first
+        first = false
+        if !refresh {
+            match wake.recv_timeout(15_000_000_000) {
+                .Err(.Closed) => return,
+                .Ok(changed) => refresh = changed,
+                .Err(.Timeout) => refresh = true,
             }
-            scan = false
-            let queues = systole.core.list_queues() ?? continue
-            configured = false
-            for q in queues {
-                if handle.is_stopping() || ch.is_closed() { return }
-                let .Some(push) = q.push else { continue }
-                configured = true
-                if q.paused || q.counts.ready == 0 { continue }
-                if !valid_push(push,tls) { continue }
-                let op = systole.core.Op.Claim { queues: [q.name.clone()], limit: 1, worker: "systole-push", lease_ms: 30_000 }
-                let reply = submit(ch,move op) ?? continue
-                if reply is .Claimed(jobs) {
-                    for j in jobs {
-                        scan = true
-                        deliver(ch,push,j)
-                    }
-                }
+            for _ in 0..512 {
+                let .Ok(changed) = wake.try_recv() else { break }
+                if changed { refresh = true }
             }
+        }
+        while done.try_recv() is .Ok(name) {
+            if (try active.index_of(name)) is .Ok(i) { let _ = active.try_remove(i) }
+        }
+        if active.len() == MAX_DELIVERIES || (!refresh && !configured) { continue }
+        let queues = systole.core.push_queues() ?? continue
+        configured = !queues.is_empty()
+        for _ in 0..queues.len() {
+            if handle.is_stopping() || ch.is_closed() { return }
+            if active.len() == MAX_DELIVERIES { break }
+            if cursor >= queues.len() { cursor = 0 }
+            let q = queues.get_view(cursor) ?? break
+            cursor += 1
+            let .Some(push) = q.push else { continue }
+            if q.paused || q.counts.ready == 0 || !valid_push(push,tls) { continue }
+            let free = PER_QUEUE
+            for name in active { if name == q.name && free > 0 { free -= 1 } }
+            if free == 0 { continue }
+            let limit = std.num.min(free, MAX_DELIVERIES - active.len()).to_i64()
+            let op = systole.core.Op.Claim { queues: [q.name.clone()], limit, worker: "systole-push", lease_ms: 30_000 }
+            let reply = submit(ch,move op) ?? continue
+            let .Claimed(jobs) = move reply else { continue }
+            while !jobs.is_empty() {
+                let job = jobs.pop() ?? break
+                let target = systole.core.Push { url: push.url.clone(), secret: push.secret.clone() }
+                if work.try_send(Delivery { push: target, job }).is_err() { return }
+                active.push(q.name.clone())
+            }
+        }
+    }
+}
+
+priv fn push_loop(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: http.ServerHandle, tls: bool, scheduler_done: std.sync.WaitFlag)
+    needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    let work = std.sync.Channel.new<Delivery>(MAX_DELIVERIES)
+    defer work.release()
+    let done = std.sync.Channel.new<str>(MAX_DELIVERIES)
+    defer done.release()
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        for _ in 0..MAX_DELIVERIES {
+            let task = fork { courier(work,done,wake,ch) }
+            workers.push_linear(move task)
+        }
+        schedule_push(work,done,wake,ch,handle,tls)
+        // ClientFetch observes native task cancellation in socket waits.
+        // Cancel only this nested scope. The writer still drains normally.
+        work.close()
+        std.tasks.scope_token().cancel()
+        scheduler_done.notify_all()
+        for task in move workers { task.join_ok() }
+    }
+}
+
+priv layer NoDial: std.sys.Net needs { std.sys.Net } {
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    ..
+}
+
+test "the delivery transport rejects mixed DNS answers before dialing" {
+    provide { std.sys.Dns.Memory, std.sys.Net.Live, NoDial, std.sys.Poll.Live,
+              std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+        std.sys.DnsTable.set("hook.test", ["127.0.0.1","169.254.169.254"])
+        let req = http.ClientRequest.post("http://hook.test/")
+        let result = try send_hook(req)
+        match result {
+            .Err(.Request { kind: .Connect { detail }, .. }) => { assert detail.contains("private address") },
+            _ => { assert false },
         }
     }
 }

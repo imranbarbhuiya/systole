@@ -18,9 +18,16 @@ priv fn is_read(route: u32, method: http.Method) -> bool {
 }
 
 priv fn admit(queue: http.OffloadQueue<http.Outcome>, ch: std.sync.Channel<Work>,
-              conn: http.ConnId, route: u32, move req: http.Request) -> Result<(), (http.Overloaded,http.Request)>
+              handle: http.ServerHandle, cap: u64, conn: http.ConnId, route: u32, move req: http.Request) -> Result<(), (http.Overloaded,http.Request)>
 {
     let job = queue.try_submit(conn) catch { err => return .Err((err, move req)) }
+    // Headers can pass the gate together before any of the bodies arrive.
+    // Keep one completion slot per connection to answer that race with JSON.
+    if queue.in_flight() > cap {
+        let _ = job.complete(.Reply(response(overloaded())))
+        handle.wake()
+        return .Ok(())
+    }
     match ch.try_send(Work { route, req, job }) {
         .Ok(_) => .Ok(()),
         .Err(err) => {
@@ -28,15 +35,16 @@ priv fn admit(queue: http.OffloadQueue<http.Outcome>, ch: std.sync.Channel<Work>
                 .Full(x) => move x,
                 .Closed(x) => move x,
             }
-            let Work { job: ticket, req: back, .. } = move work
-            ticket.cancel()
-            .Err((http.Overloaded { in_flight: queue.in_flight(), max_in_flight: queue.max_in_flight(), retry_after_secs: .None }, move back))
+            let Work { job: ticket, .. } = move work
+            let _ = ticket.complete(.Reply(response(overloaded())))
+            handle.wake()
+            .Ok(())
         },
     }
 }
 
 priv layer Lane(reads: std.sync.Channel<Work>, writes: std.sync.Channel<Work>,
-                queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>): http.WorkerLane {
+                queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, handle: http.ServerHandle): http.WorkerLane {
     let owner: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     fn is_active() -> bool { true }
     fn is_closed() -> bool { mutations.is_closed() }
@@ -66,9 +74,9 @@ priv layer Lane(reads: std.sync.Channel<Work>, writes: std.sync.Channel<Work>,
             return .Err((http.Overloaded { in_flight: 0, max_in_flight: 0, retry_after_secs: .None },move req))
         }
         if is_read(meta.route_id,req.method()) {
-            return admit(queries,reads,conn,meta.route_id,move req)
+            return admit(queries,reads,handle,64,conn,meta.route_id,move req)
         }
-        admit(mutations,writes,conn,meta.route_id,move req)
+        admit(mutations,writes,handle,512,conn,meta.route_id,move req)
     }
 
     fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {

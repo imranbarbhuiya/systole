@@ -78,7 +78,7 @@ export async function startFakeServer(token: string): Promise<FakeServer> {
   const jobs = new Map<number, Job>();
   const queues = new Map<string, { paused: boolean; max_active: number; rate_limit: Json; push: Json }>();
   const schedules = new Map<string, Body>();
-  const streams = new Map<ServerResponse, Set<string>>();
+  const streams = new Map<ServerResponse, { queues?: Set<string>; jobs: boolean }>();
   let lastId = 0;
 
   const queueOf = (name: string) => {
@@ -87,12 +87,17 @@ export async function startFakeServer(token: string): Promise<FakeServer> {
     return queue;
   };
   const emit = (queue: string, event: string, data: Body) => {
-    for (const [stream, wanted] of streams) if (wanted.has(queue)) stream.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    for (const [stream, wanted] of streams) {
+      if (wanted.queues && !wanted.queues.has(queue)) continue;
+      if (event === "job" && !wanted.jobs) continue;
+      stream.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    }
   };
   const stateOf = (job: Job) => (job.state === "ready" && job.runAt > Date.now() ? "scheduled" : job.state);
   const move = (job: Job, state: State) => {
     job.state = state;
     if (state === "completed" || state === "failed" || state === "cancelled") job.finishedAt = Date.now();
+    if (state === "cancelled") emit(job.queue, "cancelled", { id: String(job.id), queue: job.queue });
     emit(job.queue, "job", { id: String(job.id), queue: job.queue, state: stateOf(job) });
     if (state !== "active" && [...jobs.values()].some((other) => claimable(other, job.queue))) emit(job.queue, "ready", { queue: job.queue });
   };
@@ -376,7 +381,11 @@ export async function startFakeServer(token: string): Promise<FakeServer> {
       if (url.pathname === "/v1/events") {
         response.writeHead(200, { "content-type": "text/event-stream" });
         response.write(": hello\n\n");
-        streams.set(response, new Set((url.searchParams.get("queues") ?? "").split(",")));
+        const only = url.searchParams.get("queues");
+        streams.set(response, {
+          ...(only && { queues: new Set(only.split(",")) }),
+          jobs: url.searchParams.get("jobs") === "true",
+        });
         response.on("close", () => streams.delete(response));
         return;
       }

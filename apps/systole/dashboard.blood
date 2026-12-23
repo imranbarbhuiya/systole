@@ -431,7 +431,7 @@ async function listen() {
 	if (live.state !== 'down') conn('connecting');
 	try {
 		const used = token;
-		const res = await fetch('/v1/events', { signal: ctl.signal, cache: 'no-store', headers: { Accept: 'text/event-stream', ...(used && { Authorization: 'Bearer ' + used }) } });
+		const res = await fetch('/v1/events?jobs=true', { signal: ctl.signal, cache: 'no-store', headers: { Accept: 'text/event-stream', ...(used && { Authorization: 'Bearer ' + used }) } });
 		if (res.status === 401) {
 			if (used === token) await needToken().catch(() => {});
 			return declined ? undefined : listen();
@@ -1107,6 +1107,6 @@ listen();
 </html>
 "##)
         .with_content_type("text/html; charset=utf-8")
-        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-GmOVDjogvp2WoEUyG1nVtjdb0rR1pNrxsyj/USZJ1ys='; style-src 'sha256-2+BmHh7Sm8SOVz8Mh7f4p4E/wNW8nMqxQ7DDuQ5DEdU='"#)
+        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-52+osfLKOxfF5hjTXIyQ/ON0rj0McePSWDSFABstoOg='; style-src 'sha256-2+BmHh7Sm8SOVz8Mh7f4p4E/wNW8nMqxQ7DDuQ5DEdU='"#)
         .with_header("X-Content-Type-Options", "nosniff")
 }

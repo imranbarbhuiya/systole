@@ -1,0 +1,61 @@
+namespace systole.app
+
+priv layer FailCommit: sql.Db needs { sql.Db } {
+    fn commit(_id: u64) fails { sql.Error } { fail sql.Error.Transaction }
+    ..
+}
+
+priv fn pending(id: i64, answer: std.sync.Channel<systole.core.Reply>) -> Request {
+    Request { op: .Cancel(id), answer: answer.sink() }
+}
+
+priv fn add_pending(ch: std.sync.Channel<Request>, move item: Request) {
+    match ch.try_send(move item) {
+        .Ok(_) => (),
+        .Err(err) => {
+            match move err {
+                .Full(x) => reject(move x),
+                .Closed(x) => reject(move x),
+            }
+            assert false
+        },
+    }
+}
+
+test "a group answers both requests, even when refused" {
+    provide { std.sys.Host, sql.sqlite.Memory, SystemZones, http.SseHub.None } {
+        systole.core.migrate()?
+        let ch = std.sync.Channel.new<Request>(2)
+        defer { ch.close_drain { move x => reject(move x) } }
+        let a = std.sync.Channel.new<systole.core.Reply>(1)
+        defer a.release()
+        let b = std.sync.Channel.new<systole.core.Reply>(1)
+        defer b.release()
+        add_pending(ch, pending(2, b))
+        commit_group(ch, pending(1, a), 123)?
+        assert a.try_recv() is .Ok(.Refused(.NotFound))
+        assert b.try_recv() is .Ok(.Refused(.NotFound))
+    }
+}
+
+test "a failed commit withholds every reply and closes admission" {
+    provide { std.sys.Host, sql.sqlite.Memory, SystemZones, http.SseHub.None } {
+        systole.core.migrate()?
+        let ch = std.sync.Channel.new<Request>(1)
+        defer { ch.close_drain { move x => reject(move x) } }
+        let a = std.sync.Channel.new<systole.core.Reply>(1)
+        defer a.release()
+        let b = std.sync.Channel.new<systole.core.Reply>(1)
+        defer b.release()
+        add_pending(ch, pending(2, b))
+        assert (try submit(ch, .Cancel(3))) is .Err(.Overloaded)
+        provide { FailCommit } {
+            assert (try commit_group(ch, pending(1, a), 123)) is .Err(.Transaction)
+        }
+        assert a.try_recv() is .Err(.Closed)
+        assert b.try_recv() is .Err(.Closed)
+        add_pending(ch, pending(4, a))
+        stop_writer(ch)
+        assert (try submit(ch, .Cancel(5))) is .Err(.CommitUnknown)
+    }
+}

@@ -1,0 +1,190 @@
+namespace systole.app
+
+priv layer SystemZones: systole.core.Zones needs { std.sys.Fs } {
+    fn load(name: str) -> Option<time.TimeZone> { (try time.load_system(name)).ok() }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+priv fn durable() needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    if sql.sqlite.Sqlite.pragma_i64("synchronous")? != 2 { fail sql.Error.Usage }
+    if std.os.target() is .MacOs {
+        sql.sqlite.Sqlite.pragma_exec("fullfsync = ON")?
+        if sql.sqlite.Sqlite.pragma_i64("fullfsync")? != 1 { fail sql.Error.Usage }
+    }
+}
+
+priv struct Request {
+    op: systole.core.Op,
+    answer: std.sync.Sink<systole.core.Reply>,
+}
+
+priv enum WriteError { Overloaded, CommitUnknown }
+
+priv fn submit(ch: std.sync.Channel<Request>, move op: systole.core.Op) -> systole.core.Reply fails { WriteError } {
+    let result = std.sync.Channel.new<systole.core.Reply>(1)
+    defer result.release()
+    match ch.try_send(Request { op, answer: result.sink() }) {
+        .Ok(_) => result.recv() catch { std.sync.ChannelClosed {} => fail .CommitUnknown },
+        .Err(err) => {
+            match move err {
+                .Full(item) => {
+                    reject(move item)
+                    fail .Overloaded
+                },
+                .Closed(item) => {
+                    reject(move item)
+                    fail .CommitUnknown
+                },
+            }
+        },
+    }
+}
+
+priv fn reject(move req: Request) {
+    let Request { op: _, answer } = move req
+    answer.close()
+    answer.release()
+}
+
+priv fn stop_writer(ch: std.sync.Channel<Request>) {
+    ch.close()
+    while true {
+        match ch.try_recv() {
+            .Ok(item) => reject(move item),
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn state_name(state: systole.core.State) -> str {
+    match state {
+        .Ready => "ready",
+        .Active => "active",
+        .Waiting => "waiting",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn publish(events: systole.core.Changes) needs { http.SseHub } {
+    for e in events.jobs {
+        let q = std.json.encode(e.queue)
+        let data = "{\"id\":\"${e.id}\",\"queue\":$q,\"state\":\"${state_name(e.state)}\"}"
+        let job = http.SseFrame { event: "job", data }
+        let _ = http.SseHub.publish("", job)
+        let _ = http.SseHub.publish(e.queue, job)
+    }
+    for queue in events.ready {
+        let q = std.json.encode(queue)
+        let ready = http.SseFrame { event: "ready", data: "{\"queue\":$q}" }
+        let _ = http.SseHub.publish("", ready)
+        let _ = http.SseHub.publish(queue, ready)
+    }
+}
+
+// Keep every return channel outside the transaction so a failure can wake the whole group.
+priv fn commit_group(ch: std.sync.Channel<Request>, move first: Request, now: i64)
+    needs { sql.Db, systole.core.Zones, http.SseHub } fails { sql.Error }
+{
+    let answers = Vec.new_linear<std.sync.Sink<systole.core.Reply>>()
+    let ops: Vec<systole.core.Op> = []
+    let Request { op, answer } = move first
+    answers.push_linear(move answer)
+    ops.push(move op)
+    while ops.len() < 512 {
+        match ch.try_recv() {
+            .Err(_) => break,
+            .Ok(item) => {
+                let Request { op: next, answer: sink } = move item
+                answers.push_linear(move sink)
+                ops.push(move next)
+            },
+        }
+    }
+    let replies: Vec<systole.core.Reply> = []
+    ops.reverse()
+    let result = try sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let group = systole.core.Group.new(now)
+            while !ops.is_empty() {
+                let op = ops.pop() ?? break
+                replies.push(group.apply(move op)?)
+            }
+            group.finish()?
+        }
+    }
+    if result is .Err(e) {
+        for sink in move answers {
+            sink.close()
+            sink.release()
+        }
+        fail e
+    }
+    replies.reverse()
+    for sink in move answers {
+        match move (try replies.pop()) {
+            .Ok(reply) => { let _ = sink.send(move reply) },
+            .Err(_) => sink.close(),
+        }
+        sink.release()
+    }
+    if result is .Ok(events) { publish(events) }
+}
+
+priv fn tick(now: i64, keep: systole.core.Retention) -> bool
+    needs { sql.Db, systole.core.Zones, http.SseHub } fails { sql.Error }
+{
+    let (again, events) = sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let group = systole.core.Group.new(now)
+            let more = group.tick(keep)?
+            (more, group.finish()?)
+        }
+    }?
+    publish(events)
+    again
+}
+
+priv fn write_loop(ch: std.sync.Channel<Request>, keep: systole.core.Retention, handle: http.ServerHandle)
+    needs { sql.Db, systole.core.Zones, http.SseHub, std.sys.Clock } fails { sql.Error }
+{
+    let deadline = now_ms()
+    while !ch.is_closed() {
+        let now = now_ms()
+        if now >= deadline {
+            let more = tick(now, keep)?
+            deadline = if more { now } else { now.checked_add(1000) ?? std.i64.MAX }
+            handle.wake()
+        }
+        let wake = std.num.min(deadline, systole.core.next_wake()? ?? deadline)
+        let delay = std.num.clamp(wake.checked_sub(now_ms()) ?? 0, 0, 1000)
+        match move ch.recv_timeout(delay.to_u64() * 1_000_000) {
+            .Ok(first) => {
+                commit_group(ch, move first, now_ms())?
+                handle.wake()
+                deadline = std.num.min(wake, deadline)
+            },
+            .Err(.Timeout) => deadline = now_ms(),
+            .Err(.Closed) => break,
+        }
+    }
+}
+
+priv fn writer(ch: std.sync.Channel<Request>, keep: systole.core.Retention, handle: http.ServerHandle) -> bool
+    needs { sql.Db, systole.core.Zones, http.SseHub, std.sys.Clock, std.sys.Stdio }
+{
+    match (try write_loop(ch, keep, handle)) {
+        .Ok(_) => true,
+        .Err(e) => {
+            stop_writer(ch)
+            std.sys.Stdio.eprintln("writer stopped, commit unknown ($e)")
+            handle.shutdown()
+            false
+        },
+    }
+}

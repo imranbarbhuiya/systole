@@ -1,0 +1,121 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+    branches: [release-try]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-26, name: macos-arm64 }
+          - { os: ubuntu-24.04, name: linux-amd64, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, name: linux-arm64, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      # Runs on older processors too.
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-blood
+      - if: matrix.target
+        run: sudo apt-get update -qq && sudo apt-get install -yqq musl-dev
+      - run: mkdir -p dist/${{ matrix.name }} && blood build systole.app.main ${{ matrix.target && format('--target {0}', matrix.target) }} -o dist/${{ matrix.name }}/systole
+      - if: runner.os == 'macOS'
+        run: vtool -show-build dist/${{ matrix.name }}/systole | grep 'minos 15.0'
+      - run: file dist/*/systole && ls -l dist/*/systole && dist/${{ matrix.name }}/systole version
+      - if: github.ref_type == 'tag'
+        run: test "$(dist/${{ matrix.name }}/systole version)" = "systole ${GITHUB_REF_NAME#v}"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: node apps/systole/tests/http.mjs dist/${{ matrix.name }}/systole
+      - if: matrix.target
+        name: Start on old and small distributions
+        run: |
+          for image in debian:11-slim alpine:3.24; do
+            docker run --rm -v "$PWD/dist/${{ matrix.name }}:/s:ro" "$image" /s/systole version
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    # A trial run checks the image even when no Mac is free.
+    if: ${{ !cancelled() && (github.ref_type != 'tag' || needs.build.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Pack
+        run: |
+          mkdir out
+          for dir in dist/*/; do
+            name=$(basename "$dir")
+            chmod 755 "$dir/systole"
+            cp LICENSE "$dir"
+            tar -C "$dir" -czf "out/systole-$name.tar.gz" systole LICENSE
+          done
+          (cd sdk/typescript && npm ci --ignore-scripts && npm pack --pack-destination ../../out)
+          mv out/systole-[0-9]*.tgz out/systole-typescript.tgz
+          cd out && sha256sum *.tar.gz *.tgz | tee SHA256SUMS && ls -l
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Check the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: systole:check
+      - run: |
+          docker images systole:check
+          ! docker run --rm systole:check || { echo "started without a token"; exit 1; }
+          docker run -d --name check -e SYSTOLE_TOKEN=check -p 127.0.0.1::7717 systole:check
+          url=http://$(docker port check 7717)
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$url/healthz"
+          curl -fsS -X PUT -H 'Authorization: Bearer check' -H 'Content-Type: application/json' "$url/v1/schedules/zone" \
+            -d '{"cron":"0 9 * * *","timezone":"Asia/Kolkata","job":{"queue":"zone"}}'
+          docker stop check && test "$(docker inspect -f '{{.State.ExitCode}}' check)" = 0
+      - if: github.ref_type == 'tag'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: github.ref_type == 'tag'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=MIT
+      - if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*gz
+      - if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --generate-notes --title "Systole ${GITHUB_REF_NAME#v}"

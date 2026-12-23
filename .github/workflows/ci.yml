@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main, core, server, sdk, dashboard]
+    branches: [main, server]
   pull_request:
 permissions:
   contents: read

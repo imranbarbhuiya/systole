@@ -1,0 +1,17 @@
+# Expects dist/linux-amd64/systole and dist/linux-arm64/systole, which the release workflow builds.
+FROM alpine:3.24 AS files
+RUN apk add --no-cache tzdata && mkdir /data
+ARG TARGETARCH
+COPY dist/linux-${TARGETARCH}/systole /systole
+RUN chmod 755 /systole
+
+FROM scratch
+COPY --from=files /usr/share/zoneinfo /usr/share/zoneinfo
+COPY --from=files --chown=65532:65532 /data /data
+COPY --from=files /systole /systole
+USER 65532:65532
+VOLUME /data
+EXPOSE 7717
+# Listening beyond localhost needs SYSTOLE_TOKEN, or the server refuses to start.
+ENTRYPOINT ["/systole"]
+CMD ["serve", "--addr", "0.0.0.0:7717", "--data", "/data/systole.db"]

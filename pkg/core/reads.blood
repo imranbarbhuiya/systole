@@ -4,7 +4,10 @@ namespace systole.core
 pub struct JobFilter {
     pub queue: Option<str> = .None,
     pub name: Option<str> = .None,
+    /// `Ready` includes scheduled jobs.
     pub state: Option<State> = .None,
+    /// Only scheduled jobs, whatever `state` says.
+    pub scheduled: bool = false,
     /// Only jobs with a smaller id, for the next page.
     pub before: Option<i64> = .None,
     pub limit: i64 = 50,
@@ -36,7 +39,7 @@ priv struct JobRow {
     priv payload: str,
 }
 
-priv const JOB: str = "id, queue, name, state, wake_at, priority, run_at, attempt, max_attempts, claim_no, worker, backoff, backoff_base_ms, backoff_max_ms, unique_key, schedule, created_at, started_at, progress, error"
+priv const JOB: str = "id, queue, name, state, wake_at, priority, run_at, attempt, max_attempts, claim_no, worker, backoff, backoff_base_ms, backoff_max_ms, unique_key, schedule, created_at, started_at, progress"
 
 priv fn job_of(move r: JobRow) -> Job fails { sql.Error } {
     let finished_at: Option<i64> = if is_finished(r.state) { r.wake_at } else { .None }
@@ -74,7 +77,7 @@ priv fn find_signals(id: i64) -> Vec<Signal> needs { sql.Db } fails { sql.Error 
 }
 
 pub fn find_job(id: i64) -> Option<JobDetail> needs { sql.Db } fails { sql.Error } {
-    let found = sql"SELECT ${sql.frag(JOB)}, result, payload FROM jobs WHERE id = $id".query_opt<JobRow>()?
+    let found = sql"SELECT ${sql.frag(JOB)}, error, result, payload FROM jobs WHERE id = $id".query_opt<JobRow>()?
     let .Some(row) = found else { return .None }
     .Some(JobDetail {
         job: job_of(move row)?,
@@ -84,8 +87,10 @@ pub fn find_job(id: i64) -> Option<JobDetail> needs { sql.Db } fails { sql.Error
     })
 }
 
+priv const LIST_ERROR_CHARS: i64 = 1_000
+
 /// Newest first, at most 200. `payload` is always `""` and `result` `.None`, because they can be
-/// large: this never reads them. Use `find_job` for those.
+/// large: this never reads them. `error` is cut to 1,000 characters. Use `find_job` for all of it.
 pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
     let limit = std.num.clamp(filter.limit, 1, MAX_LIST)
     let states: Vec<i64> = match filter.state {
@@ -99,6 +104,7 @@ pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Err
             .Cancelled => [CANCELLED],
         },
     }
+    if filter.scheduled { states = [SCHEDULED] }
     let picked = if states.is_empty() { sql.frag("") } else { sql.in_list(sql.frag("state"), states.view_of()) }
     let only = sql.where_all([
         sql.opt(filter.queue, { q => sql.eq(sql.frag("queue"), q) }),
@@ -106,7 +112,7 @@ pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Err
         sql.opt(filter.name, { n => sql.eq(sql.frag("name"), n) }),
         sql.opt(filter.before, { id => sql.lt(sql.frag("id"), id) }),
     ])
-    let rows = sql"SELECT ${sql.frag(JOB)}, NULL AS result, '' AS payload FROM jobs $only ORDER BY id DESC LIMIT $limit".query_as<JobRow>()?
+    let rows = sql"SELECT ${sql.frag(JOB)}, substr(error, 1, $LIST_ERROR_CHARS) AS error, NULL AS result, '' AS payload FROM jobs $only ORDER BY id DESC LIMIT $limit".query_as<JobRow>()?
     let jobs: Vec<Job> = Vec.with_capacity(rows.len())
     for r in move rows { jobs.push(job_of(move r)?) }
     jobs

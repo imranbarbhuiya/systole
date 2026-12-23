@@ -498,6 +498,9 @@ test "random ops agree with the model" (seed: u64) {
             }
             let changes = Group.finish(move g)?
             check_all(m)?
+            // The server asks right after `finish`, so what is due may still be waiting for a tick.
+            let wake = next_wake()?
+            assert wake == m_next_wake(m, now) || (wake is .Some(at) && at <= now)
             for i in 0..names.len() {
                 let told = changes.ready.contains(names[i])
                 let room = m_room(m, names[i], now)

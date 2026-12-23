@@ -1,6 +1,6 @@
 {
   "official": {"runs": 5, "jobs": 5000, "warm": 500, "latency": 2000, "disk": 100000, "crashAfter": 1000},
-  "quick": {"runs": 1, "jobs": 200, "warm": 100, "latency": 200, "disk": 500, "crashAfter": 50},
+  "quick": {"runs": 1, "jobs": 2000, "warm": 500, "latency": 1000, "disk": 500, "crashAfter": 50},
   "concurrency": [1,16,64],
   "batch": 100,
   "rate": 200,

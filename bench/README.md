@@ -2,7 +2,7 @@
 
 Run **Queue benchmarks** manually in Actions for the five-round comparison on a single `ubuntu-24.04` runner. Download `queue-results` for host and version metadata, the random seed, arguments, one JSON file per system per round, raw pickup samples in microseconds, memory samples in KiB, crash IDs and seven Markdown tables. The job summary contains the same tables. Manual dispatch requires the workflow on the default branch.
 
-A push touching `bench/**` on the `bench` branch runs one quick validation round. It uses only 200 measured enqueues per case and 500 finished jobs for disk. **Do not use it to rank systems.** It catches integration errors, including version and protocol mismatches.
+A push touching `bench/**` on the `bench` branch runs one quick validation round. It uses 2,000 measured enqueues per case and 500 finished jobs for disk. **Do not use it to rank systems.** It catches integration errors, including version and protocol mismatches.
 
 ## Reproduce
 
@@ -31,7 +31,7 @@ All workload knobs, store images, durability modes and worker overrides are in [
 | River 0.51.3, Postgres 19.0 | Insert and [InsertManyFast](https://riverqueue.com/docs/batch-insert) via COPY | MaxWorkers, completion subscription, 1 ms cooldown for both insert notifications and fetches. The default 100 ms cooldown caps each at ten per second. |
 | Faktory 1.10.0 including its Redis | Bundled Go client Push and PushBulk | One connection per lane, Fetch and Ack |
 | beanstalkd 1.13, go-beanstalk 0.2.0 | Put, single only | One connection per lane, Reserve and Delete |
-| Systole, provisional build | HTTP JSON single and batch | SSE ready events with 15 s fallback, claim up to concurrency and check every batch completion |
+| Systole, provisional build | HTTP JSON single and batch over `node:http` with one kept-alive connection per lane | SSE ready events with 15 s fallback, claim up to concurrency and check every batch completion |
 
 Actions builds the ref in `tools.systole.ref` using Blood 0.0.20 and records its resolved commit in `host.json`. Use that SHA to reproduce a particular run. For local tests, first build the Linux binary for the Docker architecture with `blood build systole.app.main -o systole` at that revision and place it at `bench/systole`. To exercise only the HTTP adapter use `python3 run.py --out out/http systole`.
 
@@ -45,7 +45,7 @@ Actions builds the ref in `tools.systole.ref` using Blood 0.0.20 and records its
 6. **Size.** Sum compressed registry layer sizes for the runner architecture, and report Docker image inspect Size for installed images. Count the whole Redis or Postgres image even if already present. Faktory includes Redis. For standalone programs measure gzip and raw executable bytes, excluding the harness container. Excludes application runtimes, client libraries, shared-layer savings and data volumes. Images include a base OS so the two packaging formats differ.
 7. **Crash.** On a fresh store with no consumers, trigger Docker SIGKILL during a continuous sequence of single enqueues after 1,000 confirmations. Kill the entire container including any embedded store, record all further positive responses through disconnect, restart the same container, drain, and compare IDs. An unacknowledged in-flight job may survive. **SIGKILL leaves the OS page cache intact and does not simulate power loss.** Timing relative to periodic snapshots matters. Zero missing jobs cannot establish a durability guarantee.
 
-Values are medians of per-run metrics with minimum and maximum. Hosted CPU, disk, caching and scheduling vary. Compare within one artifact. The JSON body carries an integer ID, microsecond timestamp and fixed padding for about 200 bytes. Client envelopes differ. Redis RESP, Postgres wire protocol, Faktory and beanstalkd commands, and HTTP JSON have different costs.
+Values are medians of per-run metrics with minimum and maximum. Hosted CPU, disk, caching and scheduling vary. Compare within one artifact. The JSON body carries an integer ID, microsecond timestamp and fixed padding for about 200 bytes. Client envelopes differ. Systole's TypeScript client uses `fetch`, which costs a Node process more CPU per request than the `node:http` used here, so an application on one busy Node process will see lower numbers. Redis RESP, Postgres wire protocol, Faktory and beanstalkd commands, and HTTP JSON have different costs.
 
 [Redis snapshots and AOF](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/), [Postgres synchronous commits](https://www.postgresql.org/docs/current/runtime-config-wal.html), [Faktory's Redis configuration](https://github.com/contribsys/faktory/blob/v1.10.0/storage/redis.go), [beanstalkd binlog sync](https://github.com/beanstalkd/beanstalkd/blob/v1.13/doc/beanstalkd.ronn) and SQLite FULL have different persistence boundaries. Postgres-backed queues can share transactions with application data. BullMQ supports [parent-child flows](https://docs.bullmq.io/guide/flows). Systole lacks these integrations. The no-op workload assigns no value to them, retention, scheduling or operational features.
 

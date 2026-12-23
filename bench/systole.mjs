@@ -1,31 +1,40 @@
 import assert from 'node:assert/strict'
+import http from 'node:http'
 import { createInterface } from 'node:readline'
+import { json } from 'node:stream/consumers'
 
+// node:http, because Node's fetch spends about three times the CPU per request and would be measured
+// instead of the server.
 export async function systole({ port, token, sseFallbackMs, c, role }, handle) {
-  const url = 'http://127.0.0.1:' + port + '/v1/'
-  const headers = { authorization: 'Bearer ' + token, 'content-type': 'application/json' }
-  async function request(path, data, signal) {
-    const res = await fetch(url + path, {
-      method: data ? 'POST' : 'GET', headers, body: JSON.stringify(data), signal
+  const agent = new http.Agent({ keepAlive: true, maxSockets: c })
+  async function request(path, data, options) {
+    const body = data && JSON.stringify(data)
+    const res = await new Promise((resolve, reject) => {
+      const headers = { authorization: 'Bearer ' + token }
+      if (body) Object.assign(headers, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
+      http.request({ host: '127.0.0.1', port, path: '/v1/' + path, method: body ? 'POST' : 'GET', headers, agent, ...options }, resolve)
+        .on('error', reject)
+        .end(body)
     })
-    if (!res.ok) throw Error(path + ' ' + res.status + ' ' + await res.text())
+    if (res.statusCode >= 300) throw Error(path + ' ' + res.statusCode + ' ' + JSON.stringify(await json(res)))
     return res
   }
-  const api = async (...args) => (await request(...args)).json()
+  const api = async (...args) => json(await request(...args))
   const queue = 'bench'
-  const abort = new AbortController()
   let generation = 0
   let wake
+  let events
+  let closed = false
   if (role === 'work') {
-    const res = await request('events?queues=' + queue, undefined, abort.signal)
-    const lines = createInterface({ input: (await import('node:stream')).Readable.fromWeb(res.body) })
+    events = await request('events?queues=' + queue, undefined, { agent: false })
+    const lines = createInterface({ input: events })
     lines.on('line', line => {
       if (/^event:\s*ready\s*$/.test(line)) {
         generation++
         wake?.()
       }
     })
-    lines.on('close', () => { if (!abort.signal.aborted) throw Error('SSE closed') })
+    lines.on('close', () => { if (!closed) throw Error('SSE closed') })
   }
   return {
     async put(items) {
@@ -56,6 +65,11 @@ export async function systole({ port, token, sseFallbackMs, c, role }, handle) {
     async count() {
       const counts = (await api('queues')).queues.find(q => q.name === queue)?.counts
       return counts ? counts.ready + counts.active + counts.failed : 0
+    },
+    close() {
+      closed = true
+      agent.destroy()
+      events?.destroy()
     }
   }
 }

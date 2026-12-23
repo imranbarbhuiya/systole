@@ -1,0 +1,43 @@
+namespace systole.app
+
+// sql.Db cannot be a dependency of a shareable WorkerHandler. Fork the readers
+// under the SQLite layer and let them use its read-only WAL connections.
+priv struct Read {
+    route: u32,
+    arg: str,
+    pairs: Vec<(str,str)>,
+    answer: std.sync.Sink<Answer>,
+}
+
+priv fn drop_read(move r: Read) {
+    let Read { answer, .. } = move r
+    answer.release()
+}
+
+priv fn read_request(reads: std.sync.Channel<Read>, route: u32, move arg: str, move pairs: Vec<(str,str)>) -> Answer {
+    let result = std.sync.Channel.new<Answer>(1)
+    defer result.release()
+    match reads.try_send(Read { route, arg, pairs, answer: result.sink() }) {
+        .Ok(_) => result.recv() ?? overloaded(),
+        .Err(e) => {
+            match move e {
+                .Full(r) => drop_read(move r),
+                .Closed(r) => drop_read(move r),
+            }
+            overloaded()
+        },
+    }
+}
+
+priv fn reader(reads: std.sync.Channel<Read>) needs { sql.Db, std.sys.Clock } {
+    while true {
+        let item = reads.recv() ?? break
+        let Read { route, arg, pairs, answer } = move item
+        let value = read_api(route,arg,pairs,now_ms()) catch {
+            std.json.Bad { expected, .. } => invalid("Expected $expected"),
+            _ => overloaded(),
+        }
+        let _ = answer.send(move value)
+        answer.release()
+    }
+}

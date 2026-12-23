@@ -1,0 +1,159 @@
+namespace systole.app
+
+priv const BODY_LIMIT: u64 = systole.core.MAX_TEXT_BYTES
+priv const BATCH_LIMIT: u64 = 16_777_216
+
+priv fn limit(route: u32) -> u64 {
+    if route == BATCH || route == COMPLETE_MANY { BATCH_LIMIT } else { BODY_LIMIT }
+}
+
+priv fn response(move value: Answer) -> http.Response {
+    http.Response.text(value.status, move value.body).with_content_type("application/json")
+}
+
+priv fn params(req: http.Request) -> Vec<(str,str)> fails { std.json.Bad } {
+    let query = std.bytes.to_str(req.query()) ?? fail bad("UTF-8 query")
+    http.parse_query_pairs(query) ?? fail bad("valid query")
+}
+
+priv fn param(req: http.Request, idx: u64) -> str fails { std.json.Bad } {
+    let encoded = req.param(idx) ?? return ""
+    let s = ""
+    std.enc.push_percent_decode(mut s, encoded) ?? fail bad("valid path parameter")
+    s
+}
+
+priv fn filter_by(pairs: Vec<(str,str)>) -> systole.core.JobFilter fails { std.json.Bad } {
+    let f = systole.core.JobFilter {}
+    let seen: Vec<str> = []
+    for pair in pairs {
+        let key = pair.0
+        let v = pair.1
+        if seen.contains(key) { fail bad("no duplicate filters") }
+        seen.push(key.clone())
+        match key {
+            "queue" => f.queue = .Some(named(v.clone())?),
+            "name" => f.name = .Some(named(v.clone())?),
+            "before" => f.before = .Some(positive(v)?),
+            "limit" => {
+                f.limit = positive(v)?
+                if f.limit > systole.core.MAX_LIST { fail bad("limit from 1 to 200") }
+            },
+            "state" => {
+                let state: systole.core.State = match v {
+                    "ready" => .Ready,
+                    "active" => .Active,
+                    "waiting" => .Waiting,
+                    "completed" => .Completed,
+                    "failed" => .Failed,
+                    "cancelled" => .Cancelled,
+                    _ => fail bad("job state"),
+                }
+                f.state = .Some(state)
+            },
+            _ => fail bad("known job filter"),
+        }
+    }
+    f
+}
+
+priv fn read_api(route: u32, arg: str, pairs: Vec<(str,str)>, now: i64) -> Answer
+    needs { sql.Db } fails { std.json.Bad, sql.Error }
+{
+    if route == JOBS { return Answer { body: jobs_json(systole.core.list_jobs(filter_by(pairs)?)?,now) } }
+    if !pairs.is_empty() { fail bad("no query parameters") }
+    if route == JOB {
+        let j = systole.core.find_job(positive(arg)?)? ?? return missing()
+        return Answer { body: job_json(j,now) }
+    }
+    if route == QUEUE {
+        let q = systole.core.find_queue(named(arg.clone())?)? ?? return missing()
+        return Answer { body: queue_json(q) }
+    }
+    if route == QUEUES { return Answer { body: queues_json(systole.core.list_queues()?) } }
+    if route == SCHEDULES { return Answer { body: schedules_json(systole.core.list_schedules()?) } }
+    if route == METRICS { return Answer { body: metrics(systole.core.list_queues()?) } }
+    if route == READY {
+        let _ = sql.scalar<i64>("SELECT 1", [])?
+        return Answer {}
+    }
+    missing()
+}
+
+priv fn write_api(ch: std.sync.Channel<Request>, route: u32, move op: systole.core.Op) -> Answer {
+    match move (try submit(ch,move op)) {
+        .Ok(reply) => answer(reply,route),
+        .Err(.Overloaded) => overloaded(),
+        .Err(.CommitUnknown) => error(503,"commit_unknown","Could not confirm commit"),
+    }
+}
+
+priv fn dispatch(reads: std.sync.Channel<Read>, ch: std.sync.Channel<Request>, route: u32, req: http.Request, tls: bool) -> Answer
+    fails { std.json.Bad }
+{
+    let arg = param(req,0)?
+    if req.method() is .Get | .Head { return read_request(reads,route,move arg,params(req)?) }
+    let bytes = req.body_bytes()
+    if bytes.len() > limit(route) { return too_large() }
+    if route == MCP { return rpc(reads,ch,bytes) }
+    let empty = route == CANCEL || route == RETRY || route == DELETE_SCHEDULE || route == RUN_SCHEDULE
+    let c = if empty && bytes.is_empty() { std.json.Cursor.new("{}") } else { document(bytes)? }
+    let op = operation(route,arg,param(req,1)?,c,tls)?
+    write_api(ch,route,move op)
+}
+
+priv layer Workers(reads: std.sync.Channel<Read>, ch: std.sync.Channel<Request>, handle: http.ServerHandle, tls: bool): http.WorkerHandler
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if handle.is_stopping() && (meta.route_id == READY || meta.route_id == CLAIM) {
+            return .Reply(response(overloaded()))
+        }
+        let a = dispatch(reads,ch,meta.route_id,req,tls) catch {
+            std.json.Bad { expected, .. } => invalid("Expected $expected"),
+        }
+        if meta.route_id == METRICS && a.status == 200 {
+            return .Reply(http.Response.text(200,move a.body).with_content_type("text/plain; version=0.0.4"))
+        }
+        if a.status == 202 { return .Reply(http.Response.empty(202)) }
+        .Reply(response(move a))
+    }
+}
+
+priv fn events(conn: http.ConnId, req: http.Request) -> http.Outcome needs { http.SseHub } fails { std.json.Bad } {
+    let query = params(req)?
+    let topics: Vec<str> = []
+    if query.is_empty() { topics.push("") }
+    for pair in query {
+        if query.len() > 1 || pair.0 != "queues" { fail bad("queues=a,b") }
+        for q in pair.1.split(",") { topics.push(named(q.clone())?) }
+    }
+    for q in topics {
+        if !http.SseHub.subscribe(conn,q) {
+            http.SseHub.unsubscribe_all(conn)
+            return .Reply(response(overloaded()))
+        }
+    }
+    .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000, write_timeout_ms: 30_000 } }
+}
+
+priv layer Api(token: str, port: u16): http.Exchange needs { http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register(mut b)? }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if meta.route_id != HEALTH && meta.route_id != ROOT &&
+            !authorized(token,port,req.header("Host") ?? "",req.header("Origin"),req.header("Authorization") ?? "") {
+            return .Reply(response(error(401,"unauthorized","Invalid credentials or origin")))
+        }
+        if req.head().content_length > limit(meta.route_id) { return .Reply(response(too_large())) }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == HEALTH { return .Reply(response(Answer {})) }
+        if meta.route_id == ROOT { return .Reply(dashboard()) }
+        if meta.route_id == EVENTS {
+            return events(meta.conn_id,req) ?? http.Outcome.Reply(response(invalid("Invalid queues")))
+        }
+        .Reply(response(missing()))
+    }
+}

@@ -1,0 +1,220 @@
+namespace systole.app
+
+priv struct Answer {
+    status: u16 = 200,
+    body: str = r#"{"ok":true}"#,
+}
+
+priv fn json<T: std.Json>(v: T) -> str { std.json.encode(v) }
+
+priv fn error(status: u16, code: str, message: str) -> Answer {
+    Answer { status, body: "{\"error\":{\"code\":\"$code\",\"message\":${json(message)}}}" }
+}
+
+priv fn invalid(message: str) -> Answer { error(400, "invalid", message) }
+priv fn missing() -> Answer { error(404, "not_found", "Resource not found") }
+priv fn overloaded() -> Answer { error(503, "overloaded", "Server busy") }
+priv fn too_large() -> Answer { error(413, "too_large", "Request body exceeds size limit") }
+
+priv fn refused(why: systole.core.Refusal) -> Answer {
+    match why {
+        .NotFound => missing(),
+        .LeaseLost => error(409, "lease_lost", "Lease expired or replaced"),
+        .Conflict(m) => error(409, "conflict", m),
+        .Invalid(m) => invalid(m),
+    }
+}
+
+priv fn separator(mut out: str, i: u64) {
+    if i != 0 { out.push(",") }
+}
+
+priv fn workflow(mut out: str, steps: Vec<systole.core.StepResult>, signals: Vec<systole.core.Signal>) {
+    out.push(",\"steps\":[")
+    for i in 0..steps.len() {
+        separator(mut out,i)
+        let s = steps[i]
+        out.push("{\"key\":${json(s.key)},\"result\":")
+        out.push(s.result)
+        out.push("}")
+    }
+    out.push("],\"signals\":[")
+    for i in 0..signals.len() {
+        separator(mut out,i)
+        let s = signals[i]
+        out.push("{\"name\":${json(s.name)},\"payload\":")
+        out.push(s.payload)
+        out.push("}")
+    }
+    out.push("]")
+}
+
+priv fn claimed(jobs: Vec<systole.core.Claimed>) -> str {
+    let out = "{\"jobs\":["
+    for i in 0..jobs.len() {
+        separator(mut out,i)
+        let j = jobs[i]
+        let id = j.lease.id
+        out.push("{\"id\":\"$id\",\"lease\":\"$id.${j.lease.claim_no}\",\"queue\":${json(j.queue)},\"name\":${json(j.name)},")
+        out.push("\"attempt\":${j.attempt},\"max_attempts\":${j.max_attempts},\"lease_until\":${j.lease_until},\"payload\":")
+        out.push(j.payload)
+        workflow(mut out,j.steps,j.signals)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn enqueued(j: systole.core.Enqueued) -> str {
+    "{\"id\":\"${j.id}\",\"duplicate\":${j.duplicate}}"
+}
+
+priv fn answer(reply: systole.core.Reply, route: u32) -> Answer {
+    match reply {
+        .Refused(why) => refused(why),
+        .Enqueued(jobs) => {
+            if route == RUN_SCHEDULE { return Answer {} }
+            if route == ENQUEUE {
+                let j = jobs.get_view(0) ?? return overloaded()
+                return Answer { status: if j.duplicate { 200 } else { 201 }, body: enqueued(j) }
+            }
+            let out = "{\"jobs\":["
+            for i in 0..jobs.len() {
+                separator(mut out,i)
+                out.push(enqueued(jobs[i]))
+            }
+            out.push("]}")
+            Answer { body: out }
+        },
+        .Claimed(jobs) => Answer { body: claimed(jobs) },
+        .Completed(items) => {
+            if route == COMPLETE {
+                let item = items.get_view(0) ?? return overloaded()
+                if item is .Some(why) { return refused(why) }
+                return Answer { body: r#"{"state":"completed"}"# }
+            }
+            let out = "{\"results\":["
+            for i in 0..items.len() {
+                separator(mut out,i)
+                if items[i] is .Some(why) { out.push(refused(why).body) } else { out.push(Answer {}.body) }
+            }
+            out.push("]}")
+            Answer { body: out }
+        },
+        .Moved(state) => Answer { body: "{\"state\":\"${state_name(state)}\"}" },
+        .Extended { lease_until, cancelled } => Answer { body: "{\"lease_until\":$lease_until,\"cancelled\":$cancelled}" },
+        .Step(result) => Answer { body: "{\"result\":$result}" },
+        .Done => Answer {},
+    }
+}
+
+priv fn backoff_json(b: systole.core.Backoff) -> str {
+    let kind = if b.kind is .Fixed { "fixed" } else { "exponential" }
+    "{\"kind\":\"$kind\",\"base_ms\":${b.base_ms},\"max_ms\":${b.max_ms}}"
+}
+
+priv fn job_fields(mut out: str, j: systole.core.Job, now: i64) {
+    let state = if j.state is .Ready && j.run_at > now { "scheduled" } else { state_name(j.state) }
+    out.push("{\"id\":\"${j.id}\",\"queue\":${json(j.queue)},\"name\":${json(j.name)},\"state\":\"$state\",")
+    out.push("\"priority\":${j.priority},\"run_at\":${j.run_at},\"attempt\":${j.attempt},\"max_attempts\":${j.max_attempts},")
+    out.push("\"worker\":${json(j.worker)},\"lease_until\":${j.lease_until},\"backoff\":${backoff_json(j.backoff)},")
+    out.push("\"unique_key\":${json(j.unique_key)},\"schedule\":${json(j.schedule)},\"created_at\":${j.created_at},")
+    out.push("\"started_at\":${json(j.started_at)},\"finished_at\":${json(j.finished_at)},\"progress\":${j.progress},\"error\":${json(j.error)}")
+}
+
+priv fn job_json(detail: systole.core.JobDetail, now: i64) -> str {
+    let out = std.text.with_capacity(detail.job.payload.len() + 512)
+    job_fields(mut out,detail.job,now)
+    out.push(",\"payload\":")
+    out.push(detail.job.payload)
+    out.push(",\"result\":")
+    if detail.job.result is .Some(r) { out.push(r) } else { out.push("null") }
+    out.push(",\"attempts\":[")
+    for i in 0..detail.attempts.len() {
+        separator(mut out,i)
+        let a = detail.attempts[i]
+        out.push("{\"attempt\":${a.attempt},\"worker\":${json(a.worker)},\"started_at\":${a.started_at},\"ended_at\":${a.ended_at},\"error\":${json(a.error)}}")
+    }
+    out.push("]")
+    workflow(mut out,detail.steps,detail.signals)
+    out.push("}")
+    out
+}
+
+priv fn jobs_json(jobs: Vec<systole.core.Job>, now: i64) -> str {
+    let out = "{\"jobs\":["
+    for i in 0..jobs.len() {
+        separator(mut out,i)
+        job_fields(mut out,jobs[i],now)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn queue_json(q: systole.core.Queue) -> str {
+    let c = q.counts
+    let rate = if q.rate is .Some(r) { "{\"limit\":${r.limit},\"per_ms\":${r.per_ms}}" } else { "null" }
+    let push = if q.push is .Some(p) { "{\"url\":${json(p.url)}}" } else { "null" }
+    let out = "{\"name\":${json(q.name)},\"paused\":${q.paused},\"max_active\":${q.max_active},\"rate_limit\":$rate,\"push\":$push,"
+    out.push("\"counts\":{\"ready\":${c.ready},\"active\":${c.active},\"waiting\":${c.waiting},\"completed\":${c.completed},\"failed\":${c.failed},\"cancelled\":${c.cancelled}}}")
+    out
+}
+
+priv fn queues_json(queues: Vec<systole.core.Queue>) -> str {
+    let out = "{\"queues\":["
+    for i in 0..queues.len() {
+        separator(mut out,i)
+        out.push(queue_json(queues[i]))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn template_json(mut out: str, job: systole.core.NewJob) {
+    out.push("{\"queue\":${json(job.queue)},\"name\":${json(job.name)},\"priority\":${job.priority},\"payload\":")
+    out.push(job.payload)
+    out.push(",\"max_attempts\":${job.max_attempts},\"backoff\":${backoff_json(job.backoff)}")
+    match job.start {
+        .Now => (),
+        .After(ms) => out.push(",\"delay_ms\":$ms"),
+        .At(at) => out.push(",\"run_at\":$at"),
+    }
+    if job.unique is .Some(u) {
+        out.push(",\"unique_key\":${json(u.key)}")
+        if u.for_ms is .Some(ms) { out.push(",\"unique_for_ms\":$ms") }
+    }
+    out.push("}")
+}
+
+priv fn schedules_json(items: Vec<systole.core.Schedule>) -> str {
+    let out = "{\"schedules\":["
+    for i in 0..items.len() {
+        separator(mut out,i)
+        let s = items[i]
+        out.push("{\"name\":${json(s.name)},\"paused\":${s.paused},\"next_at\":${s.next_at},\"last_at\":${json(s.last_at)},")
+        let last = if s.last_job is .Some(id) { "\"$id\"" } else { "null" }
+        out.push("\"last_job\":$last,")
+        match s.timing {
+            .Every(ms) => out.push("\"every_ms\":$ms,\"cron\":null,\"timezone\":null,"),
+            .Cron { expr, timezone } => out.push("\"every_ms\":null,\"cron\":${json(expr)},\"timezone\":${json(timezone)},"),
+        }
+        out.push("\"job\":")
+        template_json(mut out,s.job)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn metrics(queues: Vec<systole.core.Queue>) -> str {
+    let out = "# HELP systole_jobs Current jobs by queue and state.\n# TYPE systole_jobs gauge\n"
+    for q in queues {
+        let name = json(q.name)
+        let c = q.counts
+        for pair in [("ready",c.ready),("active",c.active),("waiting",c.waiting),("completed",c.completed),("failed",c.failed),("cancelled",c.cancelled)] {
+            out.push("systole_jobs{queue=$name,state=\"${pair.0}\"} ${pair.1}\n")
+        }
+    }
+    out
+}

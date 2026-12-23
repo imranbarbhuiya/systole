@@ -1,0 +1,25 @@
+namespace systole.app
+
+test "the decoder rejects typos, duplicate keys, bad types and trailing documents" {
+    for s in [r#"{"queue":"q","priorty":1}"#, r#"{"queue":"q","backoff":{"min_ms":1}}"#,
+              r#"{"queue":"q","queue":"x"}"#, r#"{"queue":"q","priority":null}"#,
+              r#"{"queue":"q","delay_ms":0,"run_at":1}"#, r#"{"queue":"q"} {}"#,
+              r#"{"queue":"x\u0000z"}"#, r#"{"queue":4}"#, "true", ""] {
+        let result = try { new_job(document(s)?)? }
+        assert result.is_err()
+    }
+    let v = new_job(document(r#"{"queue":"q","payload":[1e20,{"k":true}]}"#)?)?
+    assert v.payload == r#"[1e20,{"k":true}]"#
+    assert v.name.is_empty()
+    assert v.max_attempts == 5
+}
+
+test "completion ids and leases are canonical and agree" {
+    let good = document(r#"{"lease":"9.2","result":null}"#)?
+    assert completion(good, 9)?.result == .Some("null")
+    assert (try completion(good, 8)).is_err()
+    assert (try positive("9223372036854775808")).is_err()
+    assert (try positive("01")).is_err()
+    let v = document(r#"{"jobs":[{"id":9,"lease":"9.2"}]}"#)?
+    assert (try batch(v,true)).is_err()
+}

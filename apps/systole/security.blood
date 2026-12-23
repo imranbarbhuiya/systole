@@ -1,0 +1,73 @@
+namespace systole.app
+
+priv fn authorized(token: str, port: u16, host: str, origin: Option<str>, auth: str) -> bool {
+    if !token.is_empty() { return std.crypto.ct_eq(auth, "Bearer $token") }
+    if host != "127.0.0.1:$port" && host != "localhost:$port" &&
+        !(port == 80 && (host == "127.0.0.1" || host == "localhost")) { return false }
+    if origin is .Some(o) { return o == "http://$host" }
+    true
+}
+
+priv fn can_bind(addr: u32, token: str) -> bool {
+    addr == http.LOOPBACK || !token.is_empty()
+}
+
+priv fn link_local(addr: str) -> bool {
+    match http.parse_ip(addr) {
+        .Some(.V4(ip)) => ip >> 16 == 0xa9fe,
+        .Some(.V6 { hi, lo }) => hi >> 54 == 0x3fa || (hi == 0 && lo >> 32 == 0xffff && (lo >> 16 & 0xffff) == 0xa9fe),
+        .None => false,
+    }
+}
+
+// Filter exactly the address list used by the dialer. A second lookup would permit rebinding.
+priv layer SafeLookup: http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let addresses = http.HostLookup.resolve(host)?
+        for addr in addresses {
+            if link_local(addr) { fail http.FetchError.PrivateAddress { host: host.clone(), addr: addr.clone() } }
+        }
+        addresses
+    }
+}
+
+priv fn secret_key(secret: str) -> Vec<u8> fails { std.json.Bad } {
+    if !secret.starts_with("whsec_") { fail bad("whsec_ secret") }
+    let key = std.enc.base64_decode_vec(secret[6..], .Standard) ?? fail bad("base64 secret")
+    if key.is_empty() { fail bad("nonempty secret") }
+    key
+}
+
+priv fn valid_push(push: systole.core.Push, tls: bool) -> bool {
+    let u = http.parse_url(push.url) ?? return false
+    (tls || u.scheme is .Http) && !link_local(u.host) && (try secret_key(push.secret)).is_ok()
+}
+
+priv fn signature(secret: str, id: str, timestamp: i64, body: str) -> str fails { std.json.Bad } {
+    let key = secret_key(secret)?
+    let mac = std.crypto.hmac_sha256(key, "$id.$timestamp.$body")
+    "v1,${std.enc.base64_str(mac, .Standard)}"
+}
+
+test "Standard Webhooks published signing vector" {
+    let sig = signature("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", "msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330, r#"{"test": 2432232314}"#)?
+    assert sig == "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+}
+
+test "bind and authorization policy" {
+    assert can_bind(http.LOOPBACK, "")
+    assert !can_bind(0, "")
+    assert can_bind(0, "key")
+    assert authorized("key", 7717, "public", .None, "Bearer key")
+    assert !authorized("key", 7717, "public", .None, "Bearer kez")
+    assert !authorized("key", 7717, "localhost", .None, "")
+    assert authorized("", 7717, "127.0.0.1:7717", .None, "")
+    assert authorized("", 7717, "localhost:7717", .Some("http://localhost:7717"), "")
+    assert !authorized("", 7717, "localhost:7717", .Some("null"), "")
+    assert !authorized("", 7717, "localhost:7717", .Some("http://localhost:7718"), "")
+    assert !authorized("", 7717, "localhost.evil:7717", .None, "")
+    assert !authorized("", 7717, "localhost:80", .None, "")
+    assert link_local("169.254.169.254")
+    assert link_local("fe80::42")
+    assert !link_local("127.0.0.1")
+}

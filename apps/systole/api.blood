@@ -98,11 +98,11 @@ priv fn decode_write(route: u32, req: http.Request, tls: bool) -> systole.core.O
     operation(route,param(req,0)?,param(req,1)?,c,tls)?
 }
 
-priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: http.ServerHandle, tls: bool) {
+priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: Control, tls: bool) {
     while true {
         let item = writes.recv() ?? break
         let Work { route, req, job } = move item
-        if route == CLAIM && handle.is_stopping() {
+        if route == CLAIM && stopping(handle) {
             let _ = job.complete(.Reply(response(overloaded())))
         } else if req.body_bytes().len() > limit(route) {
             let _ = job.complete(.Reply(response(too_large())))
@@ -127,11 +127,11 @@ priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, h
                 },
             }
         }
-        handle.wake()
+        wake_server(handle)
     }
 }
 
-priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, max_streams: u64): http.Exchange needs { http.SseHub } {
+priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, max_streams: u64, hub: std.sync.Mutex<std.Map<u64,Subscriber>>): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register(mut b)? }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -144,6 +144,10 @@ priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, 
             return .Reply(response(invalid("Unexpected query parameters")))
         }
         if req.head().content_length > limit(meta.route_id) { return .Reply(response(too_large())) }
+        if meta.route_id == EVENTS {
+            let count = std.sync.Mutex.with(hub, |mut subs: std.Map<u64,Subscriber>| -> u64 { subs.len() })
+            if count >= max_streams { return .Reply(response(overloaded())) }
+        }
         if meta.body_plan is .Worker {
             if is_read(meta.route_id,req.method()) {
                 if queries.in_flight() >= 64 { return .Reply(response(overloaded())) }
@@ -152,12 +156,15 @@ priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, 
         .Proceed
     }
 
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        std.sync.Mutex.with(hub, |mut subs: std.Map<u64,Subscriber>| { let _ = subs.remove(meta.conn_id.raw()) })
+    }
+
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == HEALTH { return .Reply(response(Answer {})) }
         if meta.route_id == ROOT { return .Reply(dashboard()) }
         if meta.route_id == EVENTS {
-            if http.SseHub.subscriber_count("streams") >= max_streams { return .Reply(response(overloaded())) }
-            return events(meta.conn_id,req) ?? http.Outcome.Reply(response(invalid("Invalid event filters")))
+            return events(meta.conn_id,req,hub) ?? http.Outcome.Reply(response(invalid("Invalid event filters")))
         }
         .Reply(response(missing()))
     }

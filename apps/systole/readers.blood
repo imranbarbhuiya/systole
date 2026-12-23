@@ -12,16 +12,16 @@ priv fn read_request(route: u32, move arg: str, move pairs: Vec<(str,str)>) -> A
     }
 }
 
-priv fn query(ch: std.sync.Channel<Request>, handle: http.ServerHandle, route: u32, req: http.Request) -> Answer
+priv fn query(ch: std.sync.Channel<Request>, handle: Control, route: u32, req: http.Request) -> Answer
     needs { sql.Db, std.sys.Stdio } fails { std.json.Bad }
 {
-    if route == READY && handle.is_stopping() { return overloaded() }
+    if route == READY && stopping(handle) { return overloaded() }
     if req.body_bytes().len() > limit(route) { return too_large() }
     if route == MCP { return rpc(ch,req.body_bytes()) }
     read_request(route,param(req,0)?,params(req)?)
 }
 
-priv fn reader(reads: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: http.ServerHandle)
+priv fn reader(reads: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: Control)
     needs { sql.Db, std.sys.Stdio }
 {
     while true {
@@ -34,6 +34,6 @@ priv fn reader(reads: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, han
             http.Response.text(200,move a.body).with_content_type("text/plain; version=0.0.4")
         } else if a.status == 202 { http.Response.empty(202) } else { response(move a) }
         let _ = job.complete(.Reply(move resp))
-        handle.wake()
+        wake_server(handle)
     }
 }

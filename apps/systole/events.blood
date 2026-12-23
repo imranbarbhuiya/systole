@@ -1,85 +1,97 @@
 namespace systole.app
 
-// Only the publisher ever enters the hub. The queue never holds payloads and
-// a full queue drops hints, so no slow subscriber can block the writer.
 priv service Hints {
     fn offer(move changes: systole.core.Changes)
 }
 
-priv layer Outgoing(handle: http.ServerHandle, notices: std.sync.Channel<systole.core.Changes>): Hints {
+// Nothing queued here contains payloads. Bound both the number of commits
+// and the work one large commit can leave for the reactor.
+priv const FRAME_BYTES: u64 = 8192
+priv enum Notice { Refresh, Changes(systole.core.Changes) }
+
+priv layer Outgoing(handle: Control, notices: std.sync.Channel<Notice>): Hints {
     fn offer(move changes: systole.core.Changes) {
-        handle.wake()
         if !changes.jobs.is_empty() || !changes.ready.is_empty() {
-            let _ = notices.try_send(move changes)
+            let notice = if changes.jobs.len() > 64 || changes.ready.len() > 64 {
+                Notice.Refresh
+            } else { Notice.Changes(move changes) }
+            if notices.try_send(move notice).is_err() {
+                std.sync.Shared.with(handle.inner, |s: ReactorState| { s.missed.store(true,.Release) })
+            }
         }
+        wake_server(handle)
     }
 }
 
-priv fn broadcast(topic: str, frame: http.SseFrame) needs { http.SseHub } {
-    let _ = http.SseHub.publish("",frame)
-    let _ = http.SseHub.publish(topic,frame)
+priv struct Subscriber { id: http.ConnId, queues: Vec<str>, jobs: bool }
+
+priv fn refresh(mut buf: std.bytes.Bytes) {
+    buf.clear()
+    http.sse_event(mut buf,"refresh","","{}")
 }
 
-priv fn publish(events: systole.core.Changes) needs { http.SseHub } {
-    let jobs = http.SseHub.subscriber_count("jobs") > 0
+priv fn encode_notice(mut buf: std.bytes.Bytes, notice: Notice, queues: Vec<str>, jobs: bool) {
+    buf.clear()
+    let .Changes(events) = notice else { refresh(mut buf); return }
     for e in events.jobs {
         if !jobs && !(e.state is .Cancelled) { continue }
+        if !queues.is_empty() && !queues.contains(e.queue) { continue }
         let q = std.json.encode(e.queue)
-        let topic = "q/${e.queue}"
         if e.state is .Cancelled {
-            broadcast(topic,http.SseFrame { event: "cancelled", data: "{\"id\":\"${e.id}\",\"queue\":$q}" })
+            http.sse_event(mut buf,"cancelled","","{\"id\":\"${e.id}\",\"queue\":$q}")
         }
         if jobs {
-            let data = "{\"id\":\"${e.id}\",\"queue\":$q,\"state\":\"${state_name(e.state)}\"}"
-            let frame = http.SseFrame { event: "job", data }
-            let _ = http.SseHub.publish("j/",frame)
-            let _ = http.SseHub.publish("j/${e.queue}",frame)
+            http.sse_event(mut buf,"job","","{\"id\":\"${e.id}\",\"queue\":$q,\"state\":\"${state_name(e.state)}\"}")
         }
     }
     for queue in events.ready {
-        let q = std.json.encode(queue)
-        broadcast("q/$queue",http.SseFrame { event: "ready", data: "{\"queue\":$q}" })
+        if !queues.is_empty() && !queues.contains(queue) { continue }
+        http.sse_event(mut buf,"ready","","{\"queue\":${std.json.encode(queue)}}")
+    }
+    if buf.len() > FRAME_BYTES { refresh(mut buf) }
+}
+
+// Only the reactor touches subscriptions. Reuse the two unfiltered buffers
+// across all listeners. A blocked socket never retains a backlog for later.
+priv fn fanout(mut reactor: http.Reactor, transport: http.SocketTransport, now: u64,
+               subscribers: std.Map<u64,Subscriber>, notice: Notice) needs { std.sys.Net, std.sys.Poll } {
+    if subscribers.len() == 0 { return }
+    let workers = std.bytes.Bytes.new()
+    let watchers = std.bytes.Bytes.new()
+    let filtered = std.bytes.Bytes.new()
+    encode_notice(mut workers,notice,[],false)
+    encode_notice(mut watchers,notice,[],true)
+    for sub in subscribers.values_view() {
+        let buf = if !sub.queues.is_empty() && notice is .Changes {
+            encode_notice(mut filtered,notice,sub.queues,sub.jobs)
+            filtered.view_of()
+        } else if sub.jobs { watchers.view_of() } else { workers.view_of() }
+        if buf.len == 0 { continue }
+        if reactor.push_sse_raw_sockets(transport,sub.id,buf,now) is .Queued {
+            let _ = reactor.close_stream_sockets(transport,sub.id)
+        }
     }
 }
 
-priv fn publisher(notices: std.sync.Channel<systole.core.Changes>, handle: http.ServerHandle) needs { http.SseHub } {
-    while !handle.is_stopping() {
-        let changes = notices.recv() ?? break
-        publish(changes)
-        handle.wake()
-    }
-}
-
-priv fn events(conn: http.ConnId, req: http.Request) -> http.Outcome needs { http.SseHub } fails { std.json.Bad } {
+priv fn events(conn: http.ConnId, req: http.Request, hub: std.sync.Mutex<std.Map<u64,Subscriber>>) -> http.Outcome fails { std.json.Bad } {
     let query = params(req)?
     let queues: Vec<str> = []
     let jobs = false
     let seen_jobs = false
     for pair in query {
         if pair.0 == "queues" && queues.is_empty() {
-            for q in pair.1.split(",") { queues.push(named(q.clone())?) }
+            for q in pair.1.split(",") {
+                if queues.len() >= 256 { fail bad("at most 256 queues") }
+                queues.push(named(q.clone())?)
+            }
             if queues.is_empty() { fail bad("queues=a,b") }
         } else if pair.0 == "jobs" && !seen_jobs && (pair.1 == "true" || pair.1 == "false") {
             seen_jobs = true
             jobs = pair.1 == "true"
         } else { fail bad("queues=a,b or jobs=true") }
     }
-    let topics: Vec<str> = ["streams"]
-    if jobs { topics.push("jobs") }
-    if queues.is_empty() {
-        topics.push("")
-        if jobs { topics.push("j/") }
-    } else {
-        for q in queues {
-            topics.push("q/$q")
-            if jobs { topics.push("j/$q") }
-        }
-    }
-    for topic in topics {
-        if !http.SseHub.subscribe(conn,topic) {
-            http.SseHub.unsubscribe_all(conn)
-            return .Reply(response(overloaded()))
-        }
-    }
-    .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000, write_timeout_ms: 30_000 } }
+    std.sync.Mutex.with(hub, |mut subs: std.Map<u64,Subscriber>| {
+        subs.insert(conn.raw(),Subscriber { id: conn, queues: queues.clone(), jobs })
+    })
+    .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000, max_queue_bytes: FRAME_BYTES, write_timeout_ms: 1000 } }
 }

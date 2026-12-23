@@ -104,7 +104,7 @@ The writer also wakes for the nearest of: next due job, next expiring lease, nex
 
 JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. Codes: `invalid` 400, `unauthorized` 401, `not_found` 404, `conflict` 409, `lease_lost` 409, `too_large` 413, `overloaded` 503, `commit_unknown` 503. Ids are strings. Unknown query parameters are invalid, including on writes. JSON strings must contain paired UTF-16 surrogate escapes or none, including in nested payloads and object keys.
 
-The server allows up to 2,048 connections and reserves one eighth for ordinary requests. At startup it tries to raise the open file limit to leave 64 descriptors free and logs smaller caps if the OS requires them. The HTTP request read deadline is four seconds, including idle sockets. A full stream or worker lane returns JSON `503 overloaded`.
+The server allows up to 2,048 connections and reserves one eighth for ordinary requests. At startup it tries to raise the open file limit to leave 64 descriptors free and logs smaller caps if the OS requires them. The first request header must arrive within four seconds. After each reply, a connection can stay idle for 65 seconds. Under pressure the server closes the longest-idle connections first. A request has two minutes from accept or the previous reply, with at most 15 seconds between reads after the first byte. A full stream or worker lane returns JSON `503 overloaded`. A refused stream connection closes with the response.
 
 Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can reject a request before dispatch, for example for invalid HTTP framing or targets, unsupported methods, an oversized chunked body or a request above a route's transport limit. These protocol responses can be plain text. Application errors, including body lengths checked by the request handler, use the JSON shape above.
 
@@ -125,7 +125,7 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `POST /v1/jobs/{id}/signals/{name}` | Any JSON body. Saved even if the job isn't waiting yet; first one wins |
 | `GET /v1/queues`, `GET/PUT /v1/queues/{q}` | Stats; `{"paused"?,"max_active"?,"rate_limit"?: {"limit","per_ms"} or null, "push"?: {"url","secret"} or null}`. Reads never return the secret |
 | `GET /v1/schedules`, `PUT/DELETE /v1/schedules/{name}`, `POST /v1/schedules/{name}/run` | `{"cron" or "every_ms","timezone"?,"job":{..},"paused"?}` |
-| `GET /v1/events?queues=a,b&jobs=true` | SSE. `ready` `{"queue"}` and `cancelled` `{"id","queue"}` by default. `jobs=true` adds `job` `{"id","queue","state"}` on changes. Without `queues`, every queue |
+| `GET /v1/events?queues=a,b&jobs=true` | SSE. `ready` `{"queue"}` and `cancelled` `{"id","queue"}` by default. `jobs=true` adds `job` `{"id","queue","state"}` on changes. At most 256 queue names. Without `queues`, every queue. On `refresh` `{}`, check for work or fetch current state |
 | `GET /healthz`, `/readyz`, `/metrics` | Metrics in Prometheus text |
 | `GET /` | Dashboard, embedded in the program |
 | `POST /mcp` | MCP server for agents |
@@ -179,7 +179,9 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 
 `state` is `scheduled`, `ready`, `active`, `waiting`, `completed`, `failed` or `cancelled`. Filtering by `ready` includes scheduled jobs, `scheduled` gives only those.
 
-**Idle workers don't poll.** A worker opens one event stream, and claims when it sees `ready`, plus once every 15 s in case an event was dropped. Cancellation hints trigger a lease check. A separate task publishes changes, with at most one ready hint per queue per commit. If its bounded channel fills, the writer drops hints. The database is the truth.
+**Idle workers don't poll.** A worker opens one event stream and claims on `ready` or `refresh`, plus once every 15 s in case an event was lost. Cancellation hints trigger a lease check. The database is the truth.
+
+The reactor sends at most one buffer per subscriber per commit, with at most one ready hint per queue. A commit with more than 64 job changes or 64 ready queues becomes one `refresh` event. The same applies to an individual stream if its events would exceed 8 KiB. The writer queues at most eight commits of hints and requests a refresh on overflow. The server requests 8 KiB socket send buffers for streams and disconnects a reader on a blocked or partial send. It keeps no backlog for that reader.
 
 A queue gets a `ready` event whenever a claim that would have found nothing may now find a job: a job arrives or comes back, a delayed job comes due, a slot under `max_active` frees, the rate limit allows another claim, or the queue is resumed. The stream sends a comment every 15 s, so clients can tell a quiet server from a dead connection.
 

@@ -204,7 +204,7 @@ priv fn write_loop(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>,
     }
 }
 
-priv fn writer(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, keep: systole.core.Retention, handle: http.ServerHandle) -> bool
+priv fn writer(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, keep: systole.core.Retention, handle: Control) -> bool
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock, std.sys.Stdio }
 {
     match (try write_loop(hints, ch, keep)) {
@@ -212,7 +212,7 @@ priv fn writer(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, kee
         .Err(e) => {
             stop_writer(ch)
             std.sys.Stdio.eprintln("writer stopped, commit unknown ($e)")
-            handle.shutdown()
+            stop_server(handle)
             false
         },
     }

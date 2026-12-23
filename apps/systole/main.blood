@@ -1,5 +1,23 @@
 namespace systole.app
 
+priv struct ReactorState { waker: std.sys.Waker, stopping: std.sync.Atomic<bool>, missed: std.sync.Atomic<bool> }
+priv struct Control { inner: std.sync.Shared<ReactorState> }
+
+priv fn wake_server(h: Control) { std.sync.Shared.with(h.inner, |s: ReactorState| { s.waker.wake() }) }
+priv fn stop_server(h: Control) {
+    std.sync.Shared.with(h.inner, |s: ReactorState| { s.stopping.store(true,.Release); s.waker.wake() })
+}
+priv fn stopping(h: Control) -> bool {
+    std.sync.Shared.with(h.inner, |s: ReactorState| -> bool { s.stopping.load(.Acquire) })
+}
+priv fn release_control(move h: Control) {
+    let Control { inner } = move h
+    std.sync.Shared.release_with(move inner, |move s: ReactorState| {
+        let ReactorState { waker, .. } = move s
+        waker.release()
+    })
+}
+
 priv struct Config {
     addr: u32 = http.LOOPBACK,
     port: u16 = 7717,
@@ -11,8 +29,9 @@ priv struct Config {
 
 priv struct Stop { message: str }
 
-priv fn serve(config: Config, token: str, connections: u64)
-    needs { std.sys.Host, std.tasks.Tasks, sql.Db, sql.sqlite.Sqlite, http.SseHub, systole.core.Zones }
+priv fn serve(config: Config, token: str, connections: u64, hub: std.sync.Mutex<std.Map<u64,Subscriber>>,
+              peers: std.sync.Mutex<std.Map<i32,Peer>>)
+    needs { std.sys.Host, std.tasks.Tasks, sql.Db, sql.sqlite.Sqlite, std.os.Libc, systole.core.Zones }
     fails { Stop, std.sys.IoError }
 {
     // On Linux new carrier threads must inherit the watched signal mask.
@@ -28,7 +47,7 @@ priv fn serve(config: Config, token: str, connections: u64)
     defer queries.release()
     let writes = std.sync.Channel.new<Work>(512)
     defer { writes.close_drain { move x => cancel_work(move x) } }
-    let notices = std.sync.Channel.new<systole.core.Changes>(32)
+    let notices = std.sync.Channel.new<Notice>(8)
     defer notices.release()
     let scheduler_done = std.sync.WaitFlag.new()
     defer scheduler_done.close()
@@ -40,16 +59,20 @@ priv fn serve(config: Config, token: str, connections: u64)
     defer { reads.close_drain { move x => cancel_work(move x) } }
     let ch = std.sync.Channel.new<Request>(512)
     defer { ch.close_drain { move x => reject(move x) } }
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig {
-        addr: config.addr, port: config.port, max_conns: connections,
-        config: .{ max_body: BODY_LIMIT, idle_ms: 4_000, read_progress_ms: 4_000 },
+    let listener = http.listen_on(config.addr,config.port)?
+    defer { std.sys.Net.close_quiet(move listener) }
+    let port = std.sys.Net.local_port(listener)?
+    let (cycle,reactor,transport) = http.SignalCycle.open(listener,signals,http.ServeOptions {
+        max_conns: connections, tick_ms: .Some(100),
+        config: .{ max_body: BODY_LIMIT, idle_ms: 120_000, read_progress_ms: 15_000, linger_ms: 0, queue_at_cap: true },
     })?
-    defer handle.release()
-    let port = handle.port()
+    defer { cycle.close(mut reactor); reactor.close_sockets(transport) }
+    let state = ReactorState { waker: reactor.waker()?, stopping: std.sync.Atomic.new<bool>(false), missed: std.sync.Atomic.new<bool>(false) }
+    let handle = Control { inner: std.sync.Shared.new(move state) }
+    defer release_control(move handle)
     let host = std.sys.Ipv4Addr.from_bits(config.addr).text()
     std.sys.Stdio.eprintln("Listening on http://$host:$port")
     let ok = scope {
-        let publications = fork { publisher(notices,handle) }
         let writer_task = fork {
             provide { Outgoing(handle,notices) } { writer(wake,ch,config.keep,handle) }
         }
@@ -64,9 +87,34 @@ priv fn serve(config: Config, token: str, connections: u64)
             push_loop(wake,ch,handle,config.tls,scheduler_done)
             delivery_done.notify_all()
         }
-        let clean = provide { Lane(reads,writes,queries,mutations,handle), Api(token,port,queries,mutations,stream_limit(connections)), http.Ticker.None, http.PipeLane.None } {
+        let clean = provide { Connections(connections,peers), Lane(reads,writes,queries,mutations,handle), Api(token,port,queries,mutations,stream_limit(connections),hub), http.SseHub.None, http.PipeLane.None } {
             try {
-                server.run_on_signals(signals)?
+                let router = http.compile_exchange()?
+                let session = http.ExchangeSession.new()
+                defer session.close()
+                let rid = reactor.id()
+                defer { reactor.release_pipe_lane(); http.WorkerLane.release_reactor(rid); http.SseHub.release_reactor(rid) }
+                while !reactor.is_drained() {
+                    let now = cycle.begin(mut reactor,mut transport,signals)?
+                    if reactor.is_draining() { stop_server(handle) }
+                    reactor.dispatch_exchange_sockets(transport,router,session,now)?
+                    if stopping(handle) {
+                        cycle.end(mut reactor,mut transport,now,.Stop)
+                        continue
+                    }
+                    let lost = std.sync.Shared.with(handle.inner, |s: ReactorState| -> bool { s.missed.swap(false,.AcqRel) })
+                    let notice: Option<Notice> = if lost { .Some(Notice.Refresh) } else { notices.try_recv().ok() }
+                    if notice is .Some(n) {
+                        std.sync.Mutex.with(hub, |mut subs: std.Map<u64,Subscriber>| {
+                            fanout(mut reactor,transport,now.ms,subs,n)
+                        })
+                        wake_server(handle)
+                    }
+                    if cycle.due(reactor,now.ms).is_some() {
+                        expire(connections,peers,now.ms)
+                        cycle.end(mut reactor,mut transport,now,.Continue)
+                    }
+                }
                 true
             } catch {
                 std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("HTTP error $kind"); false },
@@ -76,7 +124,7 @@ priv fn serve(config: Config, token: str, connections: u64)
                 },
             }
         }
-        handle.shutdown()
+        stop_server(handle)
         writes.close()
         for task in move workers { task.join_ok() }
         wake.close()
@@ -87,7 +135,6 @@ priv fn serve(config: Config, token: str, connections: u64)
         ch.close()
         let committed = writer_task.join_ok()
         notices.close()
-        publications.join_ok()
         // A system resolver or connect call can outlive cancellation. Only
         // transport tasks remain here. The scheduler, readers and writer have
         // drained, so no task can access SQLite after the checkpoint.
@@ -127,8 +174,12 @@ priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks,
     // on restart. Never point --data at a database supplied by a client.
     provide { sql.sqlite.Open(path, readers: 2, trusted: true) } {
         initialize()?
-        provide { SystemZones, http.SseHub.Memory(.{ max_pending_per_conn: 256, max_topics_per_conn: 514, max_topics: 65536 }) } {
-            serve(config,token,connections)?
+        provide { SystemZones } {
+            let hub = std.sync.Mutex.new(std.Map.new<u64,Subscriber>())
+            defer { let _ = hub.into_inner() }
+            let peers = std.sync.Mutex.new(std.Map.new<i32,Peer>())
+            defer { let _ = peers.into_inner() }
+            serve(config,token,connections,hub,peers)?
         }
         checkpoint()?
     }

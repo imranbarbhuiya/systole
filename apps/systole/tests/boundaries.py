@@ -75,7 +75,7 @@ class Boundaries(unittest.TestCase):
             db.commit()
             self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 2)
 
-    def test_foreign(self):
+    def test_foreign_sidecars(self):
         def snapshot():
             return {p.name:(p.stat().st_mode, p.read_bytes()) for p in self.dir.iterdir() if p.is_file()}
         for case in ("view","wal","table","extra"):

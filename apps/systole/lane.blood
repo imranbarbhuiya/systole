@@ -18,14 +18,14 @@ priv fn is_read(route: u32, method: http.Method) -> bool {
 }
 
 priv fn admit(queue: http.OffloadQueue<http.Outcome>, ch: std.sync.Channel<Work>,
-              handle: http.ServerHandle, cap: u64, conn: http.ConnId, route: u32, move req: http.Request) -> Result<(), (http.Overloaded,http.Request)>
+              handle: Control, cap: u64, conn: http.ConnId, route: u32, move req: http.Request) -> Result<(), (http.Overloaded,http.Request)>
 {
     let job = queue.try_submit(conn) catch { err => return .Err((err, move req)) }
     // Headers can pass the gate together before any of the bodies arrive.
     // Keep one completion slot per connection to answer that race with JSON.
     if queue.in_flight() > cap {
         let _ = job.complete(.Reply(response(overloaded())))
-        handle.wake()
+        wake_server(handle)
         return .Ok(())
     }
     match ch.try_send(Work { route, req, job }) {
@@ -37,14 +37,14 @@ priv fn admit(queue: http.OffloadQueue<http.Outcome>, ch: std.sync.Channel<Work>
             }
             let Work { job: ticket, .. } = move work
             let _ = ticket.complete(.Reply(response(overloaded())))
-            handle.wake()
+            wake_server(handle)
             .Ok(())
         },
     }
 }
 
 priv layer Lane(reads: std.sync.Channel<Work>, writes: std.sync.Channel<Work>,
-                queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, handle: http.ServerHandle): http.WorkerLane {
+                queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, handle: Control): http.WorkerLane {
     let owner: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     fn is_active() -> bool { true }
     fn is_closed() -> bool { mutations.is_closed() }
@@ -52,10 +52,10 @@ priv layer Lane(reads: std.sync.Channel<Work>, writes: std.sync.Channel<Work>,
     fn in_flight() -> u64 { queries.in_flight() + mutations.in_flight() }
 
     fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
-        // One BoundServer for the lifetime of this lane. Ring its handle once
+        // One reactor for the lifetime of this lane. Ring its handle once
         // per committed group, instead of once for every completion in it.
         wake.release()
-        owner.compare_exchange(0,id,.AcqRel,.Acquire).1
+        owner.load(.Acquire) == id || owner.compare_exchange(0,id,.AcqRel,.Acquire).1
     }
 
     fn release_reactor(id: u64) {

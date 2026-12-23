@@ -1,0 +1,108 @@
+namespace systole.app
+
+// The HTTP transport's whole-request timeout also covers time between
+// requests. Keep separate deadlines for the first header and for reuse.
+@derive(Copy)
+priv enum Peer { First(u64), Busy, Idle(u64), Stream }
+
+priv fn expire(limit: u64, peers: std.sync.Mutex<std.Map<i32,Peer>>, now: u64) needs { std.os.Libc } {
+    std.sync.Mutex.with(peers, |mut table: std.Map<i32,Peer>| {
+        // A burst can fill every slot before the first reply goes out.
+        if table.len() == limit { evict_idle(mut table) }
+        for i in 0..table.len() {
+            let due = match table.values_view()[i] {
+                .First(at) => now >= at + 4000,
+                .Idle(at) => now >= at / 1_000_000 + 65_000,
+                _ => false,
+            }
+            if due {
+                // The reactor owns close and poll deregistration.
+                let _ = try std.os.Libc.shutdown(table.keys_view()[i],2)
+            }
+        }
+    })
+}
+
+priv fn evict_idle(mut table: std.Map<i32,Peer>) needs { std.os.Libc } {
+    let oldest = 0u64
+    let victim: Option<i32> = .None
+    for i in 0..table.len() {
+        if table.values_view()[i] is .Idle(at) && (victim.is_none() || at < oldest) {
+            oldest = at
+            victim = .Some(table.keys_view()[i])
+        }
+    }
+    if victim is .Some(raw) {
+        table.insert(raw,.Busy)
+        let _ = try std.os.Libc.shutdown(raw,2)
+    }
+}
+
+priv layer Connections(limit: u64, peers: std.sync.Mutex<std.Map<i32,Peer>>): std.sys.Net needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        let raw = fd.borrow().raw_fd()
+        let now = std.sys.Clock.now() / 1_000_000
+        std.sync.Mutex.with(peers, |mut table: std.Map<i32,Peer>| {
+            if table.len() >= limit - 1 { evict_idle(mut table) }
+            table.insert(raw,.First(now))
+        })
+        move fd
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        std.sync.Mutex.with(peers, |mut table: std.Map<i32,Peer>| { let _ = table.remove(raw) })
+        std.sys.Net.close(move fd)?
+    }
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let before = into.len()
+        let n = std.sys.Net.recv_upto(fd,mut into,max_bytes)?
+        if n == 0 { return 0 }
+        let raw = fd.borrow().raw_fd()
+        let data = into.view_of()
+        std.sync.Mutex.with(peers, |mut table: std.Map<i32,Peer>| {
+            let peer = table.get_cloned(raw) ?? return
+            if peer is .First {
+                // Include a delimiter split across two reads.
+                let from = if before >= 3 { before - 3 } else { 0 }
+                if from > data.len || std.bytes.find(data,from,data.len,"\r\n\r\n") == data.len { return }
+            } else if !(peer is .Idle) { return }
+            table.insert(raw,.Busy)
+        })
+        n
+    }
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let stream = std.sync.Mutex.with(peers, |mut table: std.Map<i32,Peer>| -> bool {
+            table.get_cloned(raw) is .Some(.Stream)
+        })
+        let data = tx.view_of()
+        if !stream && from == 0 && std.bytes.starts_with(data,"HTTP/") {
+            let end = std.bytes.find(data,0,data.len,"\r\n\r\n")
+            if std.bytes.find(data,0,end,"text/event-stream") < end {
+                // Nonblocking writes can still wait for kernel packet memory.
+                // Limit unacknowledged bytes before even sending the SSE head.
+                std.os.set_option(fd,std.os.SOL_SOCKET,std.os.SO_SNDBUF,8192) ?? fail std.sys.IoError { kind: .Denied, path: "" }
+                std.sync.Mutex.with(peers, |mut table: std.Map<i32,Peer>| { table.insert(raw,.Stream) })
+                stream = true
+            }
+        }
+        let n = std.sys.Net.send_from(fd,tx,from) catch {
+            err => {
+                if stream { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
+                fail err
+            },
+        }
+        if stream && from + n < data.len { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
+        if !stream && from + n == data.len && !std.bytes.starts_with(data,"HTTP/1.1 100") {
+            let now = std.sys.Clock.now()
+            std.sync.Mutex.with(peers, |mut table: std.Map<i32,Peer>| { table.insert(raw,.Idle(now)) })
+        }
+        n
+    }
+
+    ..
+}

@@ -41,7 +41,7 @@ priv fn send_hook(req: http.ClientRequest) -> http.ClientResponse
     }
 }
 
-priv fn deliver(handle: http.ServerHandle, ch: std.sync.Channel<Request>, push: systole.core.Push, j: systole.core.Claimed)
+priv fn deliver(handle: Control, ch: std.sync.Channel<Request>, push: systole.core.Push, j: systole.core.Claimed)
     needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     let failed = systole.core.Op.Fail { lease: j.lease, error: "Webhook delivery failed", retry: .Policy }
@@ -54,7 +54,7 @@ priv fn deliver(handle: http.ServerHandle, ch: std.sync.Channel<Request>, push: 
         },
     }
     // The scheduler returns interrupted leases through the writer.
-    if handle.is_stopping() || std.tasks.scope_cancelled() { return }
+    if stopping(handle) || std.tasks.scope_cancelled() { return }
     if (try submit(ch,move op)).is_err() { return }
 }
 
@@ -65,14 +65,14 @@ priv struct Delivery { push: systole.core.Push, job: systole.core.Claimed }
 
 priv struct InFlight { queue: str, lease: systole.core.Lease }
 
-priv fn courier(handle: http.ServerHandle, work: std.sync.Channel<Delivery>, done: std.sync.Channel<systole.core.Lease>, wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>)
+priv fn courier(handle: Control, work: std.sync.Channel<Delivery>, done: std.sync.Channel<systole.core.Lease>, wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>)
     needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     while !std.tasks.scope_cancelled() {
         let item = work.recv() ?? break
         if work.is_closed() { break }
         deliver(handle,ch,item.push,item.job)
-        if handle.is_stopping() { break }
+        if stopping(handle) { break }
         let _ = done.try_send(item.job.lease)
         let _ = wake.try_send(false)
     }
@@ -81,13 +81,13 @@ priv fn courier(handle: http.ServerHandle, work: std.sync.Channel<Delivery>, don
 // Only the scheduler updates the active list. Work plus completed messages
 // can never exceed the number of slots, even with a slow or stuck endpoint.
 priv fn schedule_push(mut active: Vec<InFlight>, work: std.sync.Channel<Delivery>, done: std.sync.Channel<systole.core.Lease>,
-                      wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: http.ServerHandle, tls: bool)
+                      wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: Control, tls: bool)
     needs { sql.Db }
 {
     let configured = false
     let cursor: u64 = 0
     let first = true
-    while !handle.is_stopping() && !ch.is_closed() {
+    while !stopping(handle) && !ch.is_closed() {
         let refresh = first
         first = false
         if !refresh {
@@ -113,7 +113,7 @@ priv fn schedule_push(mut active: Vec<InFlight>, work: std.sync.Channel<Delivery
         let queues = systole.core.push_queues() ?? continue
         configured = !queues.is_empty()
         for _ in 0..queues.len() {
-            if handle.is_stopping() || ch.is_closed() { return }
+            if stopping(handle) || ch.is_closed() { return }
             if active.len() == MAX_DELIVERIES { break }
             if cursor >= queues.len() { cursor = 0 }
             let q = queues.get_view(cursor) ?? break
@@ -137,7 +137,7 @@ priv fn schedule_push(mut active: Vec<InFlight>, work: std.sync.Channel<Delivery
     }
 }
 
-priv fn push_loop(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: http.ServerHandle, tls: bool, scheduler_done: std.sync.WaitFlag)
+priv fn push_loop(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: Control, tls: bool, scheduler_done: std.sync.WaitFlag)
     needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks }
 {
     let work = std.sync.Channel.new<Delivery>(MAX_DELIVERIES)

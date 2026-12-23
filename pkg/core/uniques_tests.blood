@@ -1,0 +1,69 @@
+namespace systole.core
+
+const U: i64 = 9_000_000
+
+priv fn keyed(for_ms: Option<i64>) -> NewJob { NewJob { queue: "q", unique: .Some(Unique { key: "k", for_ms }) } }
+
+priv fn enqueue_one(now: i64, j: NewJob) -> Enqueued needs { sql.Db, Zones } fails { sql.Error } {
+    let .Enqueued { jobs } = run(now, .Enqueue { jobs: [j.clone()] })? else { fail .Usage }
+    jobs[0]
+}
+
+test "a unique key blocks duplicates until its job finishes" {
+    provide { TestDb } {
+        migrate()?
+        assert enqueue_one(U, keyed(.None))? == Enqueued { id: 1, duplicate: false }
+        assert enqueue_one(U, keyed(.None))? == Enqueued { id: 1, duplicate: true }
+        assert enqueue_one(U, NewJob { queue: "other", ..keyed(.None) })? == Enqueued { id: 2, duplicate: false }
+        let a = take(U, "q")?
+        assert enqueue_one(U, keyed(.None))?.duplicate
+        let _ = finish_one(U, a.lease)?
+        assert enqueue_one(U, keyed(.None))? == Enqueued { id: 3, duplicate: false }
+        let _ = run(U, .Cancel { id: 3 })?
+        assert enqueue_one(U, keyed(.None))? == Enqueued { id: 4, duplicate: false }
+        let b = take(U, "q")?
+        let _ = run(U, .Fail { lease: b.lease, error: "x", retry: .Never })?
+        assert !enqueue_one(U, keyed(.None))?.duplicate
+        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 1, completed: 1, failed: 1, cancelled: 1 }
+    }
+}
+
+test "a unique window counts from creation, whatever happens to the job" {
+    provide { TestDb } {
+        migrate()?
+        let week: i64 = 7 * 86_400_000
+        let _ = enqueue_one(U, keyed(.Some(week)))?
+        let _ = finish_one(U, take(U, "q")?.lease)?
+        assert enqueue_one(U + 1, keyed(.Some(week)))?.duplicate
+        let _ = tick(U + 2 * 86_400_000)?
+        assert find_job(1)? is .None
+        assert enqueue_one(U + week - 1, keyed(.Some(week)))?.duplicate
+        assert enqueue_one(U + week, keyed(.Some(week)))? == Enqueued { id: 2, duplicate: false }
+        assert enqueue_one(U + week, keyed(.Some(week)))?.duplicate
+        let _ = tick(U + 2 * week)?
+        assert sql"SELECT count(*) FROM uniques".scalar<i64>()? == 0
+    }
+}
+
+test "a duplicate inside one batch gets the first one's id" {
+    provide { TestDb } {
+        migrate()?
+        let reply = run(U, .Enqueue { jobs: [keyed(.None), NewJob { queue: "q" }, keyed(.None)] })?
+        assert reply == Reply.Enqueued { jobs: [Enqueued { id: 1, duplicate: false }, Enqueued { id: 2, duplicate: false }, Enqueued { id: 1, duplicate: true }] }
+    }
+}
+
+test "a retry takes its unique key back, unless another job has it" {
+    provide { TestDb } {
+        migrate()?
+        let _ = enqueue_one(U, keyed(.None))?
+        let _ = run(U, .Cancel { id: 1 })?
+        let _ = enqueue_one(U, keyed(.None))?
+        assert is_conflict(run(U, .Retry { id: 1 })?)
+        assert job(1)?.state == .Cancelled
+        let _ = run(U, .Cancel { id: 2 })?
+        assert run(U, .Retry { id: 1 })? == Reply.Moved { state: .Ready }
+        assert enqueue_one(U, keyed(.None))? == Enqueued { id: 1, duplicate: true }
+        assert is_conflict(run(U, .Retry { id: 2 })?)
+    }
+}

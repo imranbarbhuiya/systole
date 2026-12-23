@@ -1,0 +1,101 @@
+import type { Transport } from "./http.ts";
+import { decode, type Json } from "./json.ts";
+import { backoff, delay, monotonic } from "./time.ts";
+
+export interface ServerEvent {
+  event: string;
+  data: Json;
+}
+
+/** Splits a server-sent event stream into events, whatever way the chunks fall. */
+export class EventParser {
+  #buffer = "";
+  #event = "";
+  #data: string[] = [];
+
+  push(text: string): ServerEvent[] {
+    this.#buffer += text;
+    const events: ServerEvent[] = [];
+    // A lone "\r" at the end may be half of "\r\n", so it waits for the next chunk.
+    for (let match; (match = /\r\n|\n|\r(?!$)/.exec(this.#buffer)) !== null; ) {
+      const line = this.#buffer.slice(0, match.index);
+      this.#buffer = this.#buffer.slice(match.index + match[0].length);
+      const event = this.#line(line);
+      if (event) events.push(event);
+    }
+    return events;
+  }
+
+  #line(line: string): ServerEvent | undefined {
+    if (line === "") {
+      const text = this.#data.join("\n");
+      const event = this.#event;
+      this.#data = [];
+      this.#event = "";
+      if (text === "") return undefined;
+      try {
+        return { event, data: decode(text) };
+      } catch {
+        return undefined; // Events are hints: the regular claim covers one we can't read.
+      }
+    }
+    const colon = line.indexOf(":");
+    const field = colon < 0 ? line : line.slice(0, colon);
+    const value = colon < 0 ? "" : line.slice(colon + 1).replace(/^ /, "");
+    if (field === "event") this.#event = value;
+    if (field === "data") this.#data.push(value);
+    return undefined;
+  }
+}
+
+export interface EventStreamOptions {
+  transport: Transport;
+  queues: readonly string[];
+  signal: AbortSignal;
+  /** Reconnects when nothing, not even a comment, arrives for this long. */
+  idleMs: number;
+  onOpen: () => void;
+  onEvent: (event: ServerEvent) => void;
+  onError: (error: unknown) => void;
+}
+
+/** Keeps one event stream open until `signal` aborts. Never rejects. */
+export async function listen(options: EventStreamOptions): Promise<void> {
+  const path = `/v1/events?queues=${options.queues.map(encodeURIComponent).join(",")}`;
+  let failures = 0;
+  while (!options.signal.aborted) {
+    const connection = new AbortController();
+    const close = () => connection.abort(options.signal.reason);
+    options.signal.addEventListener("abort", close);
+    let openedAt: number | undefined;
+    let idle: ReturnType<typeof setTimeout> | undefined;
+    const alive = () => {
+      clearTimeout(idle);
+      idle = setTimeout(() => connection.abort(new Error("the event stream went quiet")), options.idleMs);
+    };
+    try {
+      alive();
+      const body = await options.transport.open(path, connection.signal);
+      openedAt = monotonic();
+      options.onOpen();
+      const reader = body.getReader();
+      const parser = new EventParser();
+      const text = new TextDecoder();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        alive();
+        for (const event of parser.push(text.decode(value, { stream: true }))) options.onEvent(event);
+      }
+    } catch (error) {
+      if (!options.signal.aborted && failures === 0) options.onError(error);
+    } finally {
+      clearTimeout(idle);
+      options.signal.removeEventListener("abort", close);
+      connection.abort();
+    }
+    // A server that accepts and then hangs up must not reset the backoff.
+    failures = openedAt !== undefined && monotonic() - openedAt > 5_000 ? 0 : failures + 1;
+    await delay(backoff(Math.max(failures - 1, 0), 250, 15_000), options.signal);
+  }
+}

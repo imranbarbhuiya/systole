@@ -1,0 +1,151 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Systole, SystoleError, defineJobs, payload, type Json, type StandardSchema } from "../src/index.ts";
+import { Network, connect, newQueue, token, url } from "./harness.ts";
+
+const code = (expected: string) => (error: unknown) => error instanceof SystoleError && error.code === expected;
+
+/** A hand-written validator, as any Standard Schema library would make. */
+const resize: StandardSchema<{ width: number }, { width: number; height: number }> = {
+  "~standard": {
+    version: 1,
+    vendor: "test",
+    validate: (value) =>
+      typeof value === "object" && value !== null && "width" in value && typeof value.width === "number"
+        ? { value: { width: value.width, height: value.width } }
+        : { issues: [{ message: "expected a number", path: ["width"] }] },
+  },
+};
+
+test("a job keeps what it was enqueued with", async () => {
+  const client = connect();
+  const queue = newQueue();
+  const runAt = Date.now() + 60_000;
+  const { id, duplicate } = await client.enqueue({
+    queue, name: "welcome", payload: { to: "ada@example.com" }, priority: 7, runAt: new Date(runAt), maxAttempts: 2,
+    backoff: { kind: "fixed", baseMs: 5 }, uniqueKey: "ada",
+  });
+  assert.equal(duplicate, false);
+  const job = await client.jobs.get(id);
+  assert.ok(job);
+  assert.deepEqual(job.payload, { to: "ada@example.com" });
+  assert.deepEqual([job.queue, job.name, job.state, job.priority, job.runAt], [queue, "welcome", "scheduled", 7, runAt]);
+  assert.deepEqual([job.maxAttempts, job.backoff.kind, job.backoff.baseMs, job.uniqueKey], [2, "fixed", 5, "ada"]);
+  assert.deepEqual(await client.enqueue({ queue, uniqueKey: "ada" }), { id, duplicate: true });
+});
+
+test("a batch is all or nothing, and lists page from the newest", async () => {
+  const client = connect();
+  const queue = newQueue();
+  await assert.rejects(client.enqueueMany([{ queue }, { queue, delayMs: 1, runAt: 1 }]), code("invalid"));
+  const ids = (await client.enqueueMany([{ queue, name: "a" }, { queue, name: "b" }, { queue, name: "c" }])).map((job) => job.id);
+  const [newest, ...rest] = await client.jobs.list({ queue, limit: 1 });
+  assert.deepEqual([newest?.id, rest.length], [ids[2], 0]);
+  assert.deepEqual((await client.jobs.list({ queue, before: ids[2] })).map((job) => job.id), [ids[1], ids[0]]);
+  assert.deepEqual((await client.jobs.list({ queue, name: "b", state: "ready" })).map((job) => job.id), [ids[1]]);
+});
+
+test("cancel, retry and typed errors", async () => {
+  const client = connect();
+  const { id } = await client.enqueue({ queue: newQueue() });
+  assert.equal(await client.jobs.cancel(id), "cancelled");
+  assert.equal(await client.jobs.retry(id), "ready");
+  await assert.rejects(client.jobs.retry(id), code("conflict"));
+  await assert.rejects(client.jobs.cancel("999999999"), code("not_found"));
+  assert.equal(await client.jobs.get("999999999"), null);
+  await assert.rejects(client.enqueue({ queue: "" }), TypeError);
+  await assert.rejects(client.signal(id, ".."), TypeError);
+});
+
+test("a wrong token is unauthorized", { skip: token === undefined }, async () => {
+  await assert.rejects(new Systole({ url, token: "wrong" }).queues.list(), code("unauthorized"));
+});
+
+test("a lost answer repeats an enqueue only with a unique key", async () => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  network.fault = () => (network.sent.length === 1 ? "unanswered" : undefined);
+  await assert.rejects(client.enqueue({ queue }), code("network"));
+  assert.equal(network.sent.length, 1);
+
+  network.sent.length = 0;
+  assert.equal((await client.enqueue({ queue, uniqueKey: "k" })).duplicate, true);
+  assert.equal(network.sent.length, 2);
+  assert.equal((await client.jobs.list({ queue })).length, 2);
+
+  network.sent.length = 0;
+  await assert.rejects(client.enqueueMany([{ queue, uniqueKey: "l" }, { queue }]), code("network"));
+  assert.equal(network.sent.length, 1);
+});
+
+test("queues and schedules", async () => {
+  const client = connect();
+  const queue = newQueue();
+  await client.queues.update(queue, { paused: true, maxActive: 3, rateLimit: { limit: 5, perMs: 1000 } });
+  await client.queues.update(queue, { paused: false });
+  const settings = await client.queues.get(queue);
+  assert.deepEqual([settings.paused, settings.maxActive, settings.rateLimit, settings.push], [false, 3, { limit: 5, perMs: 1000 }, null]);
+  await client.queues.update(queue, { rateLimit: null });
+  assert.equal((await client.queues.get(queue)).rateLimit, null);
+
+  const name = newQueue();
+  await client.schedules.put(name, { cron: "0 9 * * 1-5", timezone: "Asia/Kolkata", job: { queue, name: "report" } });
+  const schedule = (await client.schedules.list()).find((candidate) => candidate.name === name);
+  assert.deepEqual([schedule?.cron, schedule?.everyMs, schedule?.timezone, schedule?.paused], ["0 9 * * 1-5", null, "Asia/Kolkata", false]);
+  await client.schedules.run(name);
+  assert.deepEqual((await client.jobs.list({ queue })).map((job) => [job.name, job.schedule]), [["report", name]]);
+  assert.equal((await client.queues.list()).find((candidate) => candidate.name === queue)?.counts.ready, 1);
+  await client.schedules.delete(name);
+  await assert.rejects(client.schedules.run(name), code("not_found"));
+});
+
+test("defined jobs check payloads and types", async () => {
+  const jobs = defineJobs({ resize, note: payload<{ at: Date; text?: string }>(), ping: payload<undefined>() });
+  const client = new Systole({ url, token, jobs });
+  const queue = newQueue();
+  const { id } = await client.enqueue({ queue, name: "resize", payload: { width: 3 } });
+  // The input travels, not the validator's output.
+  assert.deepEqual((await client.jobs.get(id))?.payload, { width: 3 });
+  await client.enqueue({ queue, name: "ping" });
+  await client.enqueue({ queue, name: "note", payload: { at: new Date() } });
+  // @ts-expect-error The width must be a number.
+  await assert.rejects(client.enqueue({ queue, name: "resize", payload: { width: "3" } }), /width: expected a number/);
+  // @ts-expect-error The payload is required.
+  await assert.rejects(client.enqueue({ queue, name: "resize" }), /expected a number/);
+  // @ts-expect-error There is no such job.
+  await assert.rejects(client.enqueue({ queue, name: "resise", payload: { width: 3 } }), /not one of the defined jobs/);
+});
+
+test("the address and the token come from the environment", async () => {
+  const before = { ...process.env };
+  try {
+    Object.assign(process.env, { SYSTOLE_URL: `${url}/`, SYSTOLE_TOKEN: token ?? "" });
+    const queues: unknown = await new Systole().queues.list();
+    assert.ok(Array.isArray(queues));
+  } finally {
+    process.env = before;
+  }
+});
+
+test("answers that aren't the server's", async () => {
+  const answer = (status: number, text: string) => new Systole({ url, retries: 0, fetch: async () => new Response(text, { status }) });
+  await assert.rejects(answer(502, "<html>").queues.list(), code("unexpected_response"));
+  await assert.rejects(answer(200, "<html>").queues.list(), code("unexpected_response"));
+  await assert.rejects(answer(200, "{}").queues.list(), code("unexpected_response"));
+  const slow = new Systole({
+    url, retries: 0, timeoutMs: 20,
+    fetch: (_, init) => new Promise((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(init.signal?.reason))),
+  });
+  await assert.rejects(slow.queues.list(), code("network"));
+});
+
+// Only for the type checker.
+export function types(value: Json): Json {
+  const jobs = defineJobs({ resize, note: payload<{ at: Date; text?: string }>() });
+  const client = new Systole({ jobs });
+  void (() => client.schedules.put("s", { cron: "@daily", job: { queue: "q", name: "resize", payload: { width: 1 } } }));
+  // @ts-expect-error Either cron or everyMs.
+  void (() => client.schedules.put("s", { cron: "@daily", everyMs: 1000, job: { queue: "q", name: "resize", payload: { width: 1 } } }));
+  return value;
+}

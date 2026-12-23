@@ -1,0 +1,307 @@
+import { getTransport, type Systole } from "./client.ts";
+import { Completer } from "./completer.ts";
+import {
+  JobCancelledError,
+  JobError,
+  LeaseLostError,
+  ParkSignal,
+  SwallowedParkError,
+  SystoleError,
+  WorkerStoppedError,
+} from "./errors.ts";
+import { listen, type ServerEvent } from "./events.ts";
+import { byteLength, checkName, encode } from "./json.ts";
+import { LeaseApi } from "./lease-api.ts";
+import { Run, describe, type JobContext, type JobInfo } from "./run.ts";
+import { validate, type JobDefinitions, type PayloadOutput, type UntypedJobs } from "./schema.ts";
+import { backoff, delay, monotonic } from "./time.ts";
+import { Fields, type Claimed } from "./wire.ts";
+
+/** What it returns becomes the job's result. Throwing fails the attempt. */
+export type Handler<Payload> = (payload: Payload, ctx: JobContext) => unknown;
+
+export type Handlers<Jobs extends JobDefinitions> = string extends keyof Jobs
+  ? Readonly<Record<string, Handler<PayloadOutput<Jobs[string]>>>>
+  : { readonly [K in keyof Jobs & string]?: Handler<PayloadOutput<Jobs[K]>> };
+
+export interface WorkerOptions<Jobs extends JobDefinitions = UntypedJobs> {
+  queues: readonly string[];
+  /** By job name. A job without a handler here fails its attempt. */
+  handlers: Handlers<Jobs>;
+  /** How many jobs may run at once. Default 10. */
+  concurrency?: number | undefined;
+  /** 1 s to 1 h. Heartbeats go out every third of it. Default 30 s. */
+  leaseMs?: number | undefined;
+  /** How often to claim without being told of new work. Default 15 s. */
+  pollIntervalMs?: number | undefined;
+  /** Shown on the jobs it runs. Default: a random name. */
+  name?: string | undefined;
+  /**
+   * Hears of failed handlers, lost leases and connection trouble. `job` is missing when the error
+   * is about no job in particular. Default: `console.error`.
+   */
+  onError?: ((error: unknown, job?: JobInfo) => void) | undefined;
+}
+
+/** How many jobs one claim may ask for. */
+const MAX_CLAIM = 100;
+/** The server's limit for one body, less some room for the rest of it. */
+const MAX_RESULT_BYTES = 1024 * 1024 - 1024;
+/** The server sends a comment every 15 s. */
+const STREAM_IDLE_MS = 45_000;
+/** How long `stop()` waits for handlers after it aborted their signal. */
+const GRACE_MS = 1_000;
+
+export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
+  readonly name: string;
+  readonly #definitions: Jobs | undefined;
+  readonly #options: WorkerOptions<Jobs>;
+  readonly #concurrency: number;
+  readonly #leaseMs: number;
+  readonly #pollMs: number;
+  readonly #transport: ReturnType<typeof getTransport>;
+  readonly #api: LeaseApi;
+  readonly #completer: Completer;
+  readonly #runs = new Map<Run, Promise<void>>();
+  /** Aborts when `stop()` is called: no more claims. */
+  readonly #stopping = new AbortController();
+  #claiming: Promise<void> | undefined;
+  #stopped: Promise<void> | undefined;
+  /** Whether a claim may find something. */
+  #mayHaveWork = true;
+  #lastClaim = 0;
+  #wake: () => void = () => {};
+
+  constructor(client: Systole<Jobs>, options: WorkerOptions<Jobs>) {
+    this.#concurrency = whole("concurrency", options.concurrency ?? 10, 1, Number.MAX_SAFE_INTEGER);
+    this.#leaseMs = whole("leaseMs", options.leaseMs ?? 30_000, 1_000, 3_600_000);
+    this.#pollMs = whole("pollIntervalMs", options.pollIntervalMs ?? 15_000, 1, 3_600_000);
+    if (options.queues.length === 0) throw new TypeError("A worker needs at least one queue");
+    for (const queue of options.queues) checkName("queue", queue);
+    this.name = checkName("worker name", options.name ?? `worker-${crypto.randomUUID().slice(0, 8)}`);
+    this.#options = options;
+    this.#definitions = client.definitions;
+    this.#transport = getTransport(client);
+    this.#api = new LeaseApi(this.#transport);
+    this.#completer = new Completer(this.#api, Math.min(this.#leaseMs / 2, 10_000));
+  }
+
+  /** How many jobs are running here now. */
+  get running(): number {
+    return this.#runs.size;
+  }
+
+  /** Starts to claim and run jobs. Returns at once. */
+  start(): this {
+    if (this.#stopping.signal.aborted) throw new Error("A stopped worker can't start again. Make a new one.");
+    if (this.#claiming) return this;
+    void listen({
+      transport: this.#transport,
+      queues: this.#options.queues,
+      signal: this.#stopping.signal,
+      idleMs: STREAM_IDLE_MS,
+      onOpen: () => this.#look(), // Events may have passed while there was no stream.
+      onEvent: (event) => this.#onEvent(event),
+      onError: (error) => this.#report(error),
+    });
+    this.#claiming = this.#claimLoop();
+    return this;
+  }
+
+  /**
+   * Stops claiming, and resolves when the running jobs are done. After `timeoutMs` (default 25 s) it
+   * aborts their `ctx.signal`, gives them one more second and lets go of the rest, which run again
+   * elsewhere once their lease ends.
+   */
+  stop(options: { timeoutMs?: number } = {}): Promise<void> {
+    this.#stopped ??= this.#stop(options.timeoutMs ?? 25_000);
+    return this.#stopped;
+  }
+
+  async #stop(timeoutMs: number): Promise<void> {
+    this.#stopping.abort(new WorkerStoppedError("The worker is stopping"));
+    this.#wake();
+    const idle = this.#idle();
+    if (await within(idle, timeoutMs)) return;
+    for (const run of this.#runs.keys()) run.interrupt();
+    if (await within(idle, GRACE_MS)) return;
+    for (const run of this.#runs.keys()) {
+      this.#report(new WorkerStoppedError("The handler did not stop in time. The job runs again when its lease ends."), run);
+      run.close();
+    }
+  }
+
+  async #idle(): Promise<void> {
+    await this.#claiming;
+    await Promise.all(this.#runs.values());
+  }
+
+  #look(): void {
+    this.#mayHaveWork = true;
+    this.#wake();
+  }
+
+  #onEvent({ event, data }: ServerEvent): void {
+    if (event === "ready") return this.#look();
+    if (event !== "job") return;
+    try {
+      const job = new Fields(data);
+      if (job.state() !== "cancelled") return;
+      const id = job.string("id");
+      for (const run of this.#runs.keys()) if (run.id === id) void run.check();
+    } catch {
+      // An event we can't read is a lost hint. The next heartbeat brings the same news.
+    }
+  }
+
+  async #claimLoop(): Promise<void> {
+    const stopping = this.#stopping.signal;
+    let failures = 0;
+    while (!stopping.aborted) {
+      const free = this.#concurrency - this.#runs.size;
+      if (free <= 0 || !this.#mayHaveWork) {
+        await this.#sleepUntilWoken(free > 0);
+        continue;
+      }
+      // Before the request, so that an event during it leads to another claim.
+      this.#mayHaveWork = false;
+      const limit = Math.min(free, MAX_CLAIM);
+      const askedAt = monotonic();
+      this.#lastClaim = askedAt;
+      try {
+        const jobs = await this.#api.claim(this.#options.queues, limit, this.name, this.#leaseMs);
+        failures = 0;
+        for (const job of jobs) this.#begin(job, askedAt);
+        if (jobs.length >= limit) this.#mayHaveWork = true;
+      } catch (error) {
+        if (failures === 0) this.#report(error); // Once per outage.
+        this.#mayHaveWork = true;
+        await delay(backoff(failures++, 250, 15_000), stopping);
+      }
+    }
+  }
+
+  /** Until there may be work, a slot is free or it is time to claim anyway. */
+  async #sleepUntilWoken(poll: boolean): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await new Promise<void>((resolve) => {
+      this.#wake = resolve;
+      if (poll) timer = setTimeout(() => this.#look(), Math.max(0, this.#lastClaim + this.#pollMs - monotonic()));
+    });
+    clearTimeout(timer);
+  }
+
+  #begin(job: Claimed, askedAt: number): void {
+    const run = new Run(this.#api, job, this.#leaseMs, askedAt);
+    const done = (this.#stopping.signal.aborted ? this.#putBack(run) : this.#run(run, job))
+      .catch((error: unknown) => this.#report(error, run))
+      .finally(() => {
+        run.close();
+        this.#runs.delete(run);
+        this.#wake();
+      });
+    this.#runs.set(run, done);
+  }
+
+  /** Gives a job back without using up its attempt, which only a wait does. */
+  #putBack(run: Run): Promise<void> {
+    return this.#api.wait(run.lease, run.id, undefined, 1, run.leaseSignal);
+  }
+
+  async #run(run: Run, job: Claimed): Promise<void> {
+    let outcome: { value: unknown } | { error: unknown };
+    try {
+      outcome = { value: await this.#handle(run, job) };
+    } catch (error) {
+      outcome = { error };
+    }
+    await run.settle();
+
+    const { signal: handlerSignal } = run.context;
+    const lease = run.leaseSignal;
+    if (lease.aborted) {
+      // Whatever the handler made of it, the job is no longer ours to complete or fail.
+      if (lease.reason instanceof ParkSignal) {
+        if (!("error" in outcome) || !causedBy(outcome.error, lease.reason)) {
+          this.#report(
+            new SwallowedParkError(
+              "The handler went on after its job was parked, so its outcome is ignored. Rethrow the error in your catch block when isParkSignal(error) is true.",
+              "error" in outcome ? { cause: outcome.error } : {},
+            ),
+            run,
+          );
+        }
+      } else if (!(lease.reason instanceof JobCancelledError)) {
+        this.#report(lease.reason, run);
+      }
+      return;
+    }
+
+    if ("error" in outcome) {
+      const { error } = outcome;
+      if (handlerSignal.aborted && causedBy(error, handlerSignal.reason)) return this.#putBack(run);
+      this.#report(error, run);
+      const { retry, retryInMs } = retryOf(error);
+      return this.#api.fail(run.lease, run.id, { error: describe(error), ...(retry ? {} : { retry }), retryInMs }, lease);
+    }
+
+    let result: string | undefined;
+    try {
+      result = outcome.value === undefined ? undefined : encode(outcome.value);
+      if (result !== undefined && byteLength(result) > MAX_RESULT_BYTES) throw new JobError("The result is larger than 1 MiB");
+    } catch (error) {
+      // The work is done, so running it again would only repeat it.
+      this.#report(error, run);
+      return this.#api.fail(run.lease, run.id, { error: `The result can't be saved: ${describe(error)}`, retry: false }, lease);
+    }
+    await this.#completer.complete({ id: run.id, lease: run.lease, result }, lease);
+  }
+
+  async #handle(run: Run, job: Claimed): Promise<unknown> {
+    const { handlers } = this.#options;
+    // The type of `handlers` ties each name to its payload. That can't be followed through a name
+    // known only at run time, so the definition checks the payload instead.
+    const handler = Object.hasOwn(handlers, job.name) ? (handlers as Readonly<Record<string, Handler<unknown> | undefined>>)[job.name] : undefined;
+    if (!handler) throw new JobError(`This worker has no handler for "${job.name}"`);
+    const definitions = this.#definitions;
+    const definition = definitions && Object.hasOwn(definitions, job.name) ? definitions[job.name] : undefined;
+    const payload = definition ? await validate(`The payload of "${job.name}"`, definition, job.payload) : job.payload;
+    return handler(payload, run.context);
+  }
+
+  #report(error: unknown, job?: JobInfo): void {
+    const { onError } = this.#options;
+    try {
+      if (onError) onError(error, job && { id: job.id, queue: job.queue, name: job.name, attempt: job.attempt, maxAttempts: job.maxAttempts });
+      else if (job) console.error(`systole: job ${job.id} ("${job.name}" in "${job.queue}", attempt ${job.attempt})`, error);
+      else console.error("systole:", error);
+    } catch (thrown) {
+      console.error("systole: onError threw", thrown);
+    }
+  }
+}
+
+function whole(what: string, value: number, min: number, max: number): number {
+  if (!Number.isInteger(value) || value < min || value > max) throw new TypeError(`${what} must be a whole number from ${min} to ${max}, not ${value}`);
+  return value;
+}
+
+/** Whether the promise settles in time. */
+async function within(promise: Promise<void>, ms: number): Promise<boolean> {
+  const timer = new AbortController();
+  const settled = await Promise.race([promise.then(() => true), delay(ms, timer.signal).then(() => false)]);
+  timer.abort();
+  return settled;
+}
+
+/** Timers and streams wrap an abort reason in an error of their own, as its `cause`. */
+function causedBy(error: unknown, reason: unknown): boolean {
+  return error === reason || (error instanceof Error && error.cause === reason);
+}
+
+function retryOf(error: unknown): { retry: boolean; retryInMs?: number | undefined } {
+  if (error instanceof JobError) return { retry: error.retry, retryInMs: error.retry ? error.retryInMs : undefined };
+  // Too large or malformed today is too large or malformed tomorrow.
+  if (error instanceof SystoleError && (error.code === "too_large" || error.code === "invalid")) return { retry: false };
+  return { retry: true };
+}

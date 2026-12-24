@@ -86,7 +86,7 @@ async function after() {
   }
   await post("jobs", { queue: "next", after: { jobs: [a] }, delay_ms: 5 }, 400, "invalid");
   const { id } = await add("next", { after: { jobs: [b, a, b] } });
-  assert.deepEqual((await get("jobs/" + id)).after, [{ id: a, state: "ready" }, { id: b, state: "ready" }]);
+  assert.deepEqual((await get("jobs/" + id)).after, [{ id: a, state: "ready", waiting: true }, { id: b, state: "ready", waiting: true }]);
   assert.equal((await get("jobs/" + a)).after, null);
   assert.equal((await counts("next")).blocked, 1);
   assert.deepEqual((await get("jobs?state=blocked")).jobs.map(j => j.id), [id]);
@@ -98,12 +98,12 @@ async function after() {
   }
   let text = "";
   for await (const chunk of stream.body) if ((text += Buffer.from(chunk)).includes("event: ready")) break;
-  assert.deepEqual((await claim("next"))[0].after, [{ id: a, state: "completed" }, { id: b, state: "completed" }]);
+  assert.deepEqual((await claim("next"))[0].after, [{ id: a, state: "completed", waiting: false }, { id: b, state: "completed", waiting: false }]);
 
   const { jobs, then } = await post("jobs/batch", { jobs: Array(3).fill({ queue: "many" }), then: { job: { queue: "last" }, when: "finished" } });
   assert.deepEqual([jobs.length, then.duplicate, then.replaced, await state(then.id)], [3, false, false, "blocked"]);
   for (const j of jobs) await post(`jobs/${j.id}/cancel`);
-  assert.deepEqual((await claim("last"))[0].after, jobs.map(j => ({ id: j.id, state: "cancelled" })));
+  assert.deepEqual((await claim("last"))[0].after, jobs.map(j => ({ id: j.id, state: "cancelled", waiting: false })));
   assert.ok(!("then" in await post("jobs/batch", { jobs: [{ queue: "many" }] })));
   for (const bad of [null, {}, { job: { queue: "last" }, x: 1 }, { job: { queue: "last", delay_ms: 1 } }, { job: { queue: "last", after: { jobs: [a] } } }]) {
     await post("jobs/batch", { jobs: [{ queue: "many" }], then: bad }, 400, "invalid");

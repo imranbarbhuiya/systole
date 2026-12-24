@@ -962,8 +962,8 @@ function jobView(id) {
 			const awaited = steps.filter((x) => x.key.startsWith('$wait:')).map((x) => ({ name: x.key.slice(6), until: x.result }))
 				.filter((w) => !has(w.name) && !steps.some((x) => x.key === '$timeout:' + w.name));
 			const can = { retry: RETRY.includes(j.state), cancel: CANCEL.includes(j.state), run: j.state === 'scheduled', settle: j.state === 'held' };
-			const after = j.after || [], ended = (x) => ['completed', 'failed', 'cancelled', null].includes(x.state);
-			const failed = after.filter((x) => x.state === 'failed' || x.state === 'cancelled');
+			const after = j.after || [], waiting = after.filter((x) => x.waiting);
+			const failed = waiting.filter((x) => x.state === 'failed' || x.state === 'cancelled');
 			const open = can.cancel;
 			swap(side,
 				part('payload', j.payload, () => h('section.sec', h('h2', 'Payload'), block('Payload', json(j.payload)))),
@@ -1007,10 +1007,10 @@ function jobView(id) {
 				part('held', j.state, () => can.settle && h('section.card.pad.callout.stack',
 					h('h3', 'Was its work done?'),
 					h('p.mute', 'The last attempt ended without an answer, so nobody knows. Look where the job does its work. If it was done, mark it as done. If not, retry it. If its worker comes back, it goes on by itself.'))),
-				part('after', [j.state, after], () => after.length > 0 && h('section.sec', h('h2', j.state === 'blocked' ? `Waiting for ${plural(after.filter((x) => !ended(x)).length + failed.length, 'job')} of ${num(after.length)}` : `Waited for ${plural(after.length, 'job')}`),
+				part('after', [j.state, after], () => after.length > 0 && h('section.sec', h('h2', j.state === 'blocked' ? `Waiting for ${plural(waiting.length, 'job')} of ${num(after.length)}` : `Waited for ${plural(after.length, 'job')}`),
 					j.state === 'blocked' && failed.length > 0 && h('p.notice', failed.length === 1 ? `Job ${failed[0].id} ${failed[0].state === 'failed' ? 'failed' : 'was cancelled'}. Retry it to let this job run.` : `${num(failed.length)} of them failed or were cancelled. Retry them to let this job run.`),
 					// The ones that hold it up come first. There can be a thousand.
-					h('div.card', table(['Job', 'State'], [...after].sort((a, b) => (a.state === 'completed') - (b.state === 'completed')).slice(0, 100).map((x) => h('tr',
+					h('div.card', table(['Job', 'State'], [...after].sort((a, b) => b.waiting - a.waiting).slice(0, 100).map((x) => h('tr',
 						h('td.id', h('a.num', { href: link('jobs', x.id), 'data-k': 'a:' + x.id }, x.id)), h('td', { 'data-l': 'State' }, x.state ? badge(x.state) : h('span.mute', 'deleted'))))),
 						after.length > 100 && h('p.more.mute', `and ${num(after.length - 100)} more`)))),
 				part('error', [j.error, j.state], () => j.error != null && j.error !== '' && h('section.sec', h('h2', j.state === 'failed' ? 'Why it failed' : j.state === 'held' ? 'Why it is held' : 'Last error'), block('Error', String(j.error), 'err'))),
@@ -1153,6 +1153,6 @@ listen();
 </html>
 "##)
         .with_content_type("text/html; charset=utf-8")
-        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-sPUewOG+VUDO6Q4+GMweIsOc2fpbGgBSnyL88/8N1e0='; style-src 'sha256-CcfsE5PvchUZn9/lmQtQ9mkRTdoLyO2UUXVehKZAhmI='"#)
+        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-egzOlYh/lLH3f5/U9d2hWnSNP/j29pKEd6+17KG+4mY='; style-src 'sha256-CcfsE5PvchUZn9/lmQtQ9mkRTdoLyO2UUXVehKZAhmI='"#)
         .with_header("X-Content-Type-Options", "nosniff")
 }

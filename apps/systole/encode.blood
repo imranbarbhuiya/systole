@@ -55,7 +55,7 @@ priv fn awaited(jobs: Option<Vec<systole.core.Awaited>>) -> str {
     for i in 0..list.len() {
         separator(mut out,i)
         let state = if list[i].state is .Some(s) { "\"${state_name(s)}\"" } else { "null" }
-        out.push("{\"id\":\"${list[i].id}\",\"state\":$state}")
+        out.push("{\"id\":\"${list[i].id}\",\"state\":$state,\"waiting\":${list[i].waiting}}")
     }
     out.push("]")
     out

@@ -145,6 +145,8 @@ pub struct Awaited {
     pub id: i64,
     /// How it ended, once that counts. Until then its state now, or `.None` if it was deleted.
     pub state: Option<State>,
+    /// Whether it still holds the other job up.
+    pub waiting: bool = false,
 }
 
 @derive(sql.Row, Eq, Show)

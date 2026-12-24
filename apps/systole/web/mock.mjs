@@ -167,7 +167,7 @@ const brief = (j) => ({
   backoff: j.backoff, on_lost: j.on_lost, unique_key: j.unique_key, schedule: j.schedule, created_at: j.created_at,
   started_at: j.started_at, finished_at: j.finished_at, progress: j.progress, error: j.error,
 });
-const after = (j) => (j.links.length ? j.links.map((x) => ({ id: String(x.id), state: x.state ?? (jobs.has(x.id) ? shown(jobs.get(x.id)) : null) })) : null);
+const after = (j) => (j.links.length ? j.links.map((x) => ({ id: String(x.id), state: x.state ?? (jobs.has(x.id) ? shown(jobs.get(x.id)) : null), waiting: j.state === 'blocked' && x.state === null })) : null);
 const full = (j) => ({ ...brief(j), result: j.result, payload: j.payload, attempts: j.attempts, steps: j.steps, signals: j.signals, after: after(j) });
 const queueView = (q) => ({ name: q.name, paused: q.paused, max_active: q.max_active, rate_limit: q.rate_limit,
   push: q.push && { url: q.push.url }, counts: q.counts, oldest_ready_at: oldestReady(q.name) });

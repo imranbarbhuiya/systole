@@ -118,6 +118,12 @@ try {
   await api("POST", `jobs/${broken.id}/fail`, { lease: again.lease, error: "bad card", retry: false });
   await page.goto(s.url + "/#/jobs/" + needs.id);
   await page.getByText(`Job ${broken.id} failed. Retry it to let this job run.`, { exact: true }).waitFor();
+  // One that only needs them to end isn't told to retry what already ended.
+  const other = await api("POST", "jobs", { queue: "other" });
+  const any = await api("POST", "jobs", { queue: "pay", after: { jobs: [broken.id, other.id], when: "finished" } });
+  await page.goto(s.url + "/#/jobs/" + any.id);
+  await page.getByRole("heading", { name: "Waiting for 1 job of 2", exact: true }).waitFor();
+  assert.equal(await page.getByText("Retry it to let this job run").count(), 0);
   await page.goto(s.url + "/#/queues");
   await page.getByRole("columnheader", { name: "blocked", exact: true }).waitFor();
   assert.deepEqual(errors, []);

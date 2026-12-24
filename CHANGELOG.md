@@ -1,5 +1,17 @@
 # Changes
 
+## 0.3.0 (not released)
+
+**Before you upgrade:** stop the server and copy the database with the files beside it (`systole.db*`). The first start of 0.3.0 changes the database, and older versions can't open it afterwards. Older servers refuse the new fields, so upgrade the server first.
+
+- **Hold instead of retry.** For work that must not silently run twice, such as a payment: with `on_lost: "hold"`, a job whose worker or webhook got lost is `held` until a person settles, retries or cancels it. A worker can hold any job it is unsure about. If the lost worker comes back, it simply goes on.
+- **Replace a waiting job.** `on_duplicate: "replace"` puts new values into the job that has the `unique_key`, as long as no worker has had it. Jobs can also be found, cancelled and started by their key.
+- **Run a delayed job now**, also one that waits for its next retry.
+- **Run a job when others are done.** `after` names up to 1,000 jobs, and `then` adds one job after a whole batch.
+- The command line has `run` and `settle`, agents have `run_job` and `settle_job`, and metrics count held attempts and held and blocked jobs.
+- Answers to an enqueue say whether a job was `replaced`. `counts` has `held` and `blocked`, and jobs have `on_lost` and `after`.
+- New queues and schedules can't have a backslash in their name: no path could reach them. Existing ones keep working.
+
 ## 0.2.0
 
 **Before you upgrade from 0.1.0:** stop the server and copy the database with the files beside it (`systole.db*`). The first start of 0.2.0 changes the database, and 0.1.0 can't open it afterwards. Upgrade the server before a client uses `group`. Everything else works between 0.1.0 and 0.2.0 clients and servers.

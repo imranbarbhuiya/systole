@@ -18,12 +18,14 @@ pub struct Work {
     pub completed: u64 = 0,
     /// Attempts, expired leases too. `failed` counts the jobs that ended that way.
     pub attempts_failed: u64 = 0,
+    /// Attempts that left the job held. They are not in `attempts_failed`.
+    pub attempts_held: u64 = 0,
     pub failed: u64 = 0,
     pub cancelled: u64 = 0,
     pub expired: u64 = 0,
     /// From when a job could run until it was claimed.
     pub wait: Times = .{},
-    /// From a claim until the job completed, failed or started waiting.
+    /// From a claim until the job completed, failed or started waiting. A held attempt has none.
     pub run: Times = .{},
 }
 

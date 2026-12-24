@@ -83,6 +83,17 @@ export async function clients(dir) {
     assert.equal(JSON.parse(cli(["jobs", "--queue", "cli jobs", "--group", "acme & co", "--state", "ready"])).jobs[0].id, id);
     assert.equal(JSON.parse(cli(["cancel", id])).state, "cancelled");
     assert.equal(JSON.parse(cli(["retry", id])).state, "ready");
+    const flags = ["--key", "again", "--on-duplicate", "replace", "--on-lost", "hold", "--delay", "1m"];
+    const later = JSON.parse(cli(["enqueue", "cli two", "1", ...flags])).id;
+    assert.deepEqual(JSON.parse(cli(["enqueue", "cli two", "2", ...flags])), { id: later, duplicate: true, replaced: true });
+    assert.deepEqual(JSON.parse(cli(["jobs", "--queue", "cli two", "--key", "again"])).jobs.map(j => [j.id, j.on_lost]), [[later, "hold"]]);
+    assert.equal(JSON.parse(cli(["run", later])).state, "ready");
+    const last = JSON.parse(cli(["enqueue", "cli two", "--after", id + "," + later, "--when", "finished"])).id;
+    assert.deepEqual(JSON.parse(cli(["job", last])).after.map(a => a.id), [id, later]);
+    const lost = JSON.parse((await exchange(s, "POST", "/v1/claim", { queues: ["cli two"] })).body).jobs[0];
+    await exchange(s, "POST", "/v1/jobs/" + later + "/fail", { lease: lost.lease, error: "?", hold: true });
+    assert.equal(JSON.parse(cli(["settle", later, '{"by":"hand"}'])).state, "completed");
+    assert.deepEqual(JSON.parse(cli(["job", later])).result, { by: "hand" });
 
     const packet = (method, params = {}) => ({ jsonrpc: "2.0", method, params, id: "test" });
     const rpc = async message => {
@@ -91,7 +102,7 @@ export async function clients(dir) {
       return JSON.parse(r.body);
     };
     assert.ok((await rpc(packet("initialize", { protocolVersion: "2025-11-25" }))).result.capabilities.tools);
-    assert.equal((await rpc(packet("tools/list"))).result.tools.length, 11);
+    assert.equal((await rpc(packet("tools/list"))).result.tools.length, 13);
     assert.equal((await rpc(packet("unknown"))).error.code, -32601);
     assert.equal((await rpc("{")).error.code, -32700);
     const initialized = { jsonrpc: "2.0", method: "notifications/initialized" };
@@ -99,7 +110,7 @@ export async function clients(dir) {
     const stdio = [packet("ping"), initialized, packet("tools/list")].map(x => JSON.stringify(x)).join("\n");
     const lines = cli(["mcp"], stdio + "\n").split("\n").map(x => JSON.parse(x));
     assert.equal(lines.length, 2);
-    assert.equal(lines[1].result.tools.length, 11);
+    assert.equal(lines[1].result.tools.length, 13);
     const call = async (name, args = {}, error = false) => {
       const r = await rpc(packet("tools/call", { name, arguments: args }));
       assert.equal(r.result?.isError, error, name + JSON.stringify(r));
@@ -118,6 +129,15 @@ export async function clients(dir) {
     await call("send_signal", { ...arg, name: "event", payload: null });
     await call("cancel_job", arg);
     await call("retry_job", arg);
+    const slow = await call("enqueue_job", { queue, delay_ms: 60000, unique_key: "k", on_lost: "hold", on_duplicate: "replace" });
+    assert.equal((await call("list_jobs", { queue, unique_key: "k" })).jobs[0].id, slow.id);
+    await call("cancel_job", arg);
+    assert.equal((await call("run_job", { id: slow.id })).state, "ready");
+    await call("settle_job", { id: slow.id }, true);
+    const [held] = JSON.parse((await exchange(s, "POST", "/v1/claim", { queues: [queue] })).body).jobs;
+    await exchange(s, "POST", "/v1/jobs/" + held.id + "/fail", { lease: held.lease, error: "?", hold: true });
+    assert.equal((await call("settle_job", { id: slow.id, result: [1] })).state, "completed");
+    assert.deepEqual((await call("get_job", { id: slow.id })).result, [1]);
     await call("list_schedules");
     await call("run_schedule", { name: "missing" }, true);
   } finally {

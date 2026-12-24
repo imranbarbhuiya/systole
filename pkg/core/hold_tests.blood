@@ -1,0 +1,192 @@
+namespace systole.core
+
+// Jobs that are held because nobody knows whether their last attempt did the work.
+
+const H: i64 = 90_000_000
+
+priv fn payment() -> NewJob { NewJob { queue: "q", on_lost: .Hold, backoff: Backoff { base_ms: 0 } } }
+
+test "a lost lease holds the job, whatever attempts are left" {
+    for max_attempts in [1i64, 5] {
+        provide { TestDb } {
+            migrate()?
+            let id = put(H, NewJob { max_attempts, ..payment() })?
+            let c = take(H, "q")?
+            assert c.on_lost is .Hold
+            assert tick(H + 29_999)?.jobs.is_empty()
+            assert tick(H + 30_000)?.jobs == [Event { id, queue: "q", state: .Held }]
+            let d = detail(id)?
+            assert d.job.state is .Held && d.job.on_lost is .Hold && d.job.finished_at is .None && d.job.lease_until == 0
+            assert d.job.worker == "w1" && d.job.error == .Some("lease expired")
+            assert d.attempts == [Attempt { attempt: 1, worker: "w1", started_at: H, ended_at: H + 30_000, error: "lease expired" }]
+            assert find_queue("q")? is .Some(q) && q.counts == Counts { held: 1 }
+            assert [j.id for j in list_jobs(JobFilter { state: .Some(.Held) })?] == [id]
+            // Nothing takes it from here by itself, not even retention.
+            assert tick(H + 9_000_000_000)?.jobs.is_empty() && job(id)?.state is .Held
+            assert take_all(H + 9_000_000_000, "q", 1)?.is_empty()
+        }
+    }
+}
+
+test "an ordinary failure of such a job retries, and any job can be held by its worker" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(H, payment())?
+        assert run(H, .Fail { lease: take(H, "q")?.lease, error: "x", retry: .Policy })? == Reply.Moved { state: .Ready }
+        assert run(H, .Fail { lease: take(H, "q")?.lease, error: "x", retry: .Never })? == Reply.Moved { state: .Failed }
+        let plain = put(H, NewJob { queue: "p" })?
+        assert run(H + 1, .Fail { lease: take(H, "p")?.lease, error: "who knows", retry: .Hold })? == Reply.Moved { state: .Held }
+        assert [a.error.clone() for a in detail(plain)?.attempts] == ["who knows"]
+        assert detail(id)?.attempts.len() == 2
+    }
+}
+
+test "the worker of a held job can still finish it" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(H, payment())?
+        let lease = take(H, "q")?.lease
+        let _ = tick(H + 30_000)?
+        assert finish_one(H + 50_000, lease)? == .None
+        let d = detail(id)?
+        // The attempt did complete, so it isn't listed as one that didn't.
+        assert d.job.state is .Completed && d.job.error is .None && d.attempts.is_empty()
+        assert finish_one(H + 50_000, lease)? == .Some(.LeaseLost)
+        assert find_queue("q")? is .Some(q) && q.counts == Counts { completed: 1 }
+    }
+}
+
+test "a held job that its worker takes back can be held again" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(H, payment())?
+        let lease = take(H, "q")?.lease
+        let _ = tick(H + 30_000)?
+        // A step doesn't say how long the lease should be, so it is the default.
+        assert run(H + 40_000, .SaveStep { lease, key: "k", result: "1" })? is .Step(_)
+        assert job(id)?.state is .Active && job(id)?.lease_until == H + 70_000 && job(id)?.error is .None
+        let _ = tick(H + 70_000)?
+        assert job(id)?.state is .Held
+        // Also when the step was saved before.
+        assert run(H + 71_000, .SaveStep { lease, key: "k", result: "2" })? == Reply.Step { result: "1" }
+        assert job(id)?.state is .Active
+        let _ = tick(H + 101_000)?
+        assert run(H + 102_000, .Heartbeat { lease, lease_ms: 5_000, progress: .None })? == Reply.Extended { lease_until: H + 107_000, cancelled: false }
+        let _ = tick(H + 107_000)?
+        assert run(H + 108_000, .Fail { lease, error: "still unsure", retry: .Hold })? == Reply.Moved { state: .Held }
+        assert detail(id)?.attempts == [Attempt { attempt: 1, worker: "w1", started_at: H, ended_at: H + 108_000, error: "still unsure" }]
+        assert run(H + 109_000, .Wait { lease, signal: .None, timeout_ms: 1_000 })? == Reply.Moved { state: .Waiting }
+        assert job(id)?.attempt == 0 && detail(id)?.attempts.is_empty()
+    }
+}
+
+test "a refused call leaves a held job as it was" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(H, payment())?
+        let lease = take(H, "q")?.lease
+        let _ = tick(H + 30_000)?
+        let before = detail(id)?
+        assert is_invalid(run(H + 31_000, .Heartbeat { lease, lease_ms: 1, progress: .None })?)
+        assert is_invalid(run(H + 31_000, .SaveStep { lease, key: "", result: "1" })?)
+        assert is_invalid(run(H + 31_000, .Wait { lease, signal: .None, timeout_ms: -1 })?)
+        assert is_invalid(run(H + 31_000, .Fail { lease, error: "", retry: .After { delay_ms: -1 } })?)
+        let old = Lease { id, claim_no: 0 }
+        assert run(H + 31_000, .Fail { lease: old, error: "", retry: .Policy })? == refused(.LeaseLost)
+        assert finish_one(H + 31_000, old)? == .Some(.LeaseLost)
+        assert detail(id)? == before
+        let _ = sql"UPDATE jobs SET parts = 10000".exec()?
+        assert is_conflict(run(H + 31_000, .SaveStep { lease, key: "k", result: "1" })?)
+        assert job(id)?.state is .Held
+    }
+}
+
+test "a person settles, retries or cancels a held job, and then the old lease is over" {
+    provide { TestDb } {
+        migrate()?
+        for _i in 0..3 { let _ = put(H, NewJob { max_attempts: 1, ..payment() })? }
+        let leases = [c.lease for c in take_all(H, "q", 3)?]
+        let _ = tick(H + 30_000)?
+        assert run(H + 40_000, .Settle { id: 1, result: .Some("7") })? == Reply.Moved { state: .Completed }
+        let done = detail(1)?
+        assert done.job.result == .Some("7") && done.job.error is .None && done.job.finished_at == .Some(H + 40_000)
+        assert done.attempts.len() == 1
+        assert run(H + 40_000, .Retry { id: 2 })? == Reply.Moved { state: .Ready }
+        assert job(2)?.attempt == 0 && job(2)?.error is .None
+        assert run(H + 40_000, .Cancel { id: 3 })? == Reply.Moved { state: .Cancelled }
+        // Its worker may come back, and should stop.
+        assert run(H + 41_000, .Heartbeat { lease: leases[2], lease_ms: 5_000, progress: .None })? is .Extended { cancelled, .. } && cancelled
+        for lease in leases { assert finish_one(H + 41_000, lease)? == .Some(.LeaseLost) }
+        assert take(H + 41_000, "q")?.lease == Lease { id: 2, claim_no: 2 }
+        assert is_invalid(run(H, .Settle { id: 1, result: .Some(text_of(MAX_TEXT_BYTES + 1)) })?)
+    }
+}
+
+test "only a held job can be settled" {
+    provide { TestDb } {
+        migrate()?
+        let refused = Reply.Refused(.Conflict { message: "only a held job can be settled" })
+        let _ = put(H, payment())?
+        let _ = put(H, NewJob { queue: "q", start: .After(1_000) })?
+        let _ = put(H, NewJob { queue: "w", after: .Some(After { jobs: [1] }) })?
+        for id in 1i64..4 { assert run(H, .Settle { id, result: .None })? == refused }
+        let c = take(H, "q")?
+        assert run(H, .Settle { id: 1, result: .None })? == refused
+        assert finish_one(H, c.lease)? is .None
+        assert run(H, .Settle { id: 1, result: .Some("8") })? == refused && detail(1)?.job.result is .None
+        assert run(H, .Settle { id: 9, result: .None })? == Reply.Refused(.NotFound)
+    }
+}
+
+test "a held job keeps its unique key, steps and signals" {
+    provide { TestDb } {
+        migrate()?
+        let spec = NewJob { unique: .Some(Unique { key: "k" }), ..payment() }
+        let id = put(H, spec)?
+        let lease = take(H, "q")?.lease
+        let _ = run(H, .SaveStep { lease, key: "a", result: "1" })?
+        let _ = tick(H + 30_000)?
+        assert run(H + 30_000, .SendSignal { id, name: "s", payload: "2" })? == Reply.Moved { state: .Held }
+        assert put(H + 30_000, spec)? == id
+        assert run(H + 30_000, .Retry { id })? == Reply.Moved { state: .Ready }
+        let again = take(H + 30_000, "q")?
+        assert again.steps.len() == 1 && again.signals.len() == 1
+        assert put(H + 30_000, spec)? == id
+        let _ = run(H + 30_000, .Fail { lease: again.lease, error: "x", retry: .Hold })?
+        let _ = run(H + 30_000, .Settle { id, result: .None })?
+        assert put(H + 30_000, spec)? == id + 1
+    }
+}
+
+test "a held job uses no slot, and may take one back above the cap" {
+    for group in [Option<str>.None, .Some("A")] {
+        provide { TestDb } {
+            migrate()?
+            let job = NewJob { group: group.clone(), ..payment() }
+            for _i in 0..3 { let _ = put(H, job)? }
+            let _ = patch(H, "q", QueuePatch { max_active: .Set { to: 1 }, max_active_per_group: .Set { to: 1 } })?
+            let first = take(H, "q")?.lease
+            assert take_all(H, "q", 9)?.is_empty()
+            assert tick(H + 30_000)?.ready == ["q"]
+            let second = take(H + 30_000, "q")?.lease
+            assert run(H + 31_000, .Heartbeat { lease: first, lease_ms: 30_000, progress: .None })? is .Extended { .. }
+            assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 1, active: 2 }
+            assert take_all(H + 31_000, "q", 9)?.is_empty()
+            assert finish_one(H + 31_000, first)? is .None
+            assert take_all(H + 31_000, "q", 9)?.is_empty()
+            assert finish_one(H + 31_000, second)? is .None
+            assert take_all(H + 31_000, "q", 9)?.len() == 1
+        }
+    }
+}
+
+test "a schedule's jobs can be held" {
+    provide { TestDb } {
+        migrate()?
+        let s = plan("s", .Every { ms: 60_000 })
+        let _ = run(H, .PutSchedule { schedule: NewSchedule { job: payment(), ..s } })?
+        assert list_schedules()?[0].job.on_lost is .Hold
+        let _ = run(H, .RunSchedule { name: "s" })?
+        assert take(H, "q")?.on_lost is .Hold
+    }
+}

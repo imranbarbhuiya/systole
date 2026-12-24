@@ -1,7 +1,7 @@
 namespace systole.app
 
 priv fn read_request(route: u32, move arg: str, move pairs: Vec<(str,str)>) -> Answer
-    needs { sql.Db, std.sys.Stdio }
+    needs { sql.Db, std.sys.Stdio, std.sys.Clock }
 {
     read_api(route,arg,pairs) catch {
         std.json.Bad { expected, .. } => invalid("Expected $expected"),
@@ -13,7 +13,7 @@ priv fn read_request(route: u32, move arg: str, move pairs: Vec<(str,str)>) -> A
 }
 
 priv fn query(ch: std.sync.Channel<Request>, handle: Control, route: u32, req: http.Request) -> Answer
-    needs { sql.Db, std.sys.Stdio } fails { std.json.Bad }
+    needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { std.json.Bad }
 {
     if route == READY && stopping(handle) { return overloaded() }
     if req.body_bytes().len() > limit(route) { return too_large() }

@@ -65,6 +65,145 @@ test "a window limits how often a job is added, not how many run" {
     }
 }
 
+test "a replaced job keeps its id and takes everything else from the new one" {
+    for old_group in [Option<str>.None, .Some("A"), .Some("B")] {
+        for start in [Start.Now, Start.After { delay_ms: 50 }] {
+            provide { TestDb } {
+                migrate()?
+                let _ = patch(U, "q", QueuePatch { max_active_per_group: .Set(1) })?
+                let _ = enqueue_one(U, NewJob { group: old_group.clone(), name: "old", start, ..keyed(.Some(100)) })?
+                let _ = enqueue_one(U, NewJob { queue: "q", group: .Some("A") })?
+                let new = NewJob {
+                    group: .Some("A"), name: "new", payload: "[1]", priority: 7, start: .After { delay_ms: 30 }, max_attempts: 2, replace: true,
+                    backoff: Backoff { kind: .Fixed, base_ms: 5, max_ms: 6 }, on_lost: .Hold, ..keyed(.Some(1_000))
+                }
+                assert enqueue_one(U + 10, new)? == Enqueued { id: 1, duplicate: true, replaced: true }
+                let j = job(1)?
+                assert j.group == new.group && j.name == "new" && j.payload == "[1]" && j.priority == 7 && j.max_attempts == 2 && j.backoff == new.backoff
+                assert j.state is .Scheduled && j.run_at == U + 40 && j.on_lost is .Hold && j.created_at == U
+                assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 2, scheduled: 1 }
+                assert [x.id for x in list_jobs(JobFilter { queue: .Some("q"), group: .Some("A") })?] == [2, 1]
+                // The window starts again.
+                assert enqueue_one(U + 1_009, keyed(.None))? == Enqueued { id: 1, duplicate: true }
+                assert take(U + 40, "q")?.lease.id == 1
+                assert take_all(U + 40, "q", 9)?.is_empty()
+                let _ = finish_one(U + 41, Lease { id: 1, claim_no: 1 })?
+                assert take(U + 41, "q")?.lease.id == 2
+                assert !enqueue_one(U + 1_010, keyed(.None))?.duplicate
+            }
+        }
+    }
+}
+
+test "a replaced job tells its queue when it can run now, and gives up its window" {
+    provide { TestDb } {
+        migrate()?
+        let _ = enqueue_one(U, NewJob { start: .After { delay_ms: 50 }, ..keyed(.Some(100)) })?
+        let changes = run_noting(U, .Enqueue { jobs: [NewJob { replace: true, ..keyed(.None) }] })?.1
+        assert changes.ready == ["q"] && changes.jobs == [Event { id: 1, queue: "q", state: .Ready }]
+        assert enqueue_one(U + 200, keyed(.None))?.duplicate
+        let _ = finish_one(U + 200, take(U + 200, "q")?.lease)?
+        assert !enqueue_one(U + 200, keyed(.None))?.duplicate
+    }
+}
+
+test "a job that a worker has had is kept, not replaced" {
+    let kept = Enqueued { id: 1, duplicate: true, replaced: false }
+    let new = NewJob { name: "new", replace: true, ..keyed(.None) }
+    provide { TestDb } {
+        migrate()?
+        let _ = enqueue_one(U, NewJob { backoff: Backoff { base_ms: 10 }, ..keyed(.None) })?
+        let a = take(U, "q")?.lease
+        assert enqueue_one(U, new)? == kept
+        // Scheduled for another attempt, asleep, held, and back again by hand.
+        let _ = run(U, .Fail { lease: a, error: "x", retry: .Policy })?
+        assert job(1)?.state is .Scheduled && enqueue_one(U, new)? == kept
+        let _ = run(U + 100, .Wait { lease: take(U + 100, "q")?.lease, signal: .Some("s"), timeout_ms: 10 })?
+        assert enqueue_one(U + 100, new)? == kept
+        let _ = run(U + 200, .Fail { lease: take(U + 200, "q")?.lease, error: "x", retry: .Hold })?
+        assert enqueue_one(U + 200, new)? == kept
+        let _ = run(U + 200, .Retry { id: 1 })?
+        assert job(1)?.state is .Ready && enqueue_one(U + 200, new)? == kept && job(1)?.name == ""
+    }
+    // One that finished inside its window stays, and one that waits for others does too.
+    provide { TestDb } {
+        migrate()?
+        let _ = enqueue_one(U, keyed(.Some(1_000)))?
+        let _ = run(U, .Cancel { id: 1 })?
+        assert enqueue_one(U, new)? == kept
+    }
+    provide { TestDb } {
+        migrate()?
+        let other = put(U, NewJob { queue: "p" })?
+        let _ = enqueue_one(U, NewJob { after: .Some(After { jobs: [other] }), ..keyed(.None) })?
+        assert enqueue_one(U, new)? == Enqueued { id: 2, ..kept }
+        // Nor can a job that has to wait take the place of one that could run.
+        let _ = enqueue_one(U, NewJob { name: "old", unique: .Some(Unique { key: "k2" }), queue: "q" })?
+        let late = NewJob { after: .Some(After { jobs: [other] }), unique: .Some(Unique { key: "k2" }), ..new.clone() }
+        assert enqueue_one(U, late)? == Enqueued { id: 3, ..kept } && job(3)?.name == "old"
+    }
+}
+
+test "replacing works inside a batch and from a schedule" {
+    provide { TestDb } {
+        migrate()?
+        let new = NewJob { name: "new", replace: true, ..keyed(.None) }
+        assert enqueue_one(U, new)? == Enqueued { id: 1, duplicate: false, replaced: false }
+        let .Enqueued { jobs } = run(U, .Enqueue { jobs: [NewJob { name: "a", ..new.clone() }, NewJob { name: "b", ..new.clone() }] })? else { fail sql.Error.Usage }
+        assert [e.replaced for e in jobs] == [true, true] && job(1)?.name == "b"
+        let _ = run(U, .PutSchedule { schedule: NewSchedule { job: new.clone(), ..plan("s", .Every { ms: 1_000 }) } })?
+        assert list_schedules()?[0].job.replace
+        let _ = tick(U + 1_000)?
+        assert job(1)?.name == "new" && job(1)?.run_at == U + 1_000
+        assert is_invalid(run(U, .Enqueue { jobs: [NewJob { queue: "q", replace: true }] })?)
+        assert is_invalid(run(U, .PutSchedule { schedule: NewSchedule { job: NewJob { queue: "q", replace: true }, ..plan("t", .Every { ms: 1_000 }) } })?)
+    }
+}
+
+test "a job is found, started and cancelled by its unique key" {
+    provide { TestDb } {
+        migrate()?
+        let by_key = JobFilter { queue: .Some("q"), unique_key: .Some("k"), now_ms: U }
+        assert list_jobs(by_key)?.is_empty()
+        assert run(U, .CancelKey { queue: "q", key: "k" })? == refused(.NotFound)
+        assert run(U, .RunKey { queue: "q", key: "k" })? == refused(.NotFound)
+        let _ = put(U, NewJob { queue: "q" })?
+        let _ = enqueue_one(U, NewJob { start: .After { delay_ms: 50 }, ..keyed(.Some(100)) })?
+        assert [j.id for j in list_jobs(by_key)?] == [2]
+        assert list_jobs(JobFilter { queue: .Some("p"), ..by_key.clone() })?.is_empty()
+        assert list_jobs(JobFilter { state: .Some(.Active), ..by_key.clone() })?.is_empty()
+        assert run(U, .RunKey { queue: "q", key: "k" })? == Reply.Moved { state: .Ready }
+        assert run(U, .CancelKey { queue: "q", key: "k" })? == Reply.Moved { state: .Cancelled }
+        // It still has the key until the window passes.
+        assert [j.id for j in list_jobs(by_key)?] == [2]
+        assert is_conflict(run(U, .CancelKey { queue: "q", key: "k" })?)
+        assert is_conflict(run(U, .RunKey { queue: "q", key: "k" })?)
+        assert run(U + 100, .CancelKey { queue: "q", key: "k" })? == refused(.NotFound)
+        assert list_jobs(JobFilter { now_ms: U + 100, ..by_key.clone() })?.is_empty()
+    }
+}
+
+test "a scheduled job can run now, but pauses, slots and the rate limit still hold it" {
+    provide { TestDb } {
+        migrate()?
+        let _ = patch(U, "q", QueuePatch { paused: .Set(true), max_active: .Set(1), rate: .Set { to: .Some(RateLimit { limit: 1, per_ms: 60_000 }) } })?
+        for _i in 0..3 { let _ = put(U, NewJob { queue: "q", start: .After { delay_ms: 90_000 }, backoff: Backoff { base_ms: 500_000 } })? }
+        assert run_noting(U, .Run { id: 2 })?.1 == Changes { jobs: [Event { id: 2, queue: "q", state: .Ready }], ready: [] }
+        assert job(2)?.run_at == U
+        assert run_noting(U, .Run { id: 2 })? == (Reply.Moved { state: .Ready }, Changes { jobs: [], ready: [] })
+        assert take_all(U, "q", 1)?.is_empty()
+        assert patch(U, "q", QueuePatch { paused: .Set(false) })? == ["q"]
+        let lease = take(U, "q")?.lease
+        let _ = run(U, .Run { id: 1 })?
+        assert take_all(U + 60_000, "q", 1)?.is_empty()
+        // A retry that waits for its delay can also start now, with the attempts it has left.
+        assert run(U, .Fail { lease, error: "x", retry: .Policy })? == Reply.Moved { state: .Scheduled }
+        assert run(U, .Run { id: 2 })? == Reply.Moved { state: .Ready }
+        assert job(2)?.attempt == 1 && take_all(U, "q", 1)?.is_empty()
+        assert take_all(U + 60_000, "q", 9)?.len() == 1
+    }
+}
+
 test "a retry takes its unique key back, unless another job has it" {
     provide { TestDb } {
         migrate()?

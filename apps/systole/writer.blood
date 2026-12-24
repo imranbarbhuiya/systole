@@ -105,6 +105,8 @@ priv fn state_name(state: systole.core.State) -> str {
         .Completed => "completed",
         .Failed => "failed",
         .Cancelled => "cancelled",
+        .Held => "held",
+        .Blocked => "blocked",
     }
 }
 
@@ -148,8 +150,9 @@ priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>,
             work = group.work()
             // See the final queue counters in this snapshot. Running these
             // queries after commit would open a new read transaction per query.
+            let behind = group.is_behind()
             let events = group.finish()?
-            let next = systole.core.next_wake()?
+            let next: Option<i64> = if behind { .Some(now) } else { systole.core.next_wake()? }
             applied = std.sys.Clock.now()
             (move events, next)
         }

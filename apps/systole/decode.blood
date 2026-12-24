@@ -99,8 +99,27 @@ priv fn backoff(c: std.json.Cursor) -> systole.core.Backoff fails { std.json.Bad
     b
 }
 
+priv fn on_lost(s: str) -> systole.core.OnLost fails { std.json.Bad } {
+    match s { "retry" => .Retry, "hold" => .Hold, _ => fail bad("on_lost retry or hold") }
+}
+
+priv fn when(c: std.json.Cursor) -> systole.core.When fails { std.json.Bad } {
+    let v = c.get_field("when")? ?? return .Completed
+    match v.as_str()? { "completed" => .Completed, "finished" => .Finished, _ => fail bad("when completed or finished") }
+}
+
+priv fn after(c: std.json.Cursor) -> systole.core.After fails { std.json.Bad } {
+    fields(c, ["jobs","when"])?
+    let ids: Vec<i64> = []
+    let list = c.field("jobs")?
+    while list.next_elem()? is .Some(v) { ids.push(positive(v.as_str()?)?) }
+    ids.sort()
+    ids.dedup()
+    systole.core.After { jobs: ids, when: when(c)? }
+}
+
 priv fn new_job(c: std.json.Cursor) -> systole.core.NewJob fails { std.json.Bad } {
-    fields(c, ["queue","group","name","payload","priority","delay_ms","run_at","max_attempts","backoff","unique_key","unique_for_ms"])?
+    fields(c, ["queue","group","name","payload","priority","delay_ms","run_at","max_attempts","backoff","unique_key","unique_for_ms","on_duplicate","on_lost","after"])?
     let job = systole.core.NewJob { queue: named(c.field("queue")?.as_str()?)? }
     if c.get_field("group")? is .Some(n) { job.group = .Some(named(n.as_str()?)?) }
     if c.get_field("name")? is .Some(n) { job.name = named(n.as_str()?)? }
@@ -117,6 +136,12 @@ priv fn new_job(c: std.json.Cursor) -> systole.core.NewJob fails { std.json.Bad 
     if c.get_field("unique_key")? is .Some(key) {
         job.unique = .Some(systole.core.Unique { key: named(key.as_str()?)?, for_ms: duration })
     } else if duration.is_some() { fail bad("unique_key with unique_for_ms") }
+    if c.get_field("on_duplicate")? is .Some(v) {
+        job.replace = match v.as_str()? { "keep" => false, "replace" => true, _ => fail bad("on_duplicate keep or replace") }
+        if job.unique is .None { fail bad("unique_key with on_duplicate") }
+    }
+    if c.get_field("on_lost")? is .Some(v) { job.on_lost = on_lost(v.as_str()?)? }
+    if c.get_field("after")? is .Some(v) { job.after = .Some(after(v)?) }
     job
 }
 
@@ -134,7 +159,7 @@ priv fn completion(c: std.json.Cursor, id: i64) -> systole.core.Completion fails
 }
 
 priv fn batch(c: std.json.Cursor, complete: bool) -> systole.core.Op fails { std.json.Bad } {
-    fields(c, ["jobs"])?
+    if complete { fields(c, ["jobs"])? } else { fields(c, ["jobs","then"])? }
     let items: Vec<systole.core.Completion> = []
     let jobs: Vec<systole.core.NewJob> = []
     let list = c.field("jobs")?
@@ -146,7 +171,12 @@ priv fn batch(c: std.json.Cursor, complete: bool) -> systole.core.Op fails { std
         } else { jobs.push(new_job(v)?) }
     }
     if jobs.is_empty() && items.is_empty() { fail bad("non-empty jobs") }
-    if complete { .Complete(move items) } else { .Enqueue(move jobs) }
+    if complete { return .Complete(move items) }
+    if c.get_field("then")? is .Some(t) {
+        fields(t, ["job","when"])?
+        return .EnqueueThen { jobs, then: new_job(t.field("job")?)?, when: when(t)? }
+    }
+    .Enqueue(move jobs)
 }
 
 priv fn claim(c: std.json.Cursor) -> systole.core.Op fails { std.json.Bad } {
@@ -163,14 +193,23 @@ priv fn claim(c: std.json.Cursor) -> systole.core.Op fails { std.json.Bad } {
 }
 
 priv fn failure(c: std.json.Cursor, id: i64) -> systole.core.Op fails { std.json.Bad } {
-    fields(c, ["lease","error","retry","retry_in_ms"])?
+    fields(c, ["lease","error","retry","retry_in_ms","hold"])?
     let retry: systole.core.Retry = .Policy
     if c.get_field("retry")? is .Some(v) && !v.as_bool()? { retry = .Never }
     if opt_num(c,"retry_in_ms")? is .Some(ms) {
         if retry is .Never { fail bad("retry_in_ms only for retries") }
         retry = .After(ms)
     }
+    if c.get_field("hold")? is .Some(v) && v.as_bool()? {
+        if c.get_field("retry")?.is_some() || c.get_field("retry_in_ms")?.is_some() { fail bad("either hold or a retry") }
+        retry = .Hold
+    }
     .Fail { lease: lease(c,id)?, error: c.field("error")?.as_str()?, retry }
+}
+
+priv fn settlement(c: std.json.Cursor, id: i64, known: [str]) -> systole.core.Op fails { std.json.Bad } {
+    fields(c, known)?
+    .Settle { id, result: if c.get_field("result")? is .Some(v) { .Some(raw(v)?) } else { .None } }
 }
 
 priv fn queue_patch(c: std.json.Cursor, tls: bool) -> systole.core.QueuePatch fails { std.json.Bad } {
@@ -210,7 +249,7 @@ priv fn schedule(c: std.json.Cursor, name: str) -> systole.core.NewSchedule fail
     systole.core.NewSchedule { name: name.clone(), timing, job: new_job(c.field("job")?)?, paused }
 }
 
-priv fn operation(route: u32, arg: str, key: str, c: std.json.Cursor, tls: bool) -> systole.core.Op fails { std.json.Bad } {
+priv fn operation(route: u32, arg: str, name: str, c: std.json.Cursor, tls: bool) -> systole.core.Op fails { std.json.Bad } {
     if route == ENQUEUE { return .Enqueue([new_job(c)?]) }
     if route == BATCH || route == COMPLETE_MANY { return batch(c, route == COMPLETE_MANY)? }
     if route == CLAIM { return claim(c)? }
@@ -221,11 +260,20 @@ priv fn operation(route: u32, arg: str, key: str, c: std.json.Cursor, tls: bool)
         if route == DELETE_SCHEDULE { return .DeleteSchedule(named(arg.clone())?) }
         return .RunSchedule(named(arg.clone())?)
     }
+    if route == CANCEL_KEY || route == RUN_KEY {
+        fields(c, ["queue","unique_key"])?
+        let queue = named(c.field("queue")?.as_str()?)?
+        let key = named(c.field("unique_key")?.as_str()?)?
+        if route == CANCEL_KEY { return .CancelKey { queue, key } }
+        return .RunKey { queue, key }
+    }
     let id = positive(arg)?
-    if route == SIGNAL { return .SendSignal { id, name: named(key.clone())?, payload: raw(c)? } }
-    if route == CANCEL || route == RETRY {
+    if route == SIGNAL { return .SendSignal { id, name: named(name.clone())?, payload: raw(c)? } }
+    if route == SETTLE { return settlement(c, id, ["result"])? }
+    if route == CANCEL || route == RETRY || route == RUN {
         fields(c, [])?
         if route == CANCEL { return .Cancel(id) }
+        if route == RUN { return .Run(id) }
         return .Retry(id)
     }
     if route == COMPLETE {
@@ -240,7 +288,7 @@ priv fn operation(route: u32, arg: str, key: str, c: std.json.Cursor, tls: bool)
     }
     if route == SAVE_STEP {
         fields(c, ["lease","result"])?
-        return .SaveStep { lease: token, key: named(key.clone())?, result: raw(c.field("result")?)? }
+        return .SaveStep { lease: token, key: named(name.clone())?, result: raw(c.field("result")?)? }
     }
     fields(c, ["lease","signal","timeout_ms"])?
     let signal: Option<str> = if c.get_field("signal")? is .Some(s) { .Some(named(s.as_str()?)?) } else { .None }

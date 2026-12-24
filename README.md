@@ -2,10 +2,11 @@
 
 A background job server in one small program. Jobs live in one SQLite file, and any language can use it over HTTP. No Redis, no Postgres.
 
-> **Early.** Version 0.2 is written in [Blood](https://github.com/anomalyco/blood), a language that is itself pre-alpha. It is tested hard, but nobody has run it in production yet.
+> **Early.** Systole is written in [Blood](https://github.com/anomalyco/blood), a language that is itself pre-alpha. It is tested hard, but nobody has run it in production yet.
 
 - **Queues** with priorities, delays, retries with backoff, rate limits, a cap on running jobs, and duplicate protection.
 - **Schedules** with cron or fixed intervals, in any time zone.
+- **Jobs that wait for others**, one by one or for a whole batch.
 - **Workflows** that save each step, sleep for days, wait for a person's approval, and go on after a crash.
 - **Push queues** that POST signed webhooks, so you don't need a worker.
 - **A live dashboard**, [Prometheus metrics](docs/metrics.md), and an MCP server for AI agents, all built in.
@@ -69,10 +70,34 @@ curl -X PUT http://127.0.0.1:7717/v1/queues/mail -H 'content-type: application/j
 
 When a group is full, its jobs stay ready and workers take the next eligible job. Jobs without a group only share the queue limit. Set the group limit to zero to remove it.
 
+## Jobs that must not run twice
+
+If a worker dies in the middle of a payment, did the customer pay? Systole can't know, and by default it runs the job again. With `"on_lost": "hold"` it stops and waits for you instead:
+
+```sh
+./systole enqueue payments '{"order":42}' --on-lost hold
+./systole jobs --state held
+./systole settle 1    # the payment went through
+./systole retry 1     # it did not: run the job again
+```
+
+If the worker only lost its network, it can still finish the job when it comes back. [Webhooks](docs/webhooks.md#when-a-request-must-not-be-sent-twice) can be held too.
+
+## Jobs after other jobs
+
+Add a batch and one job that runs when all of it is done:
+
+```sh
+curl http://127.0.0.1:7717/v1/jobs/batch -H 'content-type: application/json' \
+  -d '{"jobs":[{"queue":"resize","payload":1},{"queue":"resize","payload":2}],"then":{"job":{"queue":"publish"}}}'
+```
+
+Or name the jobs: `./systole enqueue publish --after 12,13`. If one of them fails, the job keeps waiting, because a retry can still complete that one. `"when": "finished"` runs it however they end.
+
 ## What it promises
 
 - **A confirmed job is never lost.** The server answers only after the job is flushed to disk. Tests cut the power at every disk write, and kill the server under load.
-- **A job can run more than once**, if a worker dies or loses its network. Use the job's id to make repeats harmless. No queue can honestly promise "exactly once" for your side effects.
+- **A job can run more than once**, if a worker dies or loses its network. Use the job's id to make repeats harmless, or [hold the job](#jobs-that-must-not-run-twice). No queue can honestly promise "exactly once" for your side effects.
 - **An old worker can't overwrite a new one.** Every claim gets its own lease.
 
 ## How it compares

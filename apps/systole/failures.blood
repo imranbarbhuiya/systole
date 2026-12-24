@@ -41,6 +41,15 @@ priv fn tls_failure(kind: http.TlsErrorKind, detail: str) -> str {
     }
 }
 
+/// Whether TLS failed before the request could go out, so the endpoint can't have seen it.
+priv fn in_handshake(detail: str) -> bool {
+    detail.contains("Error.Cert {") || (detail.contains("at: Phase.") && !detail.contains("at: Phase.Connected"))
+}
+
+priv fn failed_in_handshake(err: http.ClientError) -> bool {
+    err is .Request { kind, .. } && kind is .Tls { detail, .. } && in_handshake(detail)
+}
+
 priv fn why_failed(err: http.ClientError) -> Failure {
     match err {
         .Request { kind, .. } => match kind {
@@ -64,4 +73,13 @@ priv fn why_failed(err: http.ClientError) -> Failure {
 
 priv fn http_failure(status: u16) -> str {
     if status >= 300 && status < 400 { "HTTP $status (redirects are not followed)" } else { "HTTP $status" }
+}
+
+test "only a TLS failure before the request went out is known to have done nothing" {
+    assert in_handshake("Error.Protocol { rule: Rule.VersionDowngrade, at: Phase.ServerHello }")
+    assert in_handshake("Error.Alert { code: 40, at: Phase.ServerHello }")
+    assert in_handshake("Error.Cert { fault: CertError.Expired, depth: 0 }")
+    assert !in_handshake("Error.Alert { code: 116, at: Phase.Connected }")
+    assert !in_handshake("Error.Truncated { at: Phase.Connected }")
+    assert !in_handshake("Error.Io { fault: IoError { kind: Reset, path:  } }")
 }

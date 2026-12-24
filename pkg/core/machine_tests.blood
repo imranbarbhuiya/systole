@@ -4,76 +4,78 @@ namespace systole.core
 
 const T: i64 = 1_000_000
 
-/// Puts job 1 in `state` and returns the lease of its last claim.
+/// Puts a job in `state` and returns the lease of its last claim.
 priv fn arrange(state: State) -> Lease needs { sql.Db, Zones } fails { sql.Error } {
     let start: Start = if state is .Scheduled { .After { delay_ms: 60_000 } } else { .Now }
-    let id = put(T, NewJob { queue: "q", max_attempts: 1, start })?
-    if state is .Ready | .Scheduled { return Lease { id, claim_no: 0 } }
+    let after: Option<After> = if state is .Blocked { .Some(After { jobs: [put(T, NewJob { queue: "other" })?] }) } else { .None }
+    let id = put(T, NewJob { queue: "q", max_attempts: 1, start, after })?
+    if state is .Ready | .Scheduled | .Blocked { return Lease { id, claim_no: 0 } }
     let lease = take(T, "q")?.lease
     match state {
         .Waiting => { let _ = run(T, .Wait { lease, signal: .Some("go"), timeout_ms: 60_000 })? },
         .Completed => { let _ = finish_one(T, lease)? },
         .Failed => { let _ = run(T, .Fail { lease, error: "no", retry: .Policy })? },
         .Cancelled => { let _ = run(T, .Cancel { id })? },
-        .Ready | .Active | .Scheduled => (),
+        .Held => { let _ = run(T, .Fail { lease, error: "no", retry: .Hold })? },
+        .Ready | .Active | .Scheduled | .Blocked => (),
     }
     lease
 }
 
-const ALL: [State; 7] = [.Ready, .Active, .Waiting, .Completed, .Failed, .Cancelled, .Scheduled]
+const ALL: [State; 9] = [.Ready, .Active, .Waiting, .Completed, .Failed, .Cancelled, .Scheduled, .Held, .Blocked]
 
-/// The state job 1 is in after `op`, or `.None` if the op was refused, which must change nothing.
+/// The state the job is in after `op`, or `.None` if the op was refused, which must change nothing.
 priv fn after(from: State, op: (Lease) -> Op) -> Option<State> needs { sql.Db, Zones, std.test.Asserts } fails { sql.Error } {
     let lease = arrange(from)?
-    let before = find_job(1)?
+    let before = find_job(lease.id)?
     assert before is .Some(d) && d.job.state == from
     let queue = find_queue("q")?
     let reply = run(T + 1, op(lease))?
     let no = reply is .Refused(_) || (reply is .Completed { refusals } && refusals != [.None])
     if no {
-        assert find_job(1)? == before
+        assert find_job(lease.id)? == before
         assert find_queue("q")? == queue
         return .None
     }
-    .Some(job(1)?.state)
+    .Some(job(lease.id)?.state)
 }
 
-test "complete needs an active job" {
+test "complete needs an active or held job" {
     for from in ALL {
         provide { TestDb } {
             migrate()?
             let to = after(from, { lease => Op.Complete { items: [Completion { lease }] } })?
-            assert to == if from is .Active { Option.Some(State.Completed) } else { .None }
+            assert to == if from is .Active | .Held { Option.Some(State.Completed) } else { .None }
         }
     }
 }
 
-test "fail needs an active job" {
+test "fail needs an active or held job" {
     for from in ALL {
         provide { TestDb } {
             migrate()?
             let to = after(from, { lease => Op.Fail { lease, error: "x", retry: .Policy } })?
-            assert to == if from is .Active { Option.Some(State.Failed) } else { .None }
+            assert to == if from is .Active | .Held { Option.Some(State.Failed) } else { .None }
         }
     }
 }
 
-test "wait needs an active job" {
+test "wait needs an active or held job" {
     for from in ALL {
         provide { TestDb } {
             migrate()?
             let to = after(from, { lease => Op.Wait { lease, signal: .None, timeout_ms: 5 } })?
-            assert to == if from is .Active { Option.Some(State.Waiting) } else { .None }
+            assert to == if from is .Active | .Held { Option.Some(State.Waiting) } else { .None }
         }
     }
 }
 
-test "a step needs an active job" {
+test "a step needs an active or held job, and makes it active" {
     for from in ALL {
         provide { TestDb } {
             migrate()?
             let to = after(from, { lease => Op.SaveStep { lease, key: "k", result: "1" } })?
-            assert to == if from is .Active { Option.Some(State.Active) } else { .None }
+            assert to == if from is .Active | .Held { Option.Some(State.Active) } else { .None }
         }
     }
 }
@@ -83,17 +85,17 @@ test "cancel needs an unfinished job" {
         provide { TestDb } {
             migrate()?
             let to = after(from, { lease => Op.Cancel { id: lease.id } })?
-            assert to == if from is .Ready | .Scheduled | .Active | .Waiting { Option.Some(State.Cancelled) } else { .None }
+            assert to == if from is .Ready | .Scheduled | .Active | .Waiting | .Held | .Blocked { Option.Some(State.Cancelled) } else { .None }
         }
     }
 }
 
-test "retry needs a finished job" {
+test "retry needs a finished or held job" {
     for from in ALL {
         provide { TestDb } {
             migrate()?
             let to = after(from, { lease => Op.Retry { id: lease.id } })?
-            assert to == if from is .Completed | .Failed | .Cancelled { Option.Some(State.Ready) } else { .None }
+            assert to == if from is .Completed | .Failed | .Cancelled | .Held { Option.Some(State.Ready) } else { .None }
         }
     }
 }
@@ -106,7 +108,7 @@ test "a signal needs an unfinished job and wakes only a waiting one" {
             let want: Option<State> = match from {
                 .Ready | .Waiting => .Some(.Ready),
                 .Active => .Some(.Active),
-                .Scheduled => .Some(.Scheduled),
+                .Scheduled | .Held | .Blocked => .Some(from),
                 .Completed | .Failed | .Cancelled => .None,
             }
             assert to == want
@@ -114,12 +116,32 @@ test "a signal needs an unfinished job and wakes only a waiting one" {
     }
 }
 
-test "a heartbeat needs an active job, or one cancelled while active" {
+test "a heartbeat needs an active or held job, or one cancelled while active" {
     for from in ALL {
         provide { TestDb } {
             migrate()?
             let to = after(from, { lease => Op.Heartbeat { lease, lease_ms: 5_000, progress: .None } })?
-            assert to == if from is .Active | .Cancelled { Option.Some(from) } else { .None }
+            assert to == if from is .Held { Option.Some(State.Active) } else if from is .Active | .Cancelled { .Some(from) } else { .None }
+        }
+    }
+}
+
+test "run needs a scheduled job, and leaves a ready one alone" {
+    for from in ALL {
+        provide { TestDb } {
+            migrate()?
+            let to = after(from, { lease => Op.Run { id: lease.id } })?
+            assert to == if from is .Ready | .Scheduled { Option.Some(State.Ready) } else { .None }
+        }
+    }
+}
+
+test "settle needs a held job" {
+    for from in ALL {
+        provide { TestDb } {
+            migrate()?
+            let to = after(from, { lease => Op.Settle { id: lease.id, result: .Some("1") } })?
+            assert to == if from is .Held { Option.Some(State.Completed) } else { .None }
         }
     }
 }
@@ -147,6 +169,10 @@ test "ops on a job that isn't there" {
         assert run(T, .SendSignal { id: 9, name: "s", payload: "1" })? == gone
         assert run(T, .Cancel { id: 9 })? == gone
         assert run(T, .Retry { id: 9 })? == gone
+        assert run(T, .Run { id: 9 })? == gone
+        assert run(T, .Settle { id: 9, result: .None })? == gone
+        assert run(T, .CancelKey { queue: "q", key: "k" })? == gone
+        assert run(T, .RunKey { queue: "q", key: "k" })? == gone
         assert run(T, .DeleteSchedule { name: "s" })? == gone
         assert run(T, .RunSchedule { name: "s" })? == gone
         assert run(T, .Complete { items: [Completion { lease }] })? == Reply.Completed { refusals: [.Some(.NotFound)] }
@@ -196,7 +222,7 @@ test "exponential backoff doubles up to its cap, within 10%" {
     let exact: u64 = 0
     for i in 0..want.len() {
         for id in 0..50 {
-            let h = held_for_backoff(id.to_i64(), i.to_i64() + 1, base)
+            let h = stored_for_backoff(id.to_i64(), i.to_i64() + 1, base)
             let got = backoff_delay(h)
             assert got >= want[i] * 9 / 10 && got <= want[i] * 11 / 10
             assert got == backoff_delay(h)
@@ -205,16 +231,16 @@ test "exponential backoff doubles up to its cap, within 10%" {
     }
     assert exact < 50
     // 10% either way of 1 ms is still 1 ms, not 0.
-    for id in 0..50 { assert backoff_delay(held_for_backoff(id.to_i64(), 1, Backoff { base_ms: 1, max_ms: 1 })) == 1 }
-    let huge = held_for_backoff(1, 1_000, Backoff { base_ms: MAX_DELAY_MS, max_ms: MAX_DELAY_MS })
+    for id in 0..50 { assert backoff_delay(stored_for_backoff(id.to_i64(), 1, Backoff { base_ms: 1, max_ms: 1 })) == 1 }
+    let huge = stored_for_backoff(1, 1_000, Backoff { base_ms: MAX_DELAY_MS, max_ms: MAX_DELAY_MS })
     assert backoff_delay(huge) > 0 && backoff_delay(huge) <= MAX_DELAY_MS
 }
 
-priv fn held_for_backoff(id: i64, attempt: i64, b: Backoff) -> Held {
-    Held {
+priv fn stored_for_backoff(id: i64, attempt: i64, b: Backoff) -> Stored {
+    Stored {
         id, queue: "q", group_name: .None, state: 1, priority: 0, attempt, max_attempts: 1_000, claim_no: 1, worker: "", started_at: .None, wake_at: .None,
         backoff: 1, backoff_base_ms: b.base_ms, backoff_max_ms: b.max_ms, unique_key: .None, unique_for: .None, wait_for: .None,
-        parts: 0, part_bytes: 0, was_active: .None,
+        parts: 0, part_bytes: 0, was_active: .None, on_lost: 0, after_count: 0, awaited: false,
     }
 }
 

@@ -38,6 +38,38 @@ priv fn push_result(lease: systole.core.Lease, res: http.ClientResponse) -> syst
     .Fail { lease, error: http_failure(res.status), retry }
 }
 
+/// Whether a delivery may have reached the endpoint. One for each slot, set just before the first
+/// byte goes out.
+priv const UNSENT: u64 = 0
+priv const SENT: u64 = 1
+/// The server stops and has given the job back, so nothing may go out any more.
+priv const REVOKED: u64 = 2
+
+priv layer Marked(mark: std.sync.Atomic<u64>): std.sys.Net needs { std.sys.Net } {
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        going_out(mark)?
+        std.sys.Net.send(fd,bytes)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        going_out(mark)?
+        std.sys.Net.send_from(fd,tx,from)?
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        going_out(mark)?
+        std.sys.Net.send_vectored2(fd,a,b)?
+    }
+    ..
+}
+
+priv fn reset(mark: std.sync.Atomic<u64>) { mark.store(UNSENT,.Release) }
+
+/// Keeps an unsent delivery from going out. False when it was too late for that.
+priv fn revoke(mark: std.sync.Atomic<u64>) -> bool { mark.compare_exchange(UNSENT,REVOKED,.AcqRel,.Acquire).1 }
+
+priv fn going_out(mark: std.sync.Atomic<u64>) fails { std.sys.IoError } {
+    if mark.compare_exchange(UNSENT,SENT,.AcqRel,.Acquire).0 == REVOKED { fail std.sys.IoError { kind: .Denied, path: "" } }
+}
+
 priv fn send_hook(req: http.ClientRequest) -> http.ClientResponse
     needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
     fails { http.ClientError }
@@ -47,23 +79,29 @@ priv fn send_hook(req: http.ClientRequest) -> http.ClientResponse
     }
 }
 
-priv fn deliver(stats: std.sync.Mutex<Stats>, handle: Control, ch: std.sync.Channel<Request>, push: systole.core.Push, j: systole.core.Claimed)
+priv fn deliver(mark: std.sync.Atomic<u64>, stats: std.sync.Mutex<Stats>, handle: Control, ch: std.sync.Channel<Request>, push: systole.core.Push, j: systole.core.Claimed)
     needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     let request: Option<http.ClientRequest> = try push_request(push,j,now_ms())
+    let unsure = false
     let sent: Result<http.ClientResponse,Failure> = match request {
         .None => .Err(failure_of(.Other,"the request could not be built")),
-        .Some(req) => match (try send_hook(req)) {
+        .Some(req) => match provide { Marked(mark) } { try send_hook(req) } {
             .Ok(res) => .Ok(res),
-            .Err(e) => .Err(why_failed(e)),
+            .Err(e) => {
+                unsure = mark.load(.Acquire) == SENT && !failed_in_handshake(e)
+                .Err(why_failed(e))
+            },
         },
     }
+    let answered = sent.is_ok()
+    let retry: systole.core.Retry = if unsure && j.on_lost is .Hold { .Hold } else { .Policy }
     let (op,result) = match sent {
         .Ok(res) => (push_result(j.lease,res), if res.is_ok() { Delivered.Ok } else { Delivered.HttpError }),
-        .Err(f) => (systole.core.Op.Fail { lease: j.lease, error: "Webhook delivery failed: ${f.why}", retry: .Policy }, f.result),
+        .Err(f) => (systole.core.Op.Fail { lease: j.lease, error: "Webhook delivery failed: ${f.why}", retry }, f.result),
     }
-    // The scheduler returns interrupted leases through the writer.
-    if stopping(handle) || std.tasks.scope_cancelled() { return }
+    // The scheduler returns interrupted leases through the writer. An answer still counts.
+    if !answered && (stopping(handle) || std.tasks.scope_cancelled()) { return }
     if (try submit(ch,move op)).is_err() { return }
     delivered(stats,result)
 }
@@ -71,17 +109,17 @@ priv fn deliver(stats: std.sync.Mutex<Stats>, handle: Control, ch: std.sync.Chan
 priv const MAX_DELIVERIES: u64 = 8
 priv const PER_QUEUE: u64 = 2
 
-priv struct Delivery { push: systole.core.Push, job: systole.core.Claimed }
+priv struct Delivery { push: systole.core.Push, job: systole.core.Claimed, slot: u64 }
 
-priv struct InFlight { queue: str, lease: systole.core.Lease }
+priv struct InFlight { queue: str, lease: systole.core.Lease, slot: u64, hold: bool }
 
-priv fn courier(stats: std.sync.Mutex<Stats>, handle: Control, work: std.sync.Channel<Delivery>, done: std.sync.Channel<systole.core.Lease>, wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>)
+priv fn courier(marks: Vec<std.sync.Atomic<u64>>, stats: std.sync.Mutex<Stats>, handle: Control, work: std.sync.Channel<Delivery>, done: std.sync.Channel<systole.core.Lease>, wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>)
     needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     while !std.tasks.scope_cancelled() {
         let item = work.recv() ?? break
         if work.is_closed() { break }
-        deliver(stats,handle,ch,item.push,item.job)
+        deliver(marks[item.slot],stats,handle,ch,item.push,item.job)
         if stopping(handle) { break }
         let _ = done.try_send(item.job.lease)
         let _ = wake.try_send(false)
@@ -90,7 +128,7 @@ priv fn courier(stats: std.sync.Mutex<Stats>, handle: Control, work: std.sync.Ch
 
 // Only the scheduler updates the active list. Work plus completed messages
 // can never exceed the number of slots, even with a slow or stuck endpoint.
-priv fn schedule_push(mut active: Vec<InFlight>, work: std.sync.Channel<Delivery>, done: std.sync.Channel<systole.core.Lease>,
+priv fn schedule_push(mut active: Vec<InFlight>, marks: Vec<std.sync.Atomic<u64>>, work: std.sync.Channel<Delivery>, done: std.sync.Channel<systole.core.Lease>,
                       wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: Control, tls: bool)
     needs { sql.Db }
 {
@@ -140,11 +178,20 @@ priv fn schedule_push(mut active: Vec<InFlight>, work: std.sync.Channel<Delivery
             while !jobs.is_empty() {
                 let job = jobs.pop() ?? break
                 let target = systole.core.Push { url: push.url.clone(), secret: push.secret.clone() }
-                active.push(InFlight { queue: q.name.clone(), lease: job.lease })
-                if work.try_send(Delivery { push: target, job }).is_err() { return }
+                let slot = free_slot(active)
+                reset(marks[slot])
+                active.push(InFlight { queue: q.name.clone(), lease: job.lease, slot, hold: job.on_lost is .Hold })
+                if work.try_send(Delivery { push: target, job, slot }).is_err() { return }
             }
         }
     }
+}
+
+priv fn free_slot(active: Vec<InFlight>) -> u64 {
+    for slot in 0..MAX_DELIVERIES {
+        for a in active { if a.slot == slot { break } } else { return slot }
+    }
+    0
 }
 
 // These queues were set up while the server ran with --allow-unaudited-tls.
@@ -159,10 +206,11 @@ priv fn push_loop(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ch
     defer work.release()
     let done = std.sync.Channel.new<systole.core.Lease>(MAX_DELIVERIES)
     defer done.release()
+    let marks = Vec.zeroed_atomic_u64(MAX_DELIVERIES)
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         for _ in 0..MAX_DELIVERIES {
-            let task = fork { courier(stats,handle,work,done,wake,ch) }
+            let task = fork { courier(marks,stats,handle,work,done,wake,ch) }
             workers.push_linear(move task)
         }
         let silent = silent_push(systole.core.push_queues() ?? [],tls)
@@ -171,7 +219,7 @@ priv fn push_loop(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ch
             std.sys.Stdio.eprintln("Push queues with an https url get no deliveries without --allow-unaudited-tls. There are ${silent.len()}: ${std.text.join(some,", ")}")
         }
         let active: Vec<InFlight> = []
-        schedule_push(mut active,work,done,wake,ch,handle,tls)
+        schedule_push(mut active,marks,work,done,wake,ch,handle,tls)
         // ClientFetch observes native task cancellation in socket waits.
         // Cancel only this nested scope. The writer still drains normally.
         work.close()
@@ -180,7 +228,10 @@ priv fn push_loop(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ch
         for slot in active {
             let result = std.sync.Channel.new<systole.core.Reply>(1)
             defer result.release()
-            let op = systole.core.Op.Wait { lease: slot.lease, signal: .None, timeout_ms: 1 }
+            let unsent = revoke(marks[slot.slot])
+            let op: systole.core.Op = if !unsent && slot.hold {
+                .Fail { lease: slot.lease, error: "Webhook delivery failed: the server stopped before the answer came", retry: .Hold }
+            } else { .Wait { lease: slot.lease, signal: .None, timeout_ms: 1 } }
             match ch.send(Request { op, answer: .Waiter(result.sink()) }) {
                 .Ok(_) => { let _ = result.recv() ?? break },
                 .Err(err) => match move err {

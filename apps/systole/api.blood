@@ -35,6 +35,7 @@ priv fn filter_by(pairs: Vec<(str,str)>) -> systole.core.JobFilter fails { std.j
             "queue" => f.queue = .Some(named(v.clone())?),
             "group" => f.group = .Some(named(v.clone())?),
             "name" => f.name = .Some(named(v.clone())?),
+            "unique_key" => f.unique_key = .Some(named(v.clone())?),
             "before" => f.before = .Some(positive(v)?),
             "limit" => {
                 f.limit = positive(v)?
@@ -49,6 +50,8 @@ priv fn filter_by(pairs: Vec<(str,str)>) -> systole.core.JobFilter fails { std.j
                     "completed" => .Completed,
                     "failed" => .Failed,
                     "cancelled" => .Cancelled,
+                    "held" => .Held,
+                    "blocked" => .Blocked,
                     _ => fail bad("job state"),
                 }
                 f.state = .Some(state)
@@ -57,6 +60,7 @@ priv fn filter_by(pairs: Vec<(str,str)>) -> systole.core.JobFilter fails { std.j
         }
     }
     if f.group.is_some() && f.queue.is_none() { fail bad("queue with group") }
+    if f.unique_key.is_some() && f.queue.is_none() { fail bad("queue with unique_key") }
     f
 }
 
@@ -66,9 +70,13 @@ priv fn oldest_in(q: systole.core.Queue) -> Option<i64> needs { sql.Db } fails {
 }
 
 priv fn read_api(route: u32, arg: str, pairs: Vec<(str,str)>) -> Answer
-    needs { sql.Db } fails { std.json.Bad, sql.Error }
+    needs { sql.Db, std.sys.Clock } fails { std.json.Bad, sql.Error }
 {
-    if route == JOBS { return Answer { body: jobs_json(systole.core.list_jobs(filter_by(pairs)?)?) } }
+    if route == JOBS {
+        let filter = filter_by(pairs)?
+        filter.now_ms = now_ms()
+        return Answer { body: jobs_json(systole.core.list_jobs(filter)?) }
+    }
     if !pairs.is_empty() { fail bad("no query parameters") }
     if route == JOB {
         let j = systole.core.find_job(positive(arg)?)? ?? return missing()
@@ -102,7 +110,7 @@ priv fn write_api(ch: std.sync.Channel<Request>, route: u32, move op: systole.co
 
 priv fn decode_write(route: u32, req: http.Request, tls: bool) -> systole.core.Op fails { std.json.Bad } {
     let bytes = req.body_bytes()
-    let empty = route == CANCEL || route == RETRY || route == DELETE_SCHEDULE || route == RUN_SCHEDULE
+    let empty = route == CANCEL || route == RETRY || route == RUN || route == SETTLE || route == DELETE_SCHEDULE || route == RUN_SCHEDULE
     let c = if empty && bytes.is_empty() { std.json.Cursor.new("{}") } else { document(bytes)? }
     operation(route,param(req,0)?,param(req,1)?,c,tls)?
 }

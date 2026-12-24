@@ -210,7 +210,7 @@ test "a clock that goes back doesn't block a rate limited queue for long" {
 test "rate limits hold at the ends of what is allowed" {
     for r in [RateLimit { limit: 1, per_ms: MAX_RATE_PER_MS }, RateLimit { limit: MAX_RATE, per_ms: 1 }, RateLimit { limit: MAX_RATE, per_ms: MAX_RATE_PER_MS }, RateLimit { limit: 7, per_ms: 1_000 }] {
         for now in [0i64, Q0, MAX_TIME_MS] {
-            let l = Lane { name: "q", paused: false, max_active: 0, rate: .Some(r), tat: 0, counts: [5, 0, 0, 0, 0, 0, 0, 0], wake_at: .None }
+            let l = Lane { name: "q", paused: false, max_active: 0, rate: .Some(r), tat: 0, counts: [5, 0, 0, 0, 0, 0, 0, 0, 0, 0], wake_at: .None }
             assert rate_room(l, now) == r.limit
             charge_rate(mut l, r.limit, now)
             assert rate_room(l, now) == 0

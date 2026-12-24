@@ -67,6 +67,21 @@ The job's `error`, and each entry in its `attempts`, say why. They never contain
 
 All but the `HTTP` ones start with `Webhook delivery failed: `. `systole_webhook_deliveries_total` [counts them by kind](metrics.md).
 
+## When a request must not be sent twice
+
+A receiver can do its work and then lose the connection. Systole can't tell that from a request that never arrived, so by default it sends again. For a payment, add the job with `"on_lost": "hold"`. Then such a delivery makes the job `held`, and a person decides after a look at the receiver:
+
+```sh
+systole settle 42   # the work was done
+systole retry 42    # it was not: send again
+systole cancel 42   # leave it
+```
+
+- **Held:** `timed out waiting for an answer`, `connection lost`, `connection closed before the answer ended`, `answer larger than 1 MiB`, `invalid HTTP answer`, and `the server stopped before the answer came`. A server that was killed finds out when the lease runs out, and then the error is `lease expired`.
+- **Retried as usual:** every status, and everything where nothing was sent, such as `host name not found`, `connection refused` or `timed out while connecting`.
+
+Through a proxy, `HTTP 502` or `504` comes from the proxy, which may have passed the request on. Systole sees a status, so it retries. Let the receiver check `webhook-id` too: it is the same for every delivery of a job.
+
 ## With `--allow-unaudited-tls`
 
 For tests, or if you accept the risk, `systole serve --allow-unaudited-tls` sends to `https` URLs itself. It speaks TLS 1.3 only, while many receivers still have 1.2 only. It trusts the roots of the operating system, and there is no setting for others. On Linux those are in `/etc/ssl/certs/ca-certificates.crt`. The Docker image has no such file, so every delivery there fails with `this machine has no trusted root certificates`.

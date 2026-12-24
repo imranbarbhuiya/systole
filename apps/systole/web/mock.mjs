@@ -610,7 +610,7 @@ async function api(req, url) {
     known(r, ['queues', 'limit', 'worker', 'lease_ms'], 'the body');
     const got = claim(r.queues ?? [], r.limit ?? 1, r.worker ?? '', r.lease_ms ?? 30000);
     return [200, { jobs: got.map((j) => ({ id: String(j.id), lease: `${j.id}.${j.claim_no}`, queue: j.queue, name: j.name, payload: j.payload,
-      attempt: j.attempt, max_attempts: j.max_attempts, lease_until: j.lease_until, steps: j.steps, signals: j.signals, after: after(j) })) }];
+      attempt: j.attempt, max_attempts: j.max_attempts, lease_until: j.lease_until, on_lost: j.on_lost, steps: j.steps, signals: j.signals, after: after(j) })) }];
   }
   if (a === 'complete' && n === 1 && m === 'POST') {
     const r = await read(16 << 20);

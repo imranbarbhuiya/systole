@@ -15,7 +15,7 @@ def summary(values, mark=""):
         return "—"
     text = f"{statistics.median(values):,.2f}"
     if mark:
-        text = f"**{text}**" if mark == "best" else text + " †"
+        text = f"{'🏆' if mark == 'best' else '🛡️'} **{text}**"
     if len(values) > 1:
         text += f" [{min(values):,.2f}–{max(values):,.2f}]"
     return text
@@ -44,7 +44,7 @@ def report(folder):
     print("# Queue benchmarks")
     print("\n`" + meta["command"].strip() + "` in the benchmark directory. "
           f"{profile['runs']} run(s) per tool. Values are medians with [min–max] across runs. "
-          "**Bold** is the best of a column. If that system lost confirmed jobs in the crash test, † is the best that lost none.")
+          "🏆 is the best of a column. If that system lost confirmed jobs in the crash test, 🛡️ is the best that lost none.")
     if meta["mode"] == "quick":
         print("\n**Smoke test only.** Short samples include startup effects and cannot establish performance.")
     if invalid:

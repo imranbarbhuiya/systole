@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from typing import TypeVar, overload
 
@@ -48,6 +48,7 @@ class Run:
         self.reason: BaseException | None = None
         self.interrupted = asyncio.Event()
         self.thread_event: threading.Event | None = None
+        self.thread_calls: set[asyncio.Task[object]] = set()
         self._beat: asyncio.Task[None] | None = None
         self._timer = self.loop.call_at(asked + lease_ms / 3000, self.check)
         self._deadline = self.loop.call_at(self.expires, self._expire)
@@ -70,6 +71,10 @@ class Run:
                 self._beat.cancel()
             if self.completion:
                 self.completion.cancel()
+            # A thread blocked on the loop must be released before the client closes.
+            for task in self.thread_calls:
+                if task is not asyncio.current_task(self.loop):
+                    task.cancel()
 
     def _expire(self) -> None:
         if self.loop.time() >= self.expires:
@@ -301,21 +306,39 @@ class Context(_Context):
         if self.cancelled:
             self._event.set()
 
+    def _call(self, operation: Callable[[], Awaitable[T]]) -> T:
+        run = self._run
+
+        async def invoke() -> T:
+            run.ensure_lease()
+            task = asyncio.current_task()
+            assert task is not None
+            run.thread_calls.add(task)
+            try:
+                return await operation()
+            except asyncio.CancelledError:
+                run.ensure_lease()
+                raise
+            finally:
+                run.thread_calls.remove(task)
+
+        return run_sync(run.loop, invoke())
+
     def wait_cancelled(self, timeout: float | None = None) -> bool:
         return self._event.wait(timeout)
 
     def progress(self, value: int) -> None:
-        run_sync(self._run.loop, self._run.progress(value))
+        self._call(lambda: self._run.progress(value))
 
     def step(self, key: str, fn: Callable[[], object]) -> JSON:
         with self._run.step(key):
             if key in self._run.steps:
                 return self._run.steps[key]
             value = fn()
-            return run_sync(self._run.loop, self._run.save(key, value))
+            return self._call(lambda: self._run.save(key, value))
 
     def sleep(self, key: str, ms: int) -> None:
-        run_sync(self._run.loop, self._async.sleep(key, ms))
+        self._call(lambda: self._async.sleep(key, ms))
 
     @overload
     def wait_for_signal(self, name: str, timeout_ms: int) -> SignalResult[JSON]: ...
@@ -326,7 +349,5 @@ class Context(_Context):
         self, name: str, timeout_ms: int, *, validator: Validator[T] | None = None
     ) -> SignalResult[JSON] | SignalResult[T]:
         if validator is not None:
-            return run_sync(
-                self._run.loop, self._async.wait_for_signal(name, timeout_ms, validator=validator)
-            )
-        return run_sync(self._run.loop, self._async.wait_for_signal(name, timeout_ms))
+            return self._call(lambda: self._async.wait_for_signal(name, timeout_ms, validator=validator))
+        return self._call(lambda: self._async.wait_for_signal(name, timeout_ms))

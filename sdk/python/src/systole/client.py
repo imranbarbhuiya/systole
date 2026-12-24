@@ -177,8 +177,14 @@ class Client:
     ):
         self._client = AsyncClient(url, token=token, timeout=timeout, retries=retries, validators=validators)
         self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._loop.run_forever, name="systole", daemon=True)
+        self._shutdown = asyncio.Event()
+        self._thread = threading.Thread(target=self._serve, name="systole", daemon=True)
         self._thread.start()
+
+    def _serve(self) -> None:
+        # Runner cancels unfinished requests so their callers can leave other threads.
+        with asyncio.Runner(loop_factory=lambda: self._loop) as runner:
+            runner.run(self._shutdown.wait())
 
     def __enter__(self) -> Self:
         return self
@@ -191,9 +197,8 @@ class Client:
             try:
                 run_sync(self._loop, self._client.close())
             finally:
-                self._loop.call_soon_threadsafe(self._loop.stop)
+                self._loop.call_soon_threadsafe(self._shutdown.set)
                 self._thread.join()
-                self._loop.close()
 
     enqueue = _blocking(AsyncClient.enqueue)
     enqueue_many = _blocking(AsyncClient.enqueue_many)

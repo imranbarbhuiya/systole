@@ -1,10 +1,12 @@
 import asyncio
 import base64
 import hmac
+import threading
 import time
 import unittest
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
+from concurrent.futures import CancelledError
 from typing import Any
 
 from aiohttp import web
@@ -14,11 +16,15 @@ from systole import (
     AsyncClient,
     AsyncContext,
     AsyncWorker,
+    Client,
+    Context,
     Enqueued,
     JobCancelledError,
     LeaseLostError,
     SystoleError,
     WebhookVerificationError,
+    Worker,
+    WorkerStoppedError,
     verify_webhook,
 )
 from systole._http import parse_events
@@ -384,6 +390,68 @@ class Fake(unittest.IsolatedAsyncioTestCase):
             release.set()
         await asyncio.wait_for(returned.wait(), 4)
         self.assertEqual(self.calls["/v1/complete"] + self.calls["/v1/jobs/1/fail"], 0)
+
+    async def test_close_does_not_strand_another_thread(self) -> None:
+        reading = asyncio.Event()
+
+        async def reply(req: web.Request) -> web.Response:
+            reading.set()
+            await self.closed.wait()
+            return web.json_response({"queues": []})
+
+        self.reply = reply
+        with Client(self.url, token="test") as client:
+
+            def read() -> None:
+                try:
+                    client.list_queues()
+                except (SystoleError, CancelledError, RuntimeError):
+                    pass
+
+            thread = threading.Thread(target=read, daemon=True)
+            thread.start()
+            await asyncio.wait_for(reading.wait(), 5)
+        thread.join(timeout=1)
+        self.assertFalse(thread.is_alive())
+
+    async def test_stop_releases_a_thread_waiting_for_a_step_reply(self) -> None:
+        saving = asyncio.Event()
+        reply_allowed = asyncio.Event()
+        returned = threading.Event()
+        reasons: list[Exception] = []
+
+        async def reply(req: web.Request) -> web.Response:
+            if req.path == "/v1/claim":
+                return web.json_response({"jobs": [claim()]})
+            saving.set()
+            await reply_allowed.wait()
+            return web.json_response({"result": 1})
+
+        self.reply = reply
+        with Client(self.url, token="test") as client:
+            worker = Worker(
+                client, ["test"], concurrency=1, on_error=lambda error, job: self.errors.append(error)
+            )
+
+            @worker.handler("test")
+            def handle(value: int, ctx: Context) -> None:
+                try:
+                    ctx.step("save", lambda: value)
+                except WorkerStoppedError as exc:
+                    reasons.append(exc)
+                finally:
+                    returned.set()
+
+            worker.start()
+            try:
+                await asyncio.wait_for(saving.wait(), 5)
+                await asyncio.to_thread(worker.stop, 0)
+                self.assertTrue(await asyncio.to_thread(returned.wait, 2))
+                self.assertEqual(len(reasons), 1)
+            finally:
+                reply_allowed.set()
+                await asyncio.to_thread(returned.wait, 5)
+                worker.stop(0)
 
     async def test_stop_during_claim(self) -> None:
         received = asyncio.Event()

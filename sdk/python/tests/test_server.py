@@ -230,16 +230,16 @@ class Server(unittest.IsolatedAsyncioTestCase):
         def run() -> None:
             with Client(self.url, token=TOKEN) as client:
                 job = client.enqueue(self.q, "raw", name="slow", max_attempts=1)
-                worker = Worker(client, [self.q], lease_ms=1500)
+                worker = Worker(client, [self.q], lease_ms=3500)
 
                 @worker.handler("slow")
                 def slow(payload: str, ctx: Context) -> JSON:
                     ctx.progress(42)
-                    time.sleep(2.6)
+                    time.sleep(5.5)
                     return ctx.step("done", lambda: [payload, ctx.attempt])
 
                 with worker:
-                    deadline = time.monotonic() + 12
+                    deadline = time.monotonic() + 25
                     while time.monotonic() < deadline:
                         info = client.get_job(job.id)
                         assert info
@@ -252,6 +252,29 @@ class Server(unittest.IsolatedAsyncioTestCase):
                     self.fail("Worker did not complete")
 
         await asyncio.to_thread(run)
+
+    async def test_blocking_workflow(self) -> None:
+        c = self.client
+        item = await c.enqueue(self.q, max_attempts=1)
+        worker = AsyncWorker(c, [self.q])
+        effects: list[int] = []
+
+        @worker.handler()
+        def handle(payload: object, ctx: Context) -> str | None:
+            ctx.step("saved", lambda: effects.append(ctx.attempt))
+            ctx.sleep("pause", 100)
+            return ctx.wait_for_signal("go", 60000, validator=str).payload
+
+        async with worker:
+            async with asyncio.timeout(12):
+                while True:
+                    job = await until(c, item.id, "waiting")
+                    if "$wait:go" in [step.key for step in job.steps]:
+                        break
+                    await asyncio.sleep(0.025)
+            await c.signal(item.id, "go", 123)
+            result = await until(c, item.id)
+        self.assertEqual((result.result, result.attempt, effects), ("123", 1, [1]))
 
     async def test_cancel_running_job(self) -> None:
         c, q = self.client, self.q

@@ -8,6 +8,7 @@
 - **Replace a waiting job.** `on_duplicate: "replace"` puts new values into the job that has the `unique_key`, as long as no worker has had it. Jobs can also be found, cancelled and started by their key.
 - **Run a delayed job now**, also one that waits for its next retry.
 - **Run a job when others are done.** `after` names up to 1,000 jobs, and `then` adds one job after a whole batch.
+- The dashboard shows held and blocked jobs and what a blocked job waits for. It can start a delayed job, and settle a held one.
 - The command line has `run` and `settle`, agents have `run_job` and `settle_job`, and metrics count held attempts and held and blocked jobs.
 - Answers to an enqueue say whether a job was `replaced`. `counts` has `held` and `blocked`, and jobs have `on_lost` and `after`.
 - New queues and schedules can't have a backslash in their name: no path could reach them. Existing ones keep working.

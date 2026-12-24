@@ -167,7 +167,8 @@ try {
   await eventually(async () => await count(s, "interrupted") === interrupted + 1);
   r = await cli(s, ["backup", "next.db"]);
   assert.equal(r.code, 0, r.out);
-  assert.equal(await count(s, "ok"), ok + 1);
+  // The client can have it all a moment before the server counts it.
+  await eventually(async () => await count(s, "ok") === ok + 1);
   const head = await exchange(s, "HEAD", "/v1/backup");
   assert.notEqual(head.status, 200);
 

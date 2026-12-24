@@ -1,5 +1,5 @@
 name: Older servers
-description: Downloads the released servers that clients must still work with, for Linux on amd64
+description: Downloads the released servers whose databases must upgrade and that clients must still work with, for Linux on amd64
 outputs:
   paths:
     description: The programs, oldest first, with commas between

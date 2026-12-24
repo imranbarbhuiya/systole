@@ -1,4 +1,4 @@
-import { isBadRequest, SystoleError } from "./errors.ts";
+import { isBadRequest, SystoleError, worthRepeating } from "./errors.ts";
 import { byteLength } from "./json.ts";
 import type { Completion, LeaseApi } from "./lease-api.ts";
 import { backoff, delay, soon } from "./time.ts";
@@ -32,12 +32,13 @@ export class Completer {
     this.#timeoutMs = timeoutMs;
   }
 
-  /** Resolves once the server has saved the result. Rejects with the signal's reason if the lease ends first. */
+  /**
+   * Resolves once the server has saved the result. Rejects with the signal's reason if a try gets no
+   * answer and the lease has ended. The server gets every result at least once, because it may keep
+   * a job for longer than we count on.
+   */
   complete(completion: Completion, signal: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
-      if (signal.aborted) return reject(signal.reason);
-      const giveUp = () => reject(signal.reason);
-      signal.addEventListener("abort", giveUp, { once: true });
       const bytes = byteLength(completion.result ?? "") + 200;
       this.#queue.push({ ...completion, bytes, unsure: false, signal, resolve, reject });
       if (!this.#sending) {
@@ -64,14 +65,17 @@ export class Completer {
       batch.forEach((item, i) => {
         const refusal = results[i];
         // After a lost answer, a refusal within the lease means that the first request got through.
-        if (refusal === null || (refusal?.code === "lease_lost" && item.unsure)) item.resolve();
+        if (refusal === null || (refusal?.code === "lease_lost" && item.unsure && !item.signal.aborted)) item.resolve();
         else if (refusal === undefined) item.reject(new SystoleError("unexpected_response", "The server skipped a result"));
         else item.reject(new SystoleError(refusal.code, `The result was refused: ${refusal.message}`));
       });
     } catch (error) {
-      if (error instanceof SystoleError && (error.outcomeUnknown || error.code === "overloaded")) {
-        for (const item of batch) item.unsure ||= error.outcomeUnknown;
-        this.#queue.unshift(...batch); // Fencing makes the repeat safe.
+      if (worthRepeating(error)) {
+        for (const item of batch) {
+          item.unsure ||= error.outcomeUnknown;
+          if (item.signal.aborted) item.reject(item.signal.reason);
+        }
+        this.#queue.unshift(...batch.filter((item) => !item.signal.aborted)); // Fencing makes the repeat safe.
         await delay(backoff(this.#failures++, 100, 2_000));
       } else if (batch.length > 1 && isBadRequest(error)) {
         // One bad result makes the server refuse them all, so find it by halves.
@@ -85,7 +89,6 @@ export class Completer {
   }
 
   #take(): Item[] {
-    this.#queue = this.#queue.filter((item) => !item.signal.aborted);
     let bytes = 0;
     let count = 0;
     for (const item of this.#queue) {

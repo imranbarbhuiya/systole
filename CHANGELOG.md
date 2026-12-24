@@ -12,6 +12,9 @@
 - The command line has `run` and `settle`, agents have `run_job` and `settle_job`, and metrics count held attempts and held and blocked jobs.
 - Answers to an enqueue say whether a job was `replaced`. `counts` has `held` and `blocked`, and jobs have `on_lost` and `after`.
 - New queues and schedules can't have a backslash in their name: no path could reach them. Existing ones keep working.
+- **[Python client and worker](sdk/python/README.md)** for plain functions and asyncio. Install with `pip install systole-client`.
+- **Postgres outbox** for the TypeScript client, `systole/outbox`: add a job in the same transaction as your own data. [How it works](sdk/typescript/README.md#postgres-outbox).
+- **TypeScript client**: a finished result is always sent, even when the lease seems over, so work that still counts isn't repeated. A slow answer to a claim no longer costs the lease. A sleep or a retry delay of more than ten years is an error that says so. Results may be exactly 1 MiB.
 
 ## 0.2.0
 

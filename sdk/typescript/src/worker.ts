@@ -10,11 +10,11 @@ import {
   WorkerStoppedError,
 } from "./errors.ts";
 import { listen, type ServerEvent } from "./events.ts";
-import { byteLength, checkName, encode } from "./json.ts";
+import { byteLength, checkName, encode, whole } from "./json.ts";
 import { LeaseApi } from "./lease-api.ts";
 import { Run, describe, type JobContext, type JobInfo } from "./run.ts";
 import { validate, type JobDefinitions, type PayloadOutput, type UntypedJobs } from "./schema.ts";
-import { backoff, delay, monotonic } from "./time.ts";
+import { MAX_DELAY_MS, backoff, delay, monotonic } from "./time.ts";
 import { Fields, type Claimed } from "./wire.ts";
 
 /** What it returns becomes the job's result. Throwing fails the attempt. */
@@ -45,8 +45,8 @@ export interface WorkerOptions<Jobs extends JobDefinitions = UntypedJobs> {
 
 /** How many jobs one claim may ask for. */
 const MAX_CLAIM = 100;
-/** The server's limit for one body, less some room for the rest of it. */
-const MAX_RESULT_BYTES = 1024 * 1024 - 1024;
+/** The server's limit for one result. A batch of them may be larger. */
+const MAX_RESULT_BYTES = 1024 * 1024;
 /** The server sends a comment every 15 s. */
 const STREAM_IDLE_MS = 45_000;
 /** How long `stop()` waits for handlers after it aborted their signal. */
@@ -217,7 +217,8 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
 
     const { signal: handlerSignal } = run.context;
     const lease = run.leaseSignal;
-    if (lease.aborted) {
+    // Work that is done is still sent when only our own clock ended the lease: the server decides.
+    if (lease.aborted && ("error" in outcome || !run.mayStillCount)) {
       // Whatever the handler made of it, the job is no longer ours to complete or fail.
       if (lease.reason instanceof ParkSignal) {
         if (!("error" in outcome) || !causedBy(outcome.error, lease.reason)) {
@@ -239,8 +240,8 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       const { error } = outcome;
       if (handlerSignal.aborted && causedBy(error, handlerSignal.reason)) return this.#putBack(run);
       this.#report(error, run);
-      const { retry, retryInMs } = retryOf(error);
-      return this.#api.fail(run.lease, run.id, { error: describe(error), ...(retry ? {} : { retry }), retryInMs }, lease);
+      const { retry, retryInMs, note = "" } = retryOf(error);
+      return this.#api.fail(run.lease, run.id, { error: describe(error) + note, ...(retry ? {} : { retry }), retryInMs }, lease);
     }
 
     let result: string | undefined;
@@ -288,11 +289,6 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   }
 }
 
-function whole(what: string, value: number, min: number, max: number): number {
-  if (!Number.isInteger(value) || value < min || value > max) throw new TypeError(`${what} must be a whole number from ${min} to ${max}, not ${value}`);
-  return value;
-}
-
 /** Whether the promise settles in time. */
 async function within(promise: Promise<void>, ms: number): Promise<boolean> {
   const timer = new AbortController();
@@ -306,8 +302,14 @@ function causedBy(error: unknown, reason: unknown): boolean {
   return error === reason || (error instanceof Error && error.cause === reason);
 }
 
-function retryOf(error: unknown): { retry: boolean; retryInMs?: number | undefined } {
-  if (error instanceof JobError) return { retry: error.retry, retryInMs: error.retry ? error.retryInMs : undefined };
+function retryOf(error: unknown): { retry: boolean; retryInMs?: number | undefined; note?: string } {
+  if (error instanceof JobError) {
+    const { retry, retryInMs } = error;
+    if (!retry || retryInMs === undefined) return { retry };
+    if (retryInMs >= 0 && retryInMs <= MAX_DELAY_MS) return { retry, retryInMs: Math.ceil(retryInMs) };
+    // The server would refuse the whole call, and with it the reason.
+    return { retry: false, note: `\n(Not tried again: retryInMs must be from zero to ten years, not ${retryInMs})` };
+  }
   // Too large or malformed today is too large or malformed tomorrow.
   if (isBadRequest(error)) return { retry: false };
   return { retry: true };

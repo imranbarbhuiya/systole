@@ -1,3 +1,8 @@
+/** The server's limit for delays and waits: ten years. */
+export const MAX_DELAY_MS = 315_360_000_000;
+/** The server's clock stops at the year 2200, and nothing may end later. */
+export const MAX_TIME_MS = 7_258_118_400_000;
+
 /** Monotonic milliseconds. */
 export function monotonic(): number {
   return performance.now();

@@ -10,7 +10,7 @@ import {
 import { checkName, encode, type Json, type Jsonify } from "./json.ts";
 import type { LeaseApi } from "./lease-api.ts";
 import { validate, type StandardSchema } from "./schema.ts";
-import { monotonic } from "./time.ts";
+import { MAX_DELAY_MS, MAX_TIME_MS, delay, monotonic } from "./time.ts";
 import type { Claimed } from "./wire.ts";
 
 export interface JobInfo {
@@ -86,6 +86,8 @@ export class Run implements JobInfo {
   #parking: Promise<void> | undefined;
   /** Why the server says that the lease is gone. */
   #gone: Error | undefined;
+  /** Only our own clock says that the lease is over. */
+  #expired = false;
 
   constructor(api: LeaseApi, claimed: Claimed, leaseMs: number, askedAt: number) {
     this.id = claimed.id;
@@ -117,12 +119,18 @@ export class Run implements JobInfo {
         // Without a schema `T` is `Json`, which is what the signal holds.
         this.#track(this.#waitForSignal(name, options.timeoutMs, options.schema)) as Promise<SignalResult<T>>,
     };
-    this.#schedule(leaseMs / 3);
+    // Counted from the same moment, so that a slow answer to the claim leads to a heartbeat at once.
+    this.#schedule(askedAt + leaseMs / 3 - this.#receivedAt);
   }
 
   /** Aborts when the lease is gone. Its reason says why. */
   get leaseSignal(): AbortSignal {
     return this.#lease.signal;
+  }
+
+  /** Whether the server may still hold the lease for us, although it is over by our own clock. */
+  get mayStillCount(): boolean {
+    return this.#expired && this.#gone === undefined;
   }
 
   // For the handler
@@ -140,6 +148,7 @@ export class Run implements JobInfo {
 
   async #step<T>(key: string, fn: () => T | Promise<T>): Promise<Jsonify<T>> {
     checkKey("step key", key);
+    this.#checkLease(); // A blocked event loop holds up the timer that would notice.
     await this.#mayGoOn();
     this.#handler.signal.throwIfAborted();
     this.#use(key, "step key");
@@ -225,7 +234,12 @@ export class Run implements JobInfo {
   }
 
   async #deadline(key: string, ms: number): Promise<number> {
-    const saved = this.#steps.get(key) ?? (await this.#save(key, encode(this.#serverNow() + Math.ceil(ms))));
+    let saved = this.#steps.get(key);
+    if (saved === undefined) {
+      const deadline = this.#serverNow() + Math.ceil(ms);
+      if (deadline > MAX_TIME_MS) throw new TypeError(`The wait must end before the year 2200, not after ${ms} ms`);
+      saved = await this.#save(key, encode(deadline));
+    }
     if (typeof saved !== "number") throw new JobError(`The step "${key}" holds no time`, { retry: false });
     return saved;
   }
@@ -255,9 +269,19 @@ export class Run implements JobInfo {
 
   // For the worker
 
-  /** The handler has returned or thrown. From here on, losing the lease is news only to the last request. */
+  /**
+   * The handler has returned or thrown. From here on, losing the lease is news only to the last
+   * request. A wait that nobody awaits and that gets no answer may hold up the job for one more lease.
+   */
   async settle(): Promise<void> {
-    await Promise.allSettled(this.#waiting);
+    if (this.#waiting.size > 0) {
+      const over = new AbortController();
+      const late = delay(this.#leaseMs, over.signal).then(() => {
+        if (!over.signal.aborted) this.#detach(new LeaseLostError("A sleep or a wait got no answer from the server, and nothing awaited it"));
+      });
+      await Promise.race([Promise.allSettled(this.#waiting), late]);
+      over.abort();
+    }
     this.#settling = true;
   }
 
@@ -304,11 +328,18 @@ export class Run implements JobInfo {
     const left = this.#leaseEnds - monotonic();
     this.#timer = setTimeout(
       () => {
-        if (monotonic() >= this.#leaseEnds) this.#detach(new LeaseLostError("No heartbeat reached the server before the lease ended"));
-        else void this.check();
+        if (!this.#checkLease()) void this.check();
       },
       Math.max(0, Math.min(ms, left)),
     );
+  }
+
+  /** Whether the lease has run out by our own clock. */
+  #checkLease(): boolean {
+    if (monotonic() < this.#leaseEnds) return false;
+    this.#expired ||= !this.#lease.signal.aborted;
+    this.#detach(new LeaseLostError("No heartbeat reached the server before the lease ended"));
+    return true;
   }
 
   #detach(reason: unknown): void {
@@ -339,12 +370,16 @@ function checkKey(kind: string, key: string): void {
 }
 
 function checkDuration(what: string, ms: number): void {
-  if (!Number.isFinite(ms) || ms < 0) throw new TypeError(`${what} must be zero or more milliseconds, not ${ms}`);
+  if (!(ms >= 0 && ms <= MAX_DELAY_MS)) throw new TypeError(`${what} must be from zero to ten years in milliseconds, not ${ms}`);
 }
 
 /** Text for the job's `error` field. */
 export function describe(error: unknown): string {
-  const text = error instanceof Error ? (error.stack ?? `${error.name}: ${error.message}`) : `Thrown: ${String(error)}`;
-  return text.slice(0, 4_000);
+  try {
+    const text = error instanceof Error ? (error.stack ?? `${error.name}: ${error.message}`) : `Thrown: ${String(error)}`;
+    return String(text).slice(0, 4_000);
+  } catch {
+    return "Thrown: a value that can't be turned into text"; // An object without a prototype, for one.
+  }
 }
 

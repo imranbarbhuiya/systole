@@ -48,17 +48,25 @@ export class SystoleError extends Error {
 
   /** Whether the write may have happened even though this call failed. */
   get outcomeUnknown(): boolean {
-    return this.#answerLost || this.code === "network" || this.code === "commit_unknown" || (this.code === "unexpected_response" && (this.status ?? 500) >= 500);
+    if (this.#answerLost || this.code === "network" || this.code === "commit_unknown") return true;
+    const status = this.status ?? 200;
+    return this.code === "unexpected_response" && (status >= 500 || (status >= 200 && status < 300));
   }
+}
+
+/** Whether another try of a repeatable call may do better. The server did act on a 2xx, and would answer the same again. */
+export function worthRepeating(error: unknown): error is SystoleError {
+  if (!(error instanceof SystoleError)) return false;
+  return error.code === "overloaded" || (error.outcomeUnknown && (error.code !== "unexpected_response" || (error.status ?? 200) >= 500));
 }
 
 export function hasCode(error: unknown, code: ErrorCode): boolean {
   return error instanceof SystoleError && error.code === code;
 }
 
-/** The server will never take this request as it is. */
+/** Nobody will ever take this request as it is. A proxy in front of the server may have a size limit of its own. */
 export function isBadRequest(error: unknown): boolean {
-  return hasCode(error, "invalid") || hasCode(error, "too_large");
+  return hasCode(error, "invalid") || hasCode(error, "too_large") || (error instanceof SystoleError && error.status === 413);
 }
 
 /** Throw this from a handler to choose what happens to the failed attempt. */

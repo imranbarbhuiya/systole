@@ -227,6 +227,13 @@ test("answers that aren't the server's", async () => {
   await assert.rejects(answer(200, "<html>").queues.list(), code("unexpected_response"));
   await assert.rejects(answer(200, "{}").queues.list(), code("unexpected_response"));
   await assert.rejects(answer(201, '{"jobs":[]}').enqueueMany([{ queue: "q" }]), code("unexpected_response"));
+  await assert.rejects(answer(200, "{}").queues.update("q", { paused: true }), code("unexpected_response"));
+  await assert.rejects(answer(200, '{"ok":false}').schedules.delete("s"), code("unexpected_response"));
+  let tries = 0;
+  const garbled = new Systole({ url, fetch: async () => (tries++, new Response("<html>", { status: 201 })) });
+  // The server may have added the job, and would say the same again.
+  await assert.rejects(garbled.enqueue({ queue: "q", uniqueKey: "k" }), (error) => code("unexpected_response")(error) && (error as SystoleError).outcomeUnknown);
+  assert.equal(tries, 1);
   const slow = new Systole({
     url, retries: 0, timeoutMs: 20,
     fetch: (_, init) => new Promise((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(init.signal?.reason))),

@@ -1,6 +1,7 @@
 name: Publish
-# npm and crates.io trust this file by name. There is no token to keep, and npm adds a proof of where the
-# package was built. Renaming the file means changing the setting in both registries.
+# npm, crates.io and PyPI trust this file by name, so there is no token to keep.
+# npm and PyPI add proof of where the package was built. If this file moves,
+# update the trusted publisher in all three registries.
 on:
   release:
     types: [published]
@@ -30,6 +31,17 @@ jobs:
         run: |
           test "v$(jq -r .version sdk/typescript/package.json)" = "$GITHUB_REF_NAME"
           test "v$(cargo metadata --no-deps --format-version 1 --manifest-path sdk/rust/Cargo.toml | jq -r '.packages[0].version')" = "$GITHUB_REF_NAME"
+          python3 - <<'PY'
+          import os
+          import tomllib
+
+          with open("sdk/python/pyproject.toml", "rb") as config:
+              project = tomllib.load(config)["project"]
+          if project["name"] != "systole-client":
+              raise SystemExit("Expected the systole-client package")
+          if "v" + project["version"] != os.environ["GITHUB_REF_NAME"]:
+              raise SystemExit("The Python package version must match the release tag")
+          PY
 
   npm:
     needs: check
@@ -68,6 +80,43 @@ jobs:
           if curl -fsS --retry 3 https://index.crates.io/sy/st/systole | jq -r .vers | grep -Fx "${GITHUB_REF_NAME#v}"; then echo "Already published"; else cargo publish --locked; fi
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  python-build:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: sdk/python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - run: python -m pip install build==1.6.1 hatchling==1.33.0
+      - run: python -m build --no-isolation
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: systole-client-dist
+          path: sdk/python/dist/
+          if-no-files-found: error
+
+  python:
+    needs: python-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: systole-client-dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          attestations: true
+          # If only one of the two files got through, running this again adds the other.
+          skip-existing: true
 
   image:
     needs: check

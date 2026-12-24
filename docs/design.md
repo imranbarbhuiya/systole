@@ -37,8 +37,9 @@ readers (read-only SQLite connections) answer GETs
 |---|---|---|
 | `pkg/core` | `systole.core` | Types, schema, every state change, stats |
 | `apps/systole` | `systole.app` | Writer loop, HTTP API, SSE, dashboard, MCP, CLI |
-| `sdk/typescript` | | Client and worker for Node, Bun and Deno |
+| `sdk/typescript` | | Client, worker and Postgres outbox for Node, Bun and Deno |
 | `sdk/rust` | | Client and worker for Tokio |
+| `sdk/python` | `systole_client` | Client and worker for Python 3.11 and later, packaged as `systole-client` |
 | `bench` | | Comparisons with other job systems |
 
 ## Job states

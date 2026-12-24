@@ -251,7 +251,7 @@ test "a thousand wake-ups are spread over transactions, and a crash between them
         // A tick with more to tell asks for the next one at once.
         let full = Group.new(A0)
         full.links_left = 0
-        assert full.tick(.{})?
+        assert full.tick(.{}, mut Sweep {})?
         let _ = Group.finish(move full)?
         assert find_queue("w")? is .Some(q) && q.counts == Counts { ready: 512, blocked: 488 }
         // Nothing but the file remembers the rest. The job may even be deleted, or run again and
@@ -259,7 +259,7 @@ test "a thousand wake-ups are spread over transactions, and a crash between them
         let _ = run(A0, .Retry { id })?
         let later = put(A0, waits_for([id]))?
         let next = Group.new(A0 + 1)
-        let _ = next.tick(.{})?
+        let _ = next.tick(.{}, mut Sweep {})?
         assert !next.is_behind()
         assert Group.finish(move next)?.jobs.len() == 488
         assert find_queue("w")? is .Some(q) && q.counts == Counts { ready: 1_000, blocked: 1 }

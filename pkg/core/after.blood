@@ -17,7 +17,7 @@ priv struct Target {
 }
 
 priv fn find_target(id: i64) -> Option<Target> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT queue, state, awaited FROM jobs WHERE id = $id".query_opt<Target>()?
+    sql"SELECT queue, ${sql.frag(JOB_STATE)}, awaited FROM jobs WHERE id = $id".query_opt<Target>()?
 }
 
 /// Whether a job in this state is no longer waited for.
@@ -266,7 +266,7 @@ priv struct AwaitedRow {
 }
 
 priv fn after_of(id: i64) -> sql.Query {
-    sql"SELECT links.on_id AS id, coalesce(links.state, jobs.state) AS state, coalesce(links.queue, jobs.queue) AS queue, links.open AS open FROM links LEFT JOIN jobs ON jobs.id = links.on_id WHERE links.job_id = $id ORDER BY links.on_id"
+    sql"SELECT links.on_id AS id, coalesce(links.state, CASE WHEN jobs.state BETWEEN 13 AND 15 THEN jobs.state - 10 ELSE jobs.state END) AS state, coalesce(links.queue, jobs.queue) AS queue, links.open AS open FROM links LEFT JOIN jobs ON jobs.id = links.on_id WHERE links.job_id = $id ORDER BY links.on_id"
 }
 
 priv fn find_after(s: Scope, id: i64, count: i64) -> Option<Vec<Awaited>> needs { sql.Db } fails { sql.Error } {

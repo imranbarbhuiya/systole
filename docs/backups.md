@@ -17,6 +17,18 @@ docker cp systole:/data/copy.db .
 
 **A backup holds everything:** payloads, results and webhook secrets, as plain text. Encrypt it before it leaves your machines.
 
+### What stays after deleting
+
+Systole deletes jobs after a while, and can [redact](design.md#redacted-jobs) them sooner. SQLite only marks that space as free. Until it is used again, old payloads can still be read from `systole.db` and `systole.db-wal`, and a backup copies them too. A backup from before the job was redacted has it whole, so also decide how long you keep backups.
+
+To remove what is left from the file, stop the server and run:
+
+```sh
+sqlite3 systole.db VACUUM
+```
+
+This writes the database anew and needs as much free space again. It does not erase the old blocks of the disk itself: for that, use an encrypted disk.
+
 ## Every night
 
 Save this as `/usr/local/bin/systole-backup`:

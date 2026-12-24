@@ -44,7 +44,7 @@ priv fn run_noting(now: i64, move op: Op) -> (Reply, Changes) needs { sql.Db, Zo
 
 priv fn tick(now: i64) -> Changes needs { sql.Db, Zones } fails { sql.Error } {
     let g = Group.new(now)
-    let _ = g.tick(.{})?
+    let _ = g.tick(.{}, mut Sweep {})?
     Group.finish(move g)?
 }
 

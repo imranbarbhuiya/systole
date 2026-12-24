@@ -3,7 +3,7 @@ namespace systole.app
 priv fn tool(mut out: str, scope: systole.core.Scope, name: str, description: str, read: bool, props: str, required: str) {
     if !(tool_right(name) is .Some(right) && scope.has(right)) { return }
     if !out.ends_with("[") { out.push(",") }
-    let destructive = name == "cancel_job"
+    let destructive = name == "cancel_job" || name == "redact_job"
     out.push("{\"name\":\"$name\",\"description\":${json(description)},")
     out.push("\"inputSchema\":{\"type\":\"object\",\"properties\":{$props},\"required\":[$required],\"additionalProperties\":false},")
     out.push("\"annotations\":{\"readOnlyHint\":$read,\"destructiveHint\":$destructive}}")
@@ -14,7 +14,7 @@ priv fn tool_right(name: str) -> Option<systole.core.Right> {
     match name {
         "list_queues" | "list_jobs" | "get_job" | "list_schedules" => .Some(.Read),
         "enqueue_job" => .Some(.Enqueue),
-        "retry_job" | "cancel_job" | "run_job" | "settle_job" | "pause_queue" | "resume_queue" | "send_signal" | "run_schedule" => .Some(.Manage),
+        "retry_job" | "cancel_job" | "run_job" | "settle_job" | "redact_job" | "pause_queue" | "resume_queue" | "send_signal" | "run_schedule" => .Some(.Manage),
         _ => .None,
     }
 }
@@ -37,6 +37,7 @@ priv fn tools_json(scope: systole.core.Scope) -> str {
     tool(mut out,scope,"cancel_job","Cancel an unfinished job.",false,id,"\"id\"")
     tool(mut out,scope,"run_job","Make a scheduled job ready now.",false,id,"\"id\"")
     tool(mut out,scope,"settle_job","Mark a held job as completed, after checking that its work was done.",false,"$id,\"result\":{}","\"id\"")
+    tool(mut out,scope,"redact_job","Remove a finished job's payload, result, errors, steps and signals for good.",false,id,"\"id\"")
     tool(mut out,scope,"pause_queue","Pause new claims.",false,queue,"\"queue\"")
     tool(mut out,scope,"resume_queue","Resume claims.",false,queue,"\"queue\"")
     tool(mut out,scope,"send_signal","Send a named signal to a job.",false,"$id,$name,\"payload\":{}","\"id\",\"name\",\"payload\"")
@@ -89,6 +90,7 @@ priv fn invoke(ch: std.sync.Channel<Request>, who: Who, name: str, args: std.jso
     if name == "run_job" { return write_api(ch,who.by,RUN,.Run(id)) }
     if name == "get_job" { return read_request(who,JOB,"$id",[]) }
     if name == "cancel_job" { return write_api(ch,who.by,CANCEL,.Cancel(id)) }
+    if name == "redact_job" { return write_api(ch,who.by,REDACT,.Redact(id)) }
     if name == "retry_job" { return write_api(ch,who.by,RETRY,.Retry(id)) }
     fail bad("known tool")
 }
@@ -146,18 +148,18 @@ priv fn rpc(ch: std.sync.Channel<Request>, who: Who, bytes: [u8]) -> Answer need
     }
 }
 
-test "MCP exposes thirteen tools with annotations" {
+test "MCP exposes fourteen tools with annotations" {
     let text = tools_json(.All)
     let list = document(text)?.field("tools")?
     let count: u64 = 0
     while list.next_elem()? is .Some(t) {
         let name = t.field("name")?.as_str()?
         let hints = t.field("annotations")?
-        assert hints.field("destructiveHint")?.as_bool()? == (name == "cancel_job")
+        assert hints.field("destructiveHint")?.as_bool()? == (name == "cancel_job" || name == "redact_job")
         assert hints.field("readOnlyHint")?.as_bool()? == (name.starts_with("list_") || name == "get_job")
         count += 1
     }
-    assert count == 13
+    assert count == 14
 }
 
 test "MCP offers a token only the tools it may use" {

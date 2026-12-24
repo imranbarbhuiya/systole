@@ -119,6 +119,8 @@ pub struct Job {
     pub error: Option<str>,
     pub result: Option<str>,
     pub payload: str,
+    /// Its payload, result, errors, steps and signals were removed.
+    pub redacted: bool = false,
 }
 
 /// What a worker needs to run one job.
@@ -217,6 +219,11 @@ pub struct Queue {
     pub max_active_per_group: i64 = 0,
     pub rate: Option<RateLimit>,
     pub push: Option<Push>,
+    /// How long its finished jobs stay, if not as long as the server's.
+    pub keep_done_ms: Option<i64> = .None,
+    pub keep_failed_ms: Option<i64> = .None,
+    /// How long after a job finished its private data goes. `.None` is never.
+    pub redact_after_ms: Option<i64> = .None,
     pub counts: Counts,
 }
 
@@ -234,6 +241,9 @@ pub struct QueuePatch {
     pub max_active_per_group: Change<i64> = .Keep,
     pub rate: Change<Option<RateLimit>> = .Keep,
     pub push: Change<Option<Push>> = .Keep,
+    pub keep_done_ms: Change<Option<i64>> = .Keep,
+    pub keep_failed_ms: Change<Option<i64>> = .Keep,
+    pub redact_after_ms: Change<Option<i64>> = .Keep,
 }
 
 @derive(Eq, Show)
@@ -283,6 +293,8 @@ pub enum Op {
     RunKey { queue: str, key: str },
     /// Marks a held job completed.
     Settle { id: i64, result: Option<str> },
+    /// Removes a finished job's private data.
+    Redact { id: i64 },
     PatchQueue { name: str, patch: QueuePatch },
     PutSchedule { schedule: NewSchedule },
     DeleteSchedule { name: str },
@@ -365,6 +377,7 @@ pub struct Changes {
     pub ready: Vec<str>,
 }
 
+/// How long finished jobs stay in a queue that has no setting of its own.
 @derive(Copy, Eq, Show)
 pub struct Retention {
     pub done_ms: i64 = 86_400_000,

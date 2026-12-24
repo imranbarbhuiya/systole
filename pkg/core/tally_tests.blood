@@ -112,7 +112,7 @@ test "wait and run times start over with each attempt" {
         assert does(BASE + 9_000, .SendSignal { id, name: "s", payload: "1" })? == (Work {})
         assert does(BASE + 9_002, claim.clone())?.wait == once(2, 5)
         let late = Group.new(BASE + 39_002)
-        let _ = late.tick(.{})?
+        let _ = late.tick(.{}, mut Sweep {})?
         let lost = tallied(Group.work(late), "q")
         let _ = Group.finish(move late)?
         assert lost == (Work { attempts_failed: 1, failed: 1, expired: 1, run: once(30_000, 30_000) })
@@ -128,7 +128,7 @@ test "a held attempt is counted apart, and has no run time unless its worker com
         let id = put(BASE, NewJob { queue: "q", on_lost: .Hold })?
         let lease = take(BASE, "q")?.lease
         let late = Group.new(BASE + 30_000)
-        let _ = late.tick(.{})?
+        let _ = late.tick(.{}, mut Sweep {})?
         let lost = tallied(Group.work(late), "q")
         let _ = Group.finish(move late)?
         assert lost == (Work { attempts_held: 1, expired: 1 })
@@ -205,7 +205,7 @@ test "grouped jobs count like others, also while their group is full" {
         assert does(BASE + 1_300, .Cancel { id: 2 })? == (Work { cancelled: 1 })
         // Deleting old jobs is no event of theirs.
         let old = Group.new(BASE + 90_000_000)
-        let _ = old.tick(.{})?
+        let _ = old.tick(.{}, mut Sweep {})?
         assert tallied(Group.work(old), "q").cancelled == 0
         let _ = Group.finish(move old)?
     }

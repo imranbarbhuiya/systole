@@ -90,13 +90,39 @@ priv fn outcome_steps() -> Vec<Step> {
     ]
 }
 
+/// Redacted jobs, and queues that keep their jobs for a time of their own.
+priv fn private_steps() -> Vec<Step> {
+    let first = Lease { id: 1, claim_no: 1 }
+    [
+        Step { at: CUT, ops: [
+            .Enqueue { jobs: [
+                NewJob { queue: "p", payload: text_of(9_000), group: .Some("A") }, NewJob { queue: "p", payload: "2", max_attempts: 1 },
+                NewJob { queue: "p", payload: "3" }, NewJob { queue: "z", payload: "4" },
+            ] },
+            .PatchQueue { name: "z", patch: QueuePatch { redact_after_ms: .Set(.Some(0)) } },
+            .Claim { queues: ["p", "z"], limit: 9, worker: "w", lease_ms: 30_000 },
+            .SaveStep { lease: first, key: "one", result: text_of(9_000) },
+            .SendSignal { id: 1, name: "go", payload: "1" },
+        ] },
+        Step { at: CUT + 1, ops: [
+            .Fail { lease: first, error: "x", retry: .Never },
+            .Complete { items: [Completion { lease: Lease { id: 2, claim_no: 1 }, result: .Some("2") }, Completion { lease: Lease { id: 4, claim_no: 1 }, result: .Some("4") }] },
+        ] },
+        Step { at: CUT + 2, ops: [.Redact { id: 1 }, .Cancel { id: 3 }] },
+        Step { at: CUT + 3, ops: [.PatchQueue { name: "p", patch: QueuePatch { redact_after_ms: .Set(.Some(500)), keep_failed_ms: .Set(.Some(1_000)) } }] },
+        // Redacts two jobs, then deletes one.
+        Step { at: CUT + 800, tick: true },
+        Step { at: CUT + 2_000, tick: true },
+    ]
+}
+
 /// One group in a transaction, the way the server does it. Fails if it does less than it should.
 priv fn commit_step(s: Step) needs { sql.Db, Zones } fails { sql.Error } {
     let tx = sql.Db.begin(.Immediate)?
     provide { sql.InTx(tx) } {
         let g = Group.new(s.at)
         g.links_left = s.links
-        if s.tick { let _ = g.tick(.{})? }
+        if s.tick { let _ = g.tick(.{}, mut Sweep {})? }
         for op in s.ops {
             match g.apply(op.clone())? {
                 .Refused { .. } => fail .Usage,
@@ -174,9 +200,9 @@ priv fn cut_plan(from: u64, to: u64, empty_log: bool = false, steps: Vec<Step> =
     CutPlan { from, to, steps: steps.clone(), db, wal, wants }
 }
 
-/// A file that an older version wrote. Each migration commits by itself, so the power can also
-/// fail between two. Compares all sides before any recovery migration can run.
-priv fn upgrade_plan(version: u64) -> CutPlan needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+/// A file that an older version wrote, on its way to version `to`. Each migration commits by itself,
+/// so the power can also fail between two. Compares all sides before any recovery migration can run.
+priv fn upgrade_plan(version: u64, to: u64) -> CutPlan needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
     provide { sql.sqlite.Open("/db", .{}) } {
         let _ = sql.migrate(migrations()[0..version])?
         let _ = sql"INSERT INTO queues(name, paused, max_active, rate_limit, rate_per_ms, rate_tat, ready, active, waiting, completed, failed, cancelled, scheduled) VALUES('existing', 1, 10, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0)".exec()?
@@ -189,23 +215,25 @@ priv fn upgrade_plan(version: u64) -> CutPlan needs { std.sys.Fs, std.sys.Clock 
     let wants: Vec<str> = []
     provide { sql.sqlite.Open("/db", .{}) } {
         wants.push(digest(true)?)
-        for next in version..migrations().len() {
+        for next in version..to {
             let _ = sql.migrate(migrations()[0..next + 1])?
             wants.push(digest(true)?)
         }
         // What the old version stored still reads.
+        migrate()?
         if !(job(1)?.state is .Ready) || list_schedules()?.len() != 1 { fail .Usage }
     }
     for i in 1..wants.len() { if wants[i] == wants[i - 1] { fail sql.Error.Usage } }
-    CutPlan { from: 0, to: 0, db, wal, wants, upgrade: true }
+    CutPlan { from: 0, to, db, wal, wants, upgrade: true }
 }
 
 priv fn cut_run(plan: CutPlan, c: Settings, confirmed: Atomic<u64>) needs { std.sys.Fs, std.sys.Clock, Zones } fails { sql.Error } {
     provide { sql.sqlite.Open("/db", readers: 2, trusted: true) } {
         configure(c)?
         if plan.upgrade {
-            migrate()?
+            let _ = sql.migrate(migrations()[0..plan.to])?
             confirmed.store(plan.wants.len() - 1, .SeqCst)
+            return
         }
         for n in plan.from..plan.to {
             commit_step(plan.steps[n])?
@@ -253,17 +281,17 @@ priv fn check_sweep(s: std.sim.CutSweep) needs { std.test.Asserts } {
     assert s.passed()
 }
 
-test "the version 1 upgrade survives a power cut at every disk write" {
+test "the upgrade from version 1 to 3 survives a power cut at every disk write" {
     provide { std.sys.Clock.Fixed, Zones.Test } {
-        let plan = provide { std.sys.MemFs } { upgrade_plan(1)? }
+        let plan = provide { std.sys.MemFs } { upgrade_plan(1, 3)? }
         let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
         check_sweep(s)
     }
 }
 
-test "the version 2 upgrade survives a power cut at every disk write" {
+test "the upgrade from version 3 to 5 survives a power cut at every disk write" {
     provide { std.sys.Clock.Fixed, Zones.Test } {
-        let plan = provide { std.sys.MemFs } { upgrade_plan(2)? }
+        let plan = provide { std.sys.MemFs } { upgrade_plan(3, 5)? }
         let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
         check_sweep(s)
     }
@@ -306,6 +334,37 @@ test "deleting a job that others wait for survives a power cut at every disk wri
         let plan = provide { std.sys.MemFs } { cut_plan(8, 9, false, outcome_steps())? }
         let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
         check_sweep(s)
+    }
+}
+
+test "redacted jobs survive a power cut at every disk write" {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
+        let plan = provide { std.sys.MemFs } { cut_plan(1, 3, false, private_steps())? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
+        check_sweep(s)
+    }
+}
+
+test "a queue's own times survive a power cut at every disk write" {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
+        let plan = provide { std.sys.MemFs } { cut_plan(3, 6, false, private_steps())? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
+        check_sweep(s)
+    }
+}
+
+test "the private steps reach what they are for" {
+    provide { TestDb } {
+        migrate()?
+        let steps = private_steps()
+        for n in 0..2 { commit_step(steps[n])? }
+        assert job(4)?.redacted && !job(1)?.redacted
+        commit_step(steps[2])?
+        assert job(1)?.redacted
+        for n in 3..5 { commit_step(steps[n])? }
+        assert job(2)?.redacted && job(3)?.redacted
+        commit_step(steps[5])?
+        assert find_job(1)? is .None && job(2)?.state is .Completed
     }
 }
 

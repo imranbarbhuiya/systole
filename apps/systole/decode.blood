@@ -212,12 +212,20 @@ priv fn settlement(c: std.json.Cursor, id: i64, known: [str]) -> systole.core.Op
     .Settle { id, result: if c.get_field("result")? is .Some(v) { .Some(raw(v)?) } else { .None } }
 }
 
+priv fn time_or_null(c: std.json.Cursor, k: str) -> systole.core.Change<Option<i64>> fails { std.json.Bad } {
+    let v = c.get_field(k)? ?? return .Keep
+    if v.kind()? is .Null { .Set(.None) } else { .Set(.Some(v.as_i64()?)) }
+}
+
 priv fn queue_patch(c: std.json.Cursor, tls: bool) -> systole.core.QueuePatch fails { std.json.Bad } {
-    fields(c, ["paused","max_active","max_active_per_group","rate_limit","push"])?
+    fields(c, ["paused","max_active","max_active_per_group","rate_limit","push","keep_done_ms","keep_failed_ms","redact_after_ms"])?
     let patch = systole.core.QueuePatch {}
     if c.get_field("paused")? is .Some(p) { patch.paused = .Set(p.as_bool()?) }
     if opt_num(c,"max_active_per_group")? is .Some(n) { patch.max_active_per_group = .Set(n) }
     if opt_num(c,"max_active")? is .Some(n) { patch.max_active = .Set(n) }
+    patch.keep_done_ms = time_or_null(c,"keep_done_ms")?
+    patch.keep_failed_ms = time_or_null(c,"keep_failed_ms")?
+    patch.redact_after_ms = time_or_null(c,"redact_after_ms")?
     if c.get_field("rate_limit")? is .Some(r) {
         if r.kind()? is .Null { patch.rate = .Set(.None) } else {
             fields(r, ["limit","per_ms"])?
@@ -294,10 +302,11 @@ priv fn operation(route: u32, arg: str, name: str, c: std.json.Cursor, tls: bool
     let id = positive(arg)?
     if route == SIGNAL { return .SendSignal { id, name: named(name.clone())?, payload: raw(c)? } }
     if route == SETTLE { return settlement(c, id, ["result"])? }
-    if route == CANCEL || route == RETRY || route == RUN {
+    if route == CANCEL || route == RETRY || route == RUN || route == REDACT {
         fields(c, [])?
         if route == CANCEL { return .Cancel(id) }
         if route == RUN { return .Run(id) }
+        if route == REDACT { return .Redact(id) }
         return .Retry(id)
     }
     if route == COMPLETE {

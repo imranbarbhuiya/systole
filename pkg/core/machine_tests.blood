@@ -241,7 +241,7 @@ priv fn stored_for_backoff(id: i64, attempt: i64, b: Backoff) -> Stored {
     Stored {
         id, queue: "q", group_name: .None, state: 1, priority: 0, attempt, max_attempts: 1_000, claim_no: 1, worker: "", started_at: .None, wake_at: .None,
         backoff: 1, backoff_base_ms: b.base_ms, backoff_max_ms: b.max_ms, unique_key: .None, unique_for: .None, wait_for: .None,
-        parts: 0, part_bytes: 0, was_active: .None, on_lost: 0, after_count: 0, awaited: false,
+        parts: 0, part_bytes: 0, was_active: .None, on_lost: 0, after_count: 0, awaited: false, redacted: false,
     }
 }
 

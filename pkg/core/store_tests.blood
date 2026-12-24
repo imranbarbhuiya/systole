@@ -41,10 +41,10 @@ test "a tick stops at 512 of a kind and says there is more" {
         migrate()?
         let _ = run(D, .Enqueue { jobs: [NewJob { queue: "q", start: .After { delay_ms: 5 } } for _i in 0..600] })?
         let g = Group.new(D + 5)
-        assert g.tick(.{})?
+        assert g.tick(.{}, mut Sweep {})?
         assert Group.finish(move g)?.jobs.len() == 512
         let h = Group.new(D + 5)
-        assert !h.tick(.{})?
+        assert !h.tick(.{}, mut Sweep {})?
         assert Group.finish(move h)?.jobs.len() == 88
     }
 }

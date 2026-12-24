@@ -121,7 +121,7 @@ priv fn write_api(ch: std.sync.Channel<Request>, by: systole.core.Caller, route:
 
 priv fn decode_write(route: u32, req: http.Request, tls: bool) -> systole.core.Op needs { std.sys.Random } fails { std.json.Bad } {
     let bytes = req.body_bytes()
-    let empty = route == CANCEL || route == RETRY || route == RUN || route == SETTLE || route == DELETE_SCHEDULE || route == RUN_SCHEDULE || route == DELETE_TOKEN
+    let empty = route == CANCEL || route == RETRY || route == RUN || route == SETTLE || route == REDACT || route == DELETE_SCHEDULE || route == RUN_SCHEDULE || route == DELETE_TOKEN
     let c = if empty && bytes.is_empty() { std.json.Cursor.new("{}") } else { document(bytes)? }
     if route != PUT_TOKEN { return operation(route,param(req,0)?,param(req,1)?,c,tls)? }
     let token = token_wanted(c,named(param(req,0)?)?)?

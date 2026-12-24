@@ -54,6 +54,7 @@ priv fn ops_on(id: i64, claim_no: i64) -> Vec<Op> {
         .Retry { id },
         .Run { id },
         .Settle { id, result: .None },
+        .Redact { id },
         .Enqueue { jobs: [NewJob { queue: "a", after: .Some(After { jobs: [id], when: .Finished }) }] },
     ]
 }
@@ -162,9 +163,9 @@ test "each kind of access allows its own ops and no others" {
             }
             let ops = ops_on(mine, 9)
             for i in 0..ops.len() {
-                let wants: Right = if i < 5 { .Work } else if i < 10 { .Manage } else { .Enqueue }
+                let wants: Right = if i < 5 { .Work } else if i < 11 { .Manage } else { .Enqueue }
                 // To wait for a job takes a right to read it.
-                assert is_forbidden(ask(R, ops[i].clone())?) == (wants != right || i == 10)
+                assert is_forbidden(ask(R, ops[i].clone())?) == (wants != right || i == 11)
             }
             for op in [Op.DeleteSchedule { name: "none" }, .RunSchedule { name: "none" }] {
                 assert (ask(R, op.clone())? == refused(.NotFound)) == (right is .Manage)

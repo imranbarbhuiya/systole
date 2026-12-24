@@ -185,7 +185,7 @@ priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>,
     next
 }
 
-priv fn tick(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, now: i64, keep: systole.core.Retention) -> i64
+priv fn tick(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, now: i64, keep: systole.core.Retention, mut sweep: systole.core.Sweep) -> i64
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
     let wrote = false
@@ -195,7 +195,7 @@ priv fn tick(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, now: i6
         provide { sql.InTx(tx.id()) } {
             check_flush()?
             let group = systole.core.Group.new(now)
-            let more = group.tick(keep)?
+            let more = group.tick(keep,mut sweep)?
             wrote = group.moved_jobs()
             work = group.work()
             let events = group.finish()?
@@ -217,11 +217,12 @@ priv fn write_loop(stats: std.sync.Mutex<Stats>, hints: std.sync.Channel<bool>, 
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
     let deadline = now_ms()
+    let sweep = systole.core.Sweep.new()
     // A close rejects new submissions. Drain operations admitted before it.
     while true {
         let now = now_ms()
         if now >= deadline {
-            deadline = tick(stats, hints, now, keep)?
+            deadline = tick(stats, hints, now, keep, mut sweep)?
         }
         let delay = std.num.clamp(deadline.checked_sub(now_ms()) ?? 0, 0, 1000)
         match move ch.recv_timeout(delay.to_u64() * 1_000_000) {

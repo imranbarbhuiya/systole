@@ -124,10 +124,32 @@ try {
   await page.goto(s.url + "/#/jobs/" + any.id);
   await page.getByRole("heading", { name: "Waiting for 1 job of 2", exact: true }).waitFor();
   assert.equal(await page.getByText("Retry it to let this job run").count(), 0);
+  // Redacting takes the payload off the page and the retry with it.
+  await page.goto(s.url + "/#/jobs/" + broken.id);
+  await page.getByText("bad card", { exact: true }).first().waitFor();
+  await page.locator('[data-k="redact"]').click();
+  await click("dialog button[type=submit]", `jobs/${broken.id}/redact`);
+  await page.getByText("This job is redacted.", { exact: false }).waitFor();
+  assert.equal(await page.locator('[data-k="retry"]').count(), 0);
+  assert.equal(await page.getByText("bad card").count(), 0);
+  await page.goto(s.url + "/#/queues/pay");
+  await page.locator('[data-k="limits:pay"]').click();
+  await page.locator('[data-k="keep_failed_ms"]').fill("48");
+  await page.locator('[data-k="redact_after_ms"]').fill("0");
+  await click("dialog button[type=submit]", "queues/pay");
+  const saved = await api("GET", "queues/pay");
+  assert.deepEqual([saved.keep_done_ms, saved.keep_failed_ms, saved.redact_after_ms], [null, 172_800_000, 0]);
+  await page.getByText("at once, when they finish", { exact: true }).waitFor();
+  await page.locator('[data-k="limits:pay"]').click();
+  assert.equal(await page.locator('[data-k="keep_failed_ms"]').inputValue(), "2");
+  await page.locator('[data-k="redact_after_ms"]').fill("");
+  await click("dialog button[type=submit]", "queues/pay");
+  assert.equal((await api("GET", "queues/pay")).redact_after_ms, null);
+
   await page.goto(s.url + "/#/queues");
   await page.getByRole("columnheader", { name: "blocked", exact: true }).waitFor();
   assert.deepEqual(errors, []);
-  console.log("ok authenticated Chromium, live updates, pause, resume, retry, signal, scheduled filter, run now, settle, blocked jobs, console and CSP");
+  console.log("ok authenticated Chromium, live updates, pause, resume, retry, signal, scheduled filter, run now, settle, redact, blocked jobs, console and CSP");
 } finally {
   try { await browser?.close(); } finally {
     try { await s?.stop(); } finally { await rm(dir, { recursive: true, force: true }); }

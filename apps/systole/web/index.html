@@ -550,7 +550,8 @@ function mix(c) {
 }
 const limitsText = (q) => [q.max_active ? `at most ${num(q.max_active)} running` : null,
 	q.max_active_per_group ? `${num(q.max_active_per_group)} per group` : null,
-	q.rate_limit ? `${num(q.rate_limit.limit)} claims per ${dur(q.rate_limit.per_ms)}` : null].filter(Boolean).join(', ') || 'none';
+	q.rate_limit ? `${num(q.rate_limit.limit)} claims per ${dur(q.rate_limit.per_ms)}` : null,
+	q.redact_after_ms != null ? 'redacted ' + (q.redact_after_ms ? 'after ' + dur(q.redact_after_ms) : 'at once') : null].filter(Boolean).join(', ') || 'none';
 
 const waited = (q) => (okTime(q.oldest_ready_at) ? dur(Math.max(0, Date.now() - q.oldest_ready_at)) : h('span.mute', '–'));
 
@@ -565,7 +566,7 @@ function queueTable(list, full) {
 }
 const queueButtons = (q) => [
 	btn(q.paused ? 'Resume' : 'Pause', act(() => pauseQueue(q)), 'sm', 'pause:' + q.name),
-	btn('Limits', act(() => editLimits(q)), 'sm', 'limits:' + q.name)];
+	btn('Settings', act(() => editLimits(q)), 'sm', 'limits:' + q.name)];
 const LABEL = { ready: 'Ready or scheduled', active: 'Running', waiting: 'Waiting for a signal or timer', held: 'Held, need a decision', blocked: 'Waiting for other jobs', failed: 'Failed for good' };
 const tiles = (c, queue) => h('div.tiles', seen([c]).map((k) => h('a', { class: `card tile t-${k}${c[k] ? '' : ' zero'}`, href: jobsLink({ queue, state: k }), 'data-k': 't:' + k }, h('b', big(c[k])), h('span', LABEL[k]))));
 const mixLegend = (list) => h('p.legend', seen(list.map((q) => q.counts)).map((k) => h('span', h('i', { class: 'sw f-' + k }), k)));
@@ -583,7 +584,7 @@ function jobRow(j, pick) {
 		h('td.w', j.name ? bdi(j.name, 'one') : h('span.mute', 'unnamed'),
 			j.error != null && j.error !== '' && h('span', { class: 'one errline' + (j.state === 'failed' || j.state === 'held' ? '' : ' mute'), dir: 'auto' }, String(j.error).slice(0, 300))),
 		h('td.meta.c-q', h('a', { href: link('queues', j.queue) }, bdi(j.queue, 'one'))),
-		h('td', badge(j.state)),
+		h('td', badge(j.state), j.redacted && [' ', h('span.mute', 'redacted')]),
 		h('td.meta.num', `${num(j.attempt)}/${num(j.max_attempts)}`),
 		h('td.meta', whenCell(j)));
 }
@@ -642,15 +643,24 @@ function editLimits(q) {
 	const per = h('input', { type: 'number', min: 1, step: 1, value: rl ? rl.per_ms / unit[1] : 1 });
 	const sel = h('select', { value: unit[1], 'aria-label': 'Unit of time' }, [...units, ...(unit[1] === 1 ? [unit] : [])].map((u) => h('option', { value: u[1] }, u[0] + 's')));
 	const box = h('div.two', { hidden: !rl }, field('Claims', limit), field('Every', h('span.pair', per, sel)));
+	// The largest unit that gives a whole number. An empty field leaves it to the default.
+	const times = [['keep_done_ms', 'Delete completed and cancelled jobs after (empty: as the server does)'], ['keep_failed_ms', 'Delete failed jobs after (empty: as the server does)'], ['redact_after_ms', 'Redact finished jobs after (empty: never, 0: at once)']].map(([key, label]) => {
+		const all = [['days', 864e5], ['hours', 36e5], ['minutes', 6e4], ['seconds', 1000], ['ms', 1]], ms = q[key], u = ms ? all.find((x) => ms % x[1] === 0) : all[1];
+		const n = h('input', { type: 'number', min: 0, step: 'any', value: ms == null ? '' : ms / u[1], 'data-k': key });
+		const by = h('select', { value: u[1], 'aria-label': 'Unit of time' }, all.map((x) => h('option', { value: x[1] }, x[0])));
+		return { key, el: field(label, h('span.pair', n, by)), get: () => (n.value.trim() === '' ? null : Math.round(Number(n.value) * Number(by.value))) };
+	});
 	return dialog({
-		title: `Limits for ${q.name}`,
+		title: `Settings for ${q.name}`,
 		body: [field('Jobs running at once (0 for no cap)', max),
-			field('Jobs per group at once (0 for no cap)', perGroup), h('label.check', on, 'Limit how fast jobs are claimed'), box],
+			field('Jobs per group at once (0 for no cap)', perGroup), h('label.check', on, 'Limit how fast jobs are claimed'), box,
+			...times.map((t) => t.el), h('p.mute', 'Redacting removes the payload, result, errors, steps and signals of finished jobs for good.')],
 		async run() {
 			const body = { max_active: Number(max.value), max_active_per_group: Number(perGroup.value), rate_limit: on.checked ? { limit: Number(limit.value), per_ms: Number(per.value) * Number(sel.value) } : null };
 			if (on.checked && !(body.rate_limit.limit >= 1 && body.rate_limit.per_ms >= 1)) throw new Error('Give a number of claims and a time, both at least 1.');
+			for (const t of times) body[t.key] = t.get();
 			await api('PUT', path('queues', q.name), body);
-			toast(`Limits saved for ${q.name}`);
+			toast(`Settings saved for ${q.name}`);
 			poke(true);
 		},
 	});
@@ -832,7 +842,7 @@ function jobsView(_, q) {
 		pick.all.checked = rows.length > 0 && ids.length === rows.length;
 		pick.all.indeterminate = ids.length > 0 && ids.length < rows.length;
 		const can = (states) => ids.filter((j) => states.includes(j.state)).map((j) => j.id);
-		const again = can(RETRY), stop = can(CANCEL);
+		const again = can(RETRY).filter((id) => !ids.find((j) => j.id === id).redacted), stop = can(CANCEL);
 		bulk.hidden = !ids.length;
 		swap(bulk, h('span.grow', `${num(ids.length)} selected`),
 			btn(`Retry ${num(again.length)}`, act(async () => {
@@ -960,13 +970,13 @@ function jobView(id) {
 			// The client library records what a parked workflow is waiting for in steps named `$wait:` and `$sleep:`.
 			const awaited = steps.filter((x) => x.key.startsWith('$wait:')).map((x) => ({ name: x.key.slice(6), until: x.result }))
 				.filter((w) => !has(w.name) && !steps.some((x) => x.key === '$timeout:' + w.name));
-			const can = { retry: RETRY.includes(j.state), cancel: CANCEL.includes(j.state), run: j.state === 'scheduled', settle: j.state === 'held' };
+			const can = { retry: RETRY.includes(j.state) && !j.redacted, cancel: CANCEL.includes(j.state), run: j.state === 'scheduled', settle: j.state === 'held', redact: j.finished_at != null && !j.redacted };
 			const after = j.after || [], waiting = after.filter((x) => x.waiting);
 			const failed = waiting.filter((x) => x.state === 'failed' || x.state === 'cancelled');
 			const open = can.cancel;
 			swap(side,
-				part('payload', j.payload, () => h('section.sec', h('h2', 'Payload'), block('Payload', json(j.payload)))),
-				part('result', [j.result, j.state], () => (j.result != null || j.state === 'completed') && h('section.sec', h('h2', 'Result'),
+				part('payload', [j.payload, j.redacted], () => !j.redacted && h('section.sec', h('h2', 'Payload'), block('Payload', json(j.payload)))),
+				part('result', [j.result, j.state, j.redacted], () => !j.redacted && (j.result != null || j.state === 'completed') && h('section.sec', h('h2', 'Result'),
 					j.result == null ? h('p.mute', 'Completed without a result.') : block('Result', json(j.result)))));
 			swap(cols,
 				part('facts', { ...j, payload: 0, result: 0, steps: 0, signals: 0, attempts: 0, after: 0 }, () => h('section.sec', h('h2', 'Timing'),
@@ -987,7 +997,7 @@ function jobView(id) {
 						dd('Schedule', j.schedule != null ? h('a', { href: '#/schedules' }, bdi(j.schedule)) : null)))),
 				side);
 			swap(el,
-				part('head', [j.id, j.name, j.queue, j.state], () => h('div',
+				part('head', [j.id, j.name, j.queue, j.state, j.redacted], () => h('div',
 					h('p.crumb', h('a', { href: '#/jobs' }, 'Jobs'), ' / ', h('a', { href: link('queues', j.queue) }, bdi(j.queue))),
 					h('div.head', h('h1', h('span.num', j.id), ' ', j.name ? bdi(j.name) : h('span.mute', 'unnamed')), badge(j.state),
 						can.run && btn('Run now', act(async () => { await post(j.id, 'run'); toast(`Job ${j.id} is ready`); poke(true); }), 'go', 'run'),
@@ -995,6 +1005,9 @@ function jobView(id) {
 						can.retry && btn('Retry', act(async () => {
 							if (await confirmBox(`Retry job ${j.id}?`, 'It goes back to its queue and runs again from its first attempt.' + (can.settle ? ' If its work was already done, it is done twice.' : ''), 'Retry', false)) { const r = await post(j.id, 'retry'); toast(`Job ${j.id} is ${r.state} again`); poke(true); }
 						}), can.settle ? '' : 'go', 'retry'),
+						can.redact && btn('Redact', act(async () => {
+							if (await confirmBox(`Redact job ${j.id}?`, 'Its payload, result, errors, steps and signals are removed for good. It can not be retried afterwards.', 'Redact')) { await post(j.id, 'redact'); toast(`Job ${j.id} redacted`); poke(true); }
+						}), 'danger', 'redact'),
 						can.cancel && btn('Cancel job', act(async () => {
 							if (await confirmBox(`Cancel job ${j.id}?`, j.state === 'active' ? 'It is running now. Its worker is told to stop at the next heartbeat.' : 'It will not run.', 'Cancel job')) { await post(j.id, 'cancel'); toast(`Job ${j.id} cancelled`); poke(true); }
 						}), 'danger', 'cancel')))),
@@ -1006,6 +1019,7 @@ function jobView(id) {
 				part('held', j.state, () => can.settle && h('section.card.pad.callout.stack',
 					h('h3', 'Was its work done?'),
 					h('p.mute', 'The last attempt ended without an answer, so nobody knows. Look where the job does its work. If it was done, mark it as done. If not, retry it. If its worker comes back, it goes on by itself.'))),
+				part('redacted', j.redacted, () => j.redacted && h('p.notice', 'This job is redacted. Its payload, result, errors, steps and signals were removed, so it can not be retried.')),
 				part('after', [j.state, after], () => after.length > 0 && h('section.sec', h('h2', j.state === 'blocked' ? `Waiting for ${plural(waiting.length, 'job')} of ${num(after.length)}` : `Waited for ${plural(after.length, 'job')}`),
 					j.state === 'blocked' && failed.length > 0 && h('p.notice', failed.length === 1 ? `Job ${failed[0].id} ${failed[0].state === 'failed' ? 'failed' : 'was cancelled'}. Retry it to let this job run.` : `${num(failed.length)} of them failed or were cancelled. Retry them to let this job run.`),
 					// The ones that hold it up come first. There can be a thousand.
@@ -1017,7 +1031,7 @@ function jobView(id) {
 				part('attempts', attempts, () => attempts.length > 0 && h('section.sec', h('h2', `Attempts that didn't complete (${num(attempts.length)})`),
 					h('div.card', table(['#', 'Worker', 'Started', 'Took', 'Error'], attempts.map((a) => h('tr', h('td.num', { 'data-l': 'Attempt' }, num(a.attempt)), h('td', { 'data-l': 'Worker' }, bdi(a.worker || '–', 'mono')),
 							h('td', { 'data-l': 'Started' }, time(a.started_at)), h('td', { 'data-l': 'Took' }, dur(a.ended_at - a.started_at)),
-							h('td.w.wide', block('Error of attempt ' + a.attempt, String(a.error), 'err')))))))),
+							h('td.w.wide', a.error === '' ? h('span.mute', '–') : block('Error of attempt ' + a.attempt, String(a.error), 'err')))))))),
 				part('steps', steps, () => steps.length > 0 && h('section.sec', h('h2', `Workflow steps (${num(steps.length)})`),
 					h('div.card', table(['Step', 'Saved result'], steps.map((x) => h('tr', h('td', bdi(x.key, 'mono'), x.key[0] === '$' && h('div.mute', okTime(x.result) ? ['deadline ', time(x.result)] : 'kept by the client library')),
 							h('td.w.wide', block('Result of step ' + x.key, json(x.result))))))))),
@@ -1059,6 +1073,8 @@ function queueView(name) {
 					h('dt', 'Running at once'), h('dd', q.max_active ? `at most ${num(q.max_active)}` : 'no cap'),
 					h('dt', 'Running per group'), h('dd', q.max_active_per_group ? `at most ${num(q.max_active_per_group)}` : 'no cap'),
 					h('dt', 'Claim rate'), h('dd', q.rate_limit ? `${num(q.rate_limit.limit)} per ${dur(q.rate_limit.per_ms)}` : 'no limit'),
+					h('dt', 'Deleted after'), h('dd', `completed and cancelled: ${q.keep_done_ms == null ? 'as the server does' : dur(q.keep_done_ms)}, failed: ${q.keep_failed_ms == null ? 'as the server does' : dur(q.keep_failed_ms)}`),
+					h('dt', 'Redacted after'), h('dd', q.redact_after_ms == null ? 'never' : q.redact_after_ms ? dur(q.redact_after_ms) : 'at once, when they finish'),
 					h('dt', 'Kept after finishing'), h('dd', h('a', { href: jobsLink({ queue: name, state: 'completed' }) }, `${num(q.counts.completed)} completed`), ', ',
 						h('a', { href: jobsLink({ queue: name, state: 'cancelled' }) }, `${num(q.counts.cancelled)} cancelled`)))),
 				h('section.sec', h('div.row', h('h2.grow', 'Newest jobs'), h('a', { href: jobsLink({ queue: name }) }, 'All jobs in this queue')),

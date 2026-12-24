@@ -87,6 +87,7 @@ priv fn apply_op(mut g: Group, move op: Op) -> Reply needs { sql.Db, Zones } fai
         .Run { id } => run_now(mut g, id)?,
         .RunKey { queue, key } => run_now(mut g, key_holder(queue, key, g.now_ms)?)?,
         .Settle { id, result } => settle(mut g, id, result)?,
+        .Redact { id } => redact(mut g, id)?,
         .PatchQueue { name, patch } => patch_queue(mut g, name, patch)?,
         .PutSchedule { schedule } => put_schedule(mut g, schedule)?,
         .DeleteSchedule { name } => delete_schedule(g, name)?,

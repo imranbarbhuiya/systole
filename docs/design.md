@@ -65,7 +65,7 @@ A ready job that must still wait for its `run_at` is `scheduled`. It becomes `re
 - Retry delay: `min(base_ms * 2^(attempt-1), max_ms)` for `exponential`, `base_ms` for `fixed`. Defaults: exponential, 1 s, 1 h. The server spreads retries by up to ±10% using a hash of id and attempt, so it stays deterministic.
 - Lease default 30 s, allowed 1 s to 1 h. An expired lease is a failed attempt with error `lease expired`.
 - A lease ends when the server takes the job back, normally within a second of `lease_until`. Until then complete, fail, wait, step and heartbeat still count, however late: the work is done and nobody else has the job. After that they are `lease_lost`.
-- Only finished or held jobs can be retried and only unfinished ones cancelled; anything else is a `conflict`. A manual retry gives all attempts back. A failed or cancelled job keeps its steps and signals and goes on from there. A completed one drops them and starts over. If another job has taken its `unique_key` meanwhile, the retry is a `conflict`, unless the key had a window (`unique_for_ms`): then both may run.
+- Only finished or held jobs can be retried, unless they were [redacted](#redacted-jobs), and only unfinished ones cancelled; anything else is a `conflict`. A manual retry gives all attempts back. A failed or cancelled job keeps its steps and signals and goes on from there. A completed one drops them and starts over. If another job has taken its `unique_key` meanwhile, the retry is a `conflict`, unless the key had a window (`unique_for_ms`): then both may run.
 - Order within a queue: `priority` descending, then `run_at`, then `id`. Priority is -100 to 100, default 0.
 
 ### Held jobs
@@ -76,6 +76,14 @@ For work that must not silently run twice, such as a payment. A job with `on_los
 - If the lease ran out, it still works, because nobody else has had the job. Any call with it first makes the job active again and takes the attempt back out of `attempts`, then does what it always does. A refused call leaves the job held. After a step, which doesn't say how long the new lease should be, it is 30 s. This may exceed `max_active` and `max_active_per_group`, like lowering a cap.
 - `fail` with `hold` ends the lease at once. A heartbeat that arrives after it can't wake the job.
 - Otherwise a person decides: `/retry` runs it again with all attempts, `/cancel` cancels it, and `/settle` marks it completed, with an optional result. Then the old lease is over. `/settle` on a job in any other state is a `conflict`.
+
+### Redacted jobs
+
+Redacting takes a finished job's content away and keeps the rest of the job, so counts, lists and jobs that wait for it stay as they were. The payload, the result, the error, steps, signals and the errors of its attempts are gone for good. The job then has `"redacted": true` and can't be retried (`conflict`). Doing it twice changes nothing. An unfinished or held job still needs its content, so there it is a `conflict`.
+
+`POST /v1/jobs/{id}/redact` does this to one job. A queue does it by itself with `redact_after_ms`, that long after a job finished. With 0 it happens in the transaction that ends the job, so a finished job of that queue is never committed with its content. A client that asks for the result of such a job gets `null`.
+
+What stays is the queue, group, name, unique key, schedule and worker, the times and the ids, so private data doesn't belong in a name, group or key. SQLite doesn't overwrite what it deletes: [backups](backups.md#what-stays-after-deleting) says where it can still be found.
 
 ### Unique keys
 
@@ -103,8 +111,8 @@ Times are Unix milliseconds. Payloads, results and errors are text. No partial o
 
 | Column | Meaning |
 |---|---|
-| `jobs.state` | 0 ready, 1 active, 2 waiting, 3 completed, 4 failed, 5 cancelled, 6 scheduled, kept apart from ready so claims never walk past it, 7 ready with a group, 8 held, 9 blocked |
-| `jobs.rank` | Claim order of a ready job in one number: `(100 - priority) * 2^43 + run_at`. The id in the states a job has left the line for |
+| `jobs.state` | 0 ready, 1 active, 2 waiting, 3 completed, 4 failed, 5 cancelled, 6 scheduled, kept apart from ready so claims never walk past it, 7 ready with a group, 8 held, 9 blocked. A finished job that was redacted has 10 more: 13, 14 or 15 |
+| `jobs.rank` | Claim order of a ready job in one number: `(100 - priority) * 2^43 + run_at`. The time it finished for a finished job, so that `jobs_ready` has those of each queue and state oldest first. The id in the other states a job has left the line for |
 | `jobs.wake_at` | When a tick must next look at the job: `run_at` if scheduled, the end of the lease if active, the timeout if waiting, the finishing time once finished, null if ready. If held, when the lease ran out, or null if the worker held the job itself and gave the lease up |
 | `jobs.parts` | How many steps and signals the job has, so a claim reads them only if there are any. Each is saved with the count before it, which keeps them in order |
 | `jobs.part_bytes` | Bytes of all its steps and signals, names included |
@@ -113,6 +121,7 @@ Times are Unix milliseconds. Payloads, results and errors are text. No partial o
 | `jobs.awaited` | 1 once another job has waited for it. Only the end of such a job looks for waiting ones |
 | `queues.rate_tat` | GCRA's theoretical arrival time, in nanoseconds |
 | `queues.wake_at` | When the rate limit lets the next job go, if nothing else holds the queue back |
+| `queues.keep_done_ms`, `keep_failed_ms`, `redact_after_ms` | How long finished jobs keep their row and their content. Null for the server's flags, and for never |
 | `uniques.expires_at` | Null when the key is held until its job finishes |
 
 `jobs_ready(queue, state, rank)` serves claims and `jobs_wake(state, wake_at)` every timer. More indexes cost more than they save: each one is written on every change of state. `jobs(name, id)` made batches of 512 enqueues 26% slower, and listing a name no job has took as long as before.
@@ -142,6 +151,8 @@ The `queues` counters change in the same transaction as the job, so stats are al
 
 `find_job` reads in one transaction on a reader's connection, so the job, its attempts, steps and signals fit together however fast they change, and the writer never waits for it.
 
+Migration 5 adds the three times of a queue. A job that finished before it has its id as `rank`. The next ticks give it the time instead, at most 256 for each queue and state in a second, so for a while such jobs can outlive a time that is set shorter than before.
+
 `migrate` upgrades an older file and refuses one that a newer version wrote. Older versions refuse a file with tables they don't know during schema inspection.
 
 Core checks stored states, limits and times when it reads them. A value it can't have written is a database error, not a crash.
@@ -154,7 +165,8 @@ The writer also wakes for the nearest of: next due job, next expiring lease, nex
 2. Expired leases become a retry, `failed` or `held`.
 3. Scheduled jobs that came due and waiting jobs whose timeout passed become `ready`. The first claim of a transaction does this too, so they never wait for a tick. When more than 512 come due together, the rest follow in the next transactions, earliest first.
 4. Due schedules enqueue one job each and move `next_at` past now. Missed runs collapse into one.
-5. Finished jobs past retention are deleted (completed and cancelled 24 h, failed 7 days), and so are unique keys whose window has passed.
+5. Finished jobs past retention are deleted (completed and cancelled 24 h, failed 7 days, or what their queue says), and those past their queue's `redact_after_ms` are redacted. This looks at each queue once a second, at 64 queues and 512 jobs in a tick, and at 256 jobs of one queue and state, so a queue with many doesn't hold up the others. A changed time reaches jobs that finished earlier too.
+6. Unique keys whose window has passed are deleted.
 
 ## HTTP API
 
@@ -172,6 +184,7 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `GET /v1/jobs/{id}` | One job with payload, result, attempts, steps |
 | `POST /v1/jobs/{id}/cancel`, `/retry`, `/run` | |
 | `POST /v1/jobs/{id}/settle` | `{"result"?}`. Completes a held job |
+| `POST /v1/jobs/{id}/redact` | [Removes the content](#redacted-jobs) of a finished job |
 | `POST /v1/jobs/cancel`, `/v1/jobs/run` | `{"queue","unique_key"}`. The same for the job that has the key, `not_found` if none has |
 | `POST /v1/claim` | `{"queues":["mail"],"limit":10,"worker":"host-1","lease_ms":30000}`. Never waits |
 | `POST /v1/jobs/{id}/complete` | `{"lease","result"?}` |
@@ -181,7 +194,7 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `PUT /v1/jobs/{id}/steps/{key}` | `{"lease","result"}`. Saves a step once; a repeat returns the saved result |
 | `POST /v1/jobs/{id}/wait` | `{"lease","signal"?,"timeout_ms"}`. Parks the job. No `signal` means sleep |
 | `POST /v1/jobs/{id}/signals/{name}` | Any JSON body. Saved even if the job isn't waiting yet; first one wins |
-| `GET /v1/queues`, `GET/PUT /v1/queues/{q}` | Stats; `{"paused"?,"max_active"?,"max_active_per_group"?,"rate_limit"?: {"limit","per_ms"} or null, "push"?: {"url","secret"} or null}`. Reads never return the secret |
+| `GET /v1/queues`, `GET/PUT /v1/queues/{q}` | Stats; `{"paused"?,"max_active"?,"max_active_per_group"?,"rate_limit"?: {"limit","per_ms"} or null, "push"?: {"url","secret"} or null, "keep_done_ms"?, "keep_failed_ms"?, "redact_after_ms"?}`, these three a number or null. Reads never return the secret |
 | `GET /v1/schedules`, `PUT/DELETE /v1/schedules/{name}`, `POST /v1/schedules/{name}/run` | `{"cron" or "every_ms","timezone"?,"job":{..},"paused"?}` |
 | `GET /v1/events?queues=a,b&jobs=true` | SSE. `ready` `{"queue"}` and `cancelled` `{"id","queue"}` by default. `jobs=true` adds `job` `{"id","queue","state"}` on changes. At most 256 queue names, and about 8 KB of URL. Without `queues`, every queue. A name with a comma can't be in the list, since it is split after decoding. On `refresh` `{}`, check for work or fetch current state |
 | `GET /healthz`, `/readyz`, `/metrics` | [Metrics](metrics.md) in Prometheus text |
@@ -218,6 +231,7 @@ Other limits, all checked in core:
 | `after` | 1 to 1,000 jobs that exist, repeats count once, 10,000 in one request together. At most 1,000 jobs may wait for the same one, more is a `conflict` |
 | Steps and signals | 10,000 per job together, and 16 MiB with their names; more bytes are `invalid`, more parts a `conflict` |
 | `max_active`, `max_active_per_group` | Integers from 0 to 1,000,000, zero means unlimited |
+| `keep_done_ms`, `keep_failed_ms`, `redact_after_ms` | 0 to 10 years. 0 means at once, `null` the server's flags for the first two and never for the third |
 | `rate_limit` | `limit` 1 to 1,000,000, `per_ms` 1 ms to 30 days. Up to `limit` claims may go at once |
 
 ### Answers
@@ -226,7 +240,7 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 
 | Answer | Shape |
 |---|---|
-| Job | `{"id","queue","group","name","state","priority","run_at","attempt","max_attempts","worker","lease_until","backoff":{"kind","base_ms","max_ms"},"on_lost","unique_key","schedule","created_at","started_at","finished_at","progress","error","result","payload"}` |
+| Job | `{"id","queue","group","name","state","priority","run_at","attempt","max_attempts","worker","lease_until","backoff":{"kind","base_ms","max_ms"},"on_lost","unique_key","schedule","created_at","started_at","finished_at","progress","redacted","error","result","payload"}` |
 | One job | The job, plus `"attempts":[{"attempt","worker","started_at","ended_at","error"}]`, `"steps":[{"key","result"}]`, `"signals":[{"name","payload"}]`, `"after":[{"id","state","waiting"}]` or `null` |
 | Job list | `{"jobs":[..]}`, without `payload` and `result`, and with `error` cut to 1,000 characters |
 | Enqueue | `{"id","duplicate","replaced"}`, batch `{"jobs":[{"id","duplicate","replaced"}]}`, with `"then":{"id","duplicate","replaced"}` if it was asked for |
@@ -234,8 +248,8 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 | Batch complete | `{"results":[{"ok":true} or {"error":{"code","message"}}]}`, in order |
 | Step | `{"result"}` |
 | Heartbeat | `{"lease_until","cancelled"}` |
-| Complete, fail, wait, signal, cancel, retry, run, settle | `{"state"}`, the job's state now |
-| Queues | One is the bare object. `{"queues":[{"name","paused","max_active","max_active_per_group","rate_limit","push":{"url"},"counts":{"ready","active","waiting","completed","failed","cancelled","held","blocked"},"oldest_ready_at"}]}` |
+| Complete, fail, wait, signal, cancel, retry, run, settle, redact | `{"state"}`, the job's state now |
+| Queues | One is the bare object. `{"queues":[{"name","paused","max_active","max_active_per_group","rate_limit","push":{"url"},"counts":{"ready","active","waiting","completed","failed","cancelled","held","blocked"},"keep_done_ms","keep_failed_ms","redact_after_ms","oldest_ready_at"}]}` |
 | Schedules | `{"schedules":[{"name","cron","every_ms","timezone","job","paused","next_at","last_at","last_job"}]}` |
 | Token | `{"token"}`, the text of a new token or `null`. This is the only time it is shown |
 | Tokens | `{"tokens":[{"name","queues","access","created_at"}]}` |
@@ -264,7 +278,7 @@ A queue gets a `ready` event whenever a claim that would have found nothing may 
 | `enqueue` | Add jobs, also in place of one with the same unique key |
 | `work` | Claim jobs, and everything a lease allows. Listen for ready and cancelled jobs |
 | `read` | Jobs, queues, schedules and all events |
-| `manage` | Cancel, retry, run, settle and signal jobs, schedules, and the settings of a queue except `push` |
+| `manage` | Cancel, retry, run, settle, redact and signal jobs, schedules, and the settings of a queue except `push` |
 | `metrics` | `/metrics`, which covers all queues |
 
 A token has 1 to 100 queues, each a name or the beginning of names with a `*` at its end, so a queue whose own name has a `*` can only be reached through a beginning. One with nothing but `metrics` needs no queue. There can be 1,000 tokens. Only the main token may set `push`, because that makes the server call an address, and manage tokens.
@@ -343,7 +357,7 @@ Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp
 
 ## MCP
 
-`POST /mcp` (streamable HTTP, JSON replies, no sessions) and `systole mcp` (stdio, talks to a running server). Tools: `list_queues`, `list_jobs`, `get_job`, `enqueue_job`, `retry_job`, `cancel_job`, `run_job`, `settle_job`, `pause_queue`, `resume_queue`, `send_signal`, `list_schedules`, `run_schedule`. Read tools carry `readOnlyHint`, `cancel_job` `destructiveHint`. Same auth as the API, and a token for an app sees only the tools it may use. JSON-RPC errors echo a readable string or number request id, otherwise the id is null.
+`POST /mcp` (streamable HTTP, JSON replies, no sessions) and `systole mcp` (stdio, talks to a running server). Tools: `list_queues`, `list_jobs`, `get_job`, `enqueue_job`, `retry_job`, `cancel_job`, `run_job`, `settle_job`, `redact_job`, `pause_queue`, `resume_queue`, `send_signal`, `list_schedules`, `run_schedule`. Read tools carry `readOnlyHint`, `cancel_job` and `redact_job` `destructiveHint`. Same auth as the API, and a token for an app sees only the tools it may use. JSON-RPC errors echo a readable string or number request id, otherwise the id is null.
 
 ## Command line
 
@@ -352,7 +366,7 @@ systole serve [--addr 127.0.0.1:7717] [--data ./systole.db] [--workers N] [--kee
 systole enqueue <queue> [json] [--group G] [--name N] [--delay 5m] [--key K] [--on-duplicate keep|replace]
                         [--on-lost retry|hold] [--after ID,ID] [--when completed|finished]
 systole queues | jobs [--queue Q] [--group G] [--key K] [--state S] | job <id>
-systole run <id> | retry <id> | cancel <id> | settle <id> [json]
+systole run <id> | retry <id> | cancel <id> | settle <id> [json] | redact <id>
 systole token add <name> --access A,A [--queue Q]... [--renew] | token list | token remove <name>
 systole backup <file> [--force]
 systole mcp | version
@@ -373,11 +387,13 @@ systole mcp | version
 
 - State machine: every arrow above, and every refused arrow.
 - Model test: random ops against a simple in-memory model, schedules and clocks that go back included, with every job, counter, unique key, schedule and event compared after each group.
-- Power cut at every disk write (`std.sim.sim_fs_cut_sweep`): after reopening, the file holds every confirmed group whole, and at most the next one, compared row by row. It covers every op, ticks, retention, a checkpoint, wake-ups spread over transactions, and separate sweeps for the upgrades from migrations 1 and 2 and the first grouped enqueue, with the server's own settings. `PRAGMA integrity_check` is `ok`.
+- Power cut at every disk write (`std.sim.sim_fs_cut_sweep`): after reopening, the file holds every confirmed group whole, and at most the next one, compared row by row. It covers every op, ticks, retention, a checkpoint, wake-ups spread over transactions, and separate sweeps for redacting, the upgrades from migration 1 to 3 and from 3 to 5, and the first grouped enqueue, with the server's own settings. `PRAGMA integrity_check` is `ok`.
 - `kill -9` of the real server under load: every `201` is still there.
 - Tokens: every op that names a job, with a job of another queue in every state, answers as for an id that never was and writes nothing. Every route is tried with a token for another queue, from the route table itself, so a route without a case fails.
 - Backups: jobs added and checkpoints run between the steps of the copy. The copy has every job confirmed before, `integrity_check` is `ok`, and the log folds in again afterwards. A power cut at every disk write meanwhile leaves the original as after any other cut, and the next start removes the rest.
 - `node apps/systole/tests/backup.mjs ./systole`: backups under load, read by the SQLite inside Node, a server started from one, clients that leave, `SIGTERM` and `kill -9` in the middle.
+- Redacting: once a job is redacted, no table has any of its content, whatever ended it. A queue that redacts at once has none after the group that ends the job.
+- `node apps/systole/tests/private.mjs ./systole`: redacting by hand and by a queue's settings, over HTTP.
 - Metrics: the model test also checks every group's counts and each queue's oldest ready job. Rolled-back groups count nothing.
 - Two workers, one job: only one current lease.
 - `node apps/systole/tests/outcomes.mjs ./systole`: held jobs, unique keys, `after` and `then` over HTTP, webhooks that are out while the server stops, and `kill -9` between the transactions of a wake-up.

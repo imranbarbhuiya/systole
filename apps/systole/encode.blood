@@ -155,7 +155,7 @@ priv fn job_fields(mut out: str, j: systole.core.Job) {
     let lease = if j.state is .Active { json(j.lease_until) } else { "null" }
     out.push("\"worker\":$worker,\"lease_until\":$lease,\"backoff\":${backoff_json(j.backoff)},\"on_lost\":\"${on_lost_name(j.on_lost)}\",")
     out.push("\"unique_key\":${json(j.unique_key)},\"schedule\":${json(j.schedule)},\"created_at\":${j.created_at},")
-    out.push("\"started_at\":${json(j.started_at)},\"finished_at\":${json(j.finished_at)},\"progress\":${j.progress},\"error\":${json(j.error)}")
+    out.push("\"started_at\":${json(j.started_at)},\"finished_at\":${json(j.finished_at)},\"progress\":${j.progress},\"redacted\":${j.redacted},\"error\":${json(j.error)}")
 }
 
 priv fn job_json(detail: systole.core.JobDetail) -> str {
@@ -194,6 +194,7 @@ priv fn queue_json(q: systole.core.Queue, oldest: Option<i64>) -> str {
     let rate = if q.rate is .Some(r) { "{\"limit\":${r.limit},\"per_ms\":${r.per_ms}}" } else { "null" }
     let push = if q.push is .Some(p) { "{\"url\":${json(p.url)}}" } else { "null" }
     let out = "{\"name\":${json(q.name)},\"paused\":${q.paused},\"max_active\":${q.max_active},\"max_active_per_group\":${q.max_active_per_group},\"rate_limit\":$rate,\"push\":$push,"
+    out.push("\"keep_done_ms\":${json(q.keep_done_ms)},\"keep_failed_ms\":${json(q.keep_failed_ms)},\"redact_after_ms\":${json(q.redact_after_ms)},")
     out.push("\"counts\":{\"ready\":${c.ready},\"active\":${c.active},\"waiting\":${c.waiting},\"completed\":${c.completed},\"failed\":${c.failed},\"cancelled\":${c.cancelled},\"held\":${c.held},\"blocked\":${c.blocked}},\"oldest_ready_at\":${json(oldest)}}")
     out
 }

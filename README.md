@@ -108,6 +108,17 @@ Or name the jobs: `./systole enqueue publish --after 12,13`. If one of them fail
 
 This prints the token once. To the app, all other queues and their jobs don't exist. There is also `work` for workers, `manage` to cancel, retry or pause, and `metrics`. `token list` shows what there is, and `token remove shop` ends it at once. [All the rules](docs/design.md#tokens-for-apps).
 
+## Private data
+
+Finished jobs stay for a day, failed ones for a week. A queue can have times of its own, and can drop what is private sooner (from 0.3.0, not released yet):
+
+```sh
+curl -X PUT http://127.0.0.1:7717/v1/queues/mail -H 'content-type: application/json' \
+  -d '{"redact_after_ms":0,"keep_done_ms":3600000}'
+```
+
+Jobs in `mail` now lose their payload, result, steps and errors the moment they finish, and their row an hour later if they completed. `./systole redact 12` does it to one finished job. Names, groups, keys and workers stay, so keep private data out of them. [What remains in the file and in backups](docs/backups.md#what-stays-after-deleting).
+
 ## Backups
 
 `./systole backup copy.db` downloads a checked copy of the database while jobs go on (from 0.3.0, not released yet). [Every night, to other storage, and how to restore](docs/backups.md).

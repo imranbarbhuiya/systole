@@ -56,7 +56,7 @@ const conflict = (message) => new Refusal(409, 'conflict', message);
 function queue(name) {
   let q = queues.get(name);
   if (!q) {
-    q = { name, paused: false, max_active: 0, rate_limit: null, push: null, claims: [],
+    q = { name, paused: false, max_active: 0, max_active_per_group: 0, rate_limit: null, push: null, keep_done_ms: null, keep_failed_ms: null, redact_after_ms: null, claims: [],
       counts: Object.fromEntries(STATES.map((s) => [s, 0])) };
     queues.set(name, q);
   }
@@ -83,6 +83,7 @@ function move(j, state) {
     if (j.unique_key) uniques.delete(j.queue + '\n' + j.unique_key);
   }
   if (state === 'cancelled') emit('cancelled', { id: String(j.id), queue: j.queue });
+  if (j.finished_at && q.redact_after_ms === 0) queueMicrotask(() => redact(j));
   emit('job', { id: String(j.id), queue: j.queue, state: shown(j) });
   if (state === 'ready' && j.run_at <= now() && !q.paused) emit('ready', { queue: j.queue });
   if (['completed', 'failed', 'cancelled'].includes(state)) for (const other of jobs.values()) if (other.state === 'blocked') settleLinks(other);
@@ -165,11 +166,12 @@ const brief = (j) => ({
   id: String(j.id), queue: j.queue, name: j.name, state: shown(j), priority: j.priority, run_at: j.run_at,
   attempt: j.attempt, max_attempts: j.max_attempts, worker: j.worker, lease_until: j.lease_until,
   backoff: j.backoff, on_lost: j.on_lost, unique_key: j.unique_key, schedule: j.schedule, created_at: j.created_at,
-  started_at: j.started_at, finished_at: j.finished_at, progress: j.progress, error: j.error,
+  started_at: j.started_at, finished_at: j.finished_at, progress: j.progress, redacted: j.redacted ?? false, error: j.error,
 });
 const after = (j) => (j.links.length ? j.links.map((x) => ({ id: String(x.id), state: x.state ?? (jobs.has(x.id) ? shown(jobs.get(x.id)) : null), waiting: j.state === 'blocked' && x.state === null })) : null);
 const full = (j) => ({ ...brief(j), result: j.result, payload: j.payload, attempts: j.attempts, steps: j.steps, signals: j.signals, after: after(j) });
-const queueView = (q) => ({ name: q.name, paused: q.paused, max_active: q.max_active, rate_limit: q.rate_limit,
+const queueView = (q) => ({ name: q.name, paused: q.paused, max_active: q.max_active, max_active_per_group: q.max_active_per_group, rate_limit: q.rate_limit,
+  keep_done_ms: q.keep_done_ms, keep_failed_ms: q.keep_failed_ms, redact_after_ms: q.redact_after_ms,
   push: q.push && { url: q.push.url }, counts: q.counts, oldest_ready_at: oldestReady(q.name) });
 const oldestReady = (name) => {
   let at = null;
@@ -270,7 +272,14 @@ function cancel(j) {
   move(j, 'cancelled');
 }
 
+function redact(j) {
+  if (!j.finished_at) throw conflict('only a completed, failed or cancelled job can be redacted');
+  Object.assign(j, { redacted: true, payload: null, result: null, error: null, steps: [], signals: [] });
+  for (const a of j.attempts) a.error = '';
+}
+
 function retry(j) {
+  if (j.redacted) throw conflict("a redacted job can't be retried, because its payload is gone");
   if (!['failed', 'cancelled', 'completed', 'held'].includes(j.state)) throw conflict(`a ${shown(j)} job cannot be retried`);
   Object.assign(j, { attempt: 0, run_at: now(), finished_at: null, progress: 0, error: null });
   move(j, j.links.some((x) => !x.state) ? 'blocked' : 'ready');
@@ -368,6 +377,11 @@ let beat = 0;
 function tick() {
   const at = now();
   beat += 0.25;
+  // Only the redacting: the jobs' own numbers are kept below, whatever their queue says.
+  for (const j of jobs.values()) {
+    const after = queues.get(j.queue)?.redact_after_ms;
+    if (after != null && j.finished_at && !j.redacted && j.finished_at + after <= at) redact(j);
+  }
   // Arrivals come in waves, so the dashboard has a pulse to show.
   const wave = 0.55 + 0.45 * Math.sin(beat / 9) + (Math.sin(beat / 2.3) > 0.93 ? 1.5 : 0);
   const shares = WORK.reduce((n, w) => n + w.share, 0);
@@ -571,11 +585,12 @@ async function api(req, url) {
   }
   if (a === 'jobs' && n === 2 && m === 'GET') return [200, full(job(b))];
   if (a === 'jobs' && n === 3 && m === 'POST') {
-    const j = ['cancel', 'retry', 'run', 'settle'].includes(c) ? job(b) : null;
+    const j = ['cancel', 'retry', 'run', 'settle', 'redact'].includes(c) ? job(b) : null;
     if (c === 'cancel') cancel(j);
     else if (c === 'run') run(j);
     else if (c === 'settle') settle(j, (await read())?.result);
     else if (c === 'retry') retry(j);
+    else if (c === 'redact') redact(j);
     else {
       const r = await read();
       if (c === 'complete') (known(r, ['lease', 'result'], 'the body'), complete(holder(b, r.lease), r.result));
@@ -630,9 +645,10 @@ async function api(req, url) {
   }
   if (a === 'queues' && n === 2 && m === 'PUT') {
     const r = await read();
-    known(r, ['paused', 'max_active', 'rate_limit', 'push'], 'the body');
+    known(r, ['paused', 'max_active', 'max_active_per_group', 'rate_limit', 'push', 'keep_done_ms', 'keep_failed_ms', 'redact_after_ms'], 'the body');
     if (r.paused !== undefined && typeof r.paused !== 'boolean') throw invalid('paused must be true or false');
-    if (r.max_active !== undefined) int(r.max_active, 0, 1e6, 'max_active');
+    for (const k of ['max_active', 'max_active_per_group']) if (r[k] !== undefined) int(r[k], 0, 1e6, k);
+    for (const k of ['keep_done_ms', 'keep_failed_ms', 'redact_after_ms']) if (r[k] != null) int(r[k], 0, 315_360_000_000, k);
     if (r.rate_limit) {
       known(r.rate_limit, ['limit', 'per_ms'], 'rate_limit');
       int(r.rate_limit.limit, 1, 1e9, 'rate_limit.limit');

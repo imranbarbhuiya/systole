@@ -320,11 +320,11 @@ async fn a_sleep_needs_a_real_answer_and_a_possible_duration() {
     let network = Network::to(&server).await;
     network.fault_once("/wait", Fault::Instead(answer("200 OK", "{}")));
     let client = network.client();
-    let id = client.enqueue(flow()).await.unwrap().id;
+    let id = client.enqueue(flow().max_attempts(1)).await.unwrap().id;
     let long = client.enqueue(NewJob::new("q").name("long")).await.unwrap().id;
     let naps = Counter::default();
     let working = work(&client, |worker| {
-        worker.handle("flow", |(): (), ctx: Context| async move { Ok(ctx.sleep("nap", ms(100)).await?) }).handle(
+        worker.handle("flow", |(): (), ctx: Context| async move { Ok(ctx.sleep("nap", MINUTE).await?) }).handle(
             "long",
             move |(): (), ctx: Context| {
                 let nap = if naps.add() == 1 { Duration::MAX } else { ms(1) };
@@ -332,8 +332,10 @@ async fn a_sleep_needs_a_real_answer_and_a_possible_duration() {
             },
         )
     });
-    assert_eq!(finished(&client, &id).await.job.state, JobState::Completed);
+    assert_eq!(finished(&client, &id).await.job.state, JobState::Failed);
     assert_eq!(working.reports.about(&id), ["failed"]);
+    client.retry(&id).await.unwrap();
+    until("the real answer parks it", async || get(&client, &id).await.job.state == JobState::Waiting).await;
 
     let found = finished(&client, &long).await;
     assert!(found.job.error.as_deref().unwrap().contains("at most ten years"), "{:?}", found.job.error);

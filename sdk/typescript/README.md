@@ -51,6 +51,8 @@ const systole = new Systole({ jobs });
 
 Failed calls throw a `SystoleError`. Its `code` is the server's (`not_found`, `conflict`, ...), or `network` when no answer came.
 
+**Speed.** Jobs you add at the same time share requests, so `Promise.all` over many `enqueue` calls is fine. Each call still succeeds or fails on its own. Use `enqueueMany` when they must be added all or none.
+
 **Retries.** Reads and other calls that are safe to repeat are tried again after a network failure. `enqueue` is only when the job has a `uniqueKey`: without one, a lost answer could mean two jobs, so you get the error and decide. The key blocks duplicates until its job finishes. If that could happen before the retry, set `uniqueForMs` too.
 
 ### Limits per customer

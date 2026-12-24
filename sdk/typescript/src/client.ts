@@ -1,3 +1,4 @@
+import { Enqueuer } from "./enqueuer.ts";
 import { SystoleError } from "./errors.ts";
 import { Transport, type Call, type Fetch } from "./http.ts";
 import { checkName, decode, encode, segment } from "./json.ts";
@@ -107,6 +108,8 @@ export function getTransport(client: object): Transport {
 
 export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
   readonly #transport: Transport;
+  readonly #enqueuer: Enqueuer;
+  readonly #uniqueEnqueuer: Enqueuer;
   readonly definitions: Jobs | undefined;
 
   static {
@@ -122,17 +125,19 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
       timeoutMs: options.timeoutMs ?? 10_000,
       retries: options.retries ?? 3,
     });
+    this.#enqueuer = new Enqueuer(this.#transport, false);
+    this.#uniqueEnqueuer = new Enqueuer(this.#transport, true);
   }
 
   /**
-   * Adds a job. If the network fails, it is tried again only when the job has a `uniqueKey`, because
-   * otherwise a lost answer would mean a second job. Set `uniqueForMs` as well if the job could
-   * finish before the retry.
+   * Adds a job. Jobs added while others are on their way share a request, but each succeeds or
+   * fails on its own. If the network fails, it is tried again only when the job has a `uniqueKey`,
+   * because otherwise a lost answer would mean a second job. Set `uniqueForMs` as well if the job
+   * could finish before the retry.
    */
   async enqueue(job: NewJob<Jobs>): Promise<Enqueued> {
-    const body = await this.#jobBody(job);
-    const answer = await this.#transport.call({ method: "POST", path: "/v1/jobs", body: encode(body), repeatable: job.uniqueKey !== undefined });
-    return readEnqueued(new Fields(answer));
+    const body = encode(await this.#jobBody(job));
+    return (job.uniqueKey === undefined ? this.#enqueuer : this.#uniqueEnqueuer).add(body);
   }
 
   /**

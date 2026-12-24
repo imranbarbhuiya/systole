@@ -96,6 +96,36 @@ test("a lost answer repeats an enqueue only with a unique key", async () => {
   assert.equal(network.sent.length, 1);
 });
 
+test("jobs added together share requests, and a bad one fails alone", async () => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const numbers = Array.from({ length: 200 }, (_, n) => n);
+  const answers = await Promise.allSettled(
+    numbers.map((n) => client.enqueue({ queue, payload: n, ...(n === 77 ? { delayMs: 1, runAt: 1 } : {}), ...(n === 78 ? { uniqueKey: "k" } : {}) })),
+  );
+  assert.ok(network.sent.length < 25, `${network.sent.length} requests`);
+  const bad = answers[77];
+  assert.ok(bad?.status === "rejected" && code("invalid")(bad.reason));
+  const ids = answers.flatMap((answer) => (answer.status === "fulfilled" ? [answer.value.id] : []));
+  assert.equal(new Set(ids).size, 199);
+  const added = await client.jobs.list({ queue, limit: 200 });
+  assert.equal(added.length, 199);
+  for (const n of [0, 76, 78, 199]) {
+    const answer = answers[n];
+    assert.ok(answer?.status === "fulfilled");
+    assert.equal((await client.jobs.get(answer.value.id))?.payload, n);
+  }
+
+  // Only the job with a key may be sent twice.
+  network.sent.length = 0;
+  network.fault = () => (network.sent.length <= 2 ? "unanswered" : undefined);
+  const other = newQueue();
+  const lost = await Promise.allSettled([client.enqueue({ queue: other }), client.enqueue({ queue: other }), client.enqueue({ queue: other, uniqueKey: "l" })]);
+  assert.deepEqual(lost.map((answer) => answer.status), ["rejected", "rejected", "fulfilled"]);
+  assert.equal((await client.jobs.list({ queue: other })).length, 3);
+});
+
 test("queues and schedules", async () => {
   const client = connect();
   const queue = newQueue();

@@ -90,7 +90,7 @@ jobs:
           ! docker run --rm systole:check || { echo "started without a token"; exit 1; }
           docker run -d --name check -e SYSTOLE_TOKEN=check -p 127.0.0.1::7717 systole:check
           url=http://$(docker port check 7717)
-          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$url/healthz"
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 "$url/healthz"
           curl -fsS -X PUT -H 'Authorization: Bearer check' -H 'Content-Type: application/json' "$url/v1/schedules/zone" \
             -d '{"cron":"0 9 * * *","timezone":"Asia/Kolkata","job":{"queue":"zone"}}'
           docker stop check && test "$(docker inspect -f '{{.State.ExitCode}}' check)" = 0

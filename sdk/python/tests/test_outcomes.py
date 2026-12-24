@@ -906,6 +906,13 @@ class Outcomes(unittest.IsolatedAsyncioTestCase):
             for job_id in ids:
                 self.assertEqual((await until(c, job_id)).result, text)
 
+            @worker.handler("larger")
+            async def larger(payload: object, ctx: AsyncContext) -> str:
+                return text + "x"
+
+            job = await until(c, (await c.enqueue(q, name="larger")).id, "failed")
+            self.assertIn("larger than 1 MiB", job.error or "")
+
     async def test_states_of_a_newer_server(self) -> None:
         c, q = self.client, self.q
         first = await c.enqueue(q)

@@ -452,16 +452,15 @@ class AsyncWorker:
             return
 
         try:
-            encoded = wire.encode(result)
-            if len(encoded) > 1024 * 1024:
+            body = wire.encode({"id": run.job.id, "lease": run.job.lease, "result": result})
+            # Only a body that is a little too large needs the size of the result alone.
+            if len(body) > 1024 * 1024 and len(wire.encode(result)) > 1024 * 1024:
                 raise ValueError("Result larger than 1 MiB")
             if run.goes_on:
                 # Sent until the server answers, so it must not hold up the results of others.
                 await run.write("complete", result=result)
                 run.outcome = "completed"
                 return
-            head = wire.encode({"id": run.job.id, "lease": run.job.lease})
-            body = head[:-1] + b',"result":' + encoded + b"}"
             run.completion = self._completer.add(body, lambda: run.lapsed)
             await run.completion
             run.outcome = "completed"

@@ -11,7 +11,7 @@ import { checkName, encode, type Json, type Jsonify } from "./json.ts";
 import type { LeaseApi } from "./lease-api.ts";
 import { validate, type StandardSchema } from "./schema.ts";
 import { MAX_DELAY_MS, MAX_TIME_MS, delay, monotonic } from "./time.ts";
-import type { AttemptSpan } from "./tracing.ts";
+import type { AttemptOutcome, AttemptSpan } from "./tracing.ts";
 import type { AwaitedJob, Claimed, OnLost } from "./wire.ts";
 
 export interface JobInfo {
@@ -79,8 +79,10 @@ export class Run implements JobInfo {
   readonly context: JobContext;
   /** Only with `tracing`, and once the handler has started. */
   span: AttemptSpan | undefined;
-  /** What the job is parked for. */
-  parked: "sleeping" | "waiting" | undefined;
+  /** How the attempt ended, once the server knows it or the job is parked. */
+  outcome: AttemptOutcome | undefined;
+  /** Why it failed. */
+  failure: unknown;
 
   readonly #api: LeaseApi;
   readonly #leaseMs: number;
@@ -301,7 +303,7 @@ export class Run implements JobInfo {
     await this.#mayGoOn();
     const timeoutMs = Math.max(1, Math.ceil(ms));
     this.#parking = this.#leased(() => this.#api.wait(this.lease, this.id, signal, timeoutMs, this.#lease.signal), true).then(() => {
-      this.parked = signal === undefined ? "sleeping" : "waiting";
+      this.outcome = signal === undefined ? "sleeping" : "waiting";
       this.#detach(new ParkSignal());
     });
     try {

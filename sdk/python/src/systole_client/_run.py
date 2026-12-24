@@ -41,6 +41,43 @@ def _key(key: str) -> None:
 class Run:
     """Own one lease until the server takes it back or the local deadline passes."""
 
+    # Python handles objects with more than 30 attributes slowly without this.
+    __slots__ = (
+        "http",
+        "job",
+        "path",
+        "lease_ms",
+        "loop",
+        "claimed_at",
+        "received",
+        "expires",
+        "goes_on",
+        "lapsed",
+        "quieting",
+        "sending",
+        "silent",
+        "steps",
+        "unsaved",
+        "signals",
+        "used",
+        "running",
+        "parking",
+        "settling",
+        "ended",
+        "reason",
+        "interrupted",
+        "thread_event",
+        "calls",
+        "thread_calls",
+        "_beat",
+        "_timer",
+        "_deadline",
+        "completion",
+        "span",
+        "outcome",
+        "failure",
+    )
+
     def __init__(self, http: Transport, job: Claim, lease_ms: int, asked: float):
         self.http = http
         self.job = job

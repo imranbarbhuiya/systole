@@ -6,16 +6,17 @@ priv fn as_io<T>(move r: Result<T,sql.Error>) -> T fails { std.sys.IoError } {
     match move r { .Ok(v) => v, .Err(_) => fail std.sys.IoError { kind: .Invalid, path: "" } }
 }
 
-priv fn enqueue_one() needs { sql.Db, systole.core.Zones } fails { sql.Error } {
+priv fn enqueue_one(bytes: u64) needs { sql.Db, systole.core.Zones } fails { sql.Error } {
     let g = systole.core.Group.new(1_000)
-    if !(g.apply(.Enqueue([systole.core.NewJob { queue: "q" }]))? is .Enqueued) { fail sql.Error.Usage }
+    let payload = "\"${"x".repeat(bytes)}\""
+    if !(g.apply(.Enqueue([systole.core.NewJob { queue: "q", payload }]))? is .Enqueued) { fail sql.Error.Usage }
     let _ = systole.core.Group.finish(move g)?
 }
 
 /// Adds a job in a commit of its own.
-priv fn add_job() needs { sql.Db, systole.core.Zones } fails { sql.Error } {
+priv fn add_job(bytes: u64 = 0) needs { sql.Db, systole.core.Zones } fails { sql.Error } {
     let tx = sql.Db.begin(.Immediate)?
-    try { provide { sql.InTx(tx) } { enqueue_one()? } } catch {
+    try { provide { sql.InTx(tx) } { enqueue_one(bytes)? } } catch {
         e => {
             // The pool has only one writer, and waits for it.
             sql.Db.rollback(tx) ?? ()
@@ -59,14 +60,14 @@ priv layer Calm: Surroundings {
     fn given_up() -> bool { false }
 }
 
-/// Before each step of the backup a job is added and the log is folded in as far as that goes.
+/// Before each step of the backup a job is added, and every other time the log is folded in as far
+/// as that goes.
 /// Like the server, it stops for good at the first commit that fails.
 priv layer Busy(added: std.sync.Atomic<i64>, broken: std.sync.Atomic<bool>): Surroundings needs { sql.Db, sql.sqlite.Sqlite, systole.core.Zones } {
     fn free(_fd: std.os.Fd) -> Option<u64> {
         if broken.load(.SeqCst) { return .None }
         if (try add_job()).is_err() { broken.store(true,.SeqCst); return .None }
-        let _ = added.fetch_add(1,.SeqCst)
-        if (try sql.sqlite.Sqlite.wal_checkpoint_mode(.Passive)).is_err() { broken.store(true,.SeqCst) }
+        if added.fetch_add(1,.SeqCst) % 2 == 1 && (try sql.sqlite.Sqlite.wal_checkpoint_mode(.Passive)).is_err() { broken.store(true,.SeqCst) }
         .Some(1 << 40)
     }
     fn given_up() -> bool { broken.load(.SeqCst) }
@@ -122,8 +123,15 @@ test "a backup has all that was committed before it, whatever is written meanwhi
             initialize()?
             for round in 0..12 {
                 // The snapshot lies in the log, in the main file or in both.
-                if round % 3 == 0 { checkpoint()? }
-                if round % 3 == 1 { add_job()?; let _ = added.fetch_add(1,.SeqCst) }
+                if round % 4 == 0 { checkpoint()? }
+                if round % 4 == 1 { add_job()?; let _ = added.fetch_add(1,.SeqCst) }
+                if round % 4 == 2 {
+                    // A log that takes several steps to copy and starts over in between: all of it is in the
+                    // main file, which nobody else reads.
+                    checkpoint()?
+                    for _ in 0..6 { add_job(500_000)?; let _ = added.fetch_add(1,.SeqCst) }
+                    assert sql.sqlite.Sqlite.wal_checkpoint_mode(.Passive)?.busy == 0
+                }
                 let before = added.load(.SeqCst)
                 let copy = busy_backup(path,added,wrong)?
                 defer { std.sys.Fs.close_quiet(move copy) }
@@ -138,6 +146,26 @@ test "a backup has all that was committed before it, whatever is written meanwhi
         }
         assert jobs_in(path)? == added.load(.SeqCst)
     }
+}
+
+/// A log that has grown to more than commits can bear.
+priv layer LongLog(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(p: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let s = std.sys.Fs.stat(p)?
+        if p == "$path-wal" { s.len = MAX_LOG_BYTES + 1 }
+        s
+    }
+    ..
+}
+
+/// Somebody else has every lock for the first few tries.
+priv layer Contended(): std.sys.Fs needs { std.sys.Fs } {
+    let left: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(8)
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if !(how is .Unlock | .RangeUnlock { .. }) && left.fetch_sub(1,.SeqCst) > 0 { fail std.sys.IoError { kind: .WouldBlock, path: "" } }
+        std.sys.Fs.lock(fd,how)?
+    }
+    ..
 }
 
 /// How a backup fails that is given up after some steps.
@@ -163,6 +191,7 @@ test "a backup that lacks room or is given up leaves nothing behind" {
             provide { Full(SPARE_BYTES) } {
                 assert why_not(path) is .Some(.NoRoom { need, free }) && need > SPARE_BYTES && free == SPARE_BYTES
             }
+            provide { LongLog(path), Calm } { assert why_not(path) is .Some(.LogTooLong) }
             for n in 0i64..3 {
                 steps.store(n,.SeqCst)
                 assert leave(path,steps) is .Some(.GivenUp)
@@ -180,6 +209,41 @@ priv fn busy_copy(added: std.sync.Atomic<i64>, broken: std.sync.Atomic<bool>)
     needs { sql.Db, sql.sqlite.Sqlite, systole.core.Zones, std.sys.Fs, std.sys.Clock } fails { BackupError, std.sys.IoError }
 {
     provide { Busy(added,broken) } { copy_snapshot("/db","/db$UNFINISHED")? }
+}
+
+test "a backup waits its turn for the log's locks" {
+    provide { std.sys.Host, SystemZones } {
+        let dir = std.r#test.TempDir.with_prefix("backup")?
+        defer { dir.close_quiet() }
+        let path = dir.join("jobs.db")?
+        provide { sql.sqlite.Open(path, readers: 2, trusted: true) } {
+            initialize()?
+            add_job()?
+            provide { Contended, Calm } { assert why_not(path) is .None }
+        }
+    }
+}
+
+test "a damaged database is noticed and its copy isn't sent" {
+    provide { std.sys.Host, SystemZones, Calm } {
+        let dir = std.r#test.TempDir.with_prefix("backup")?
+        defer { dir.close_quiet() }
+        let path = dir.join("jobs.db")?
+        provide { sql.sqlite.Open(path, readers: 2, trusted: true) } {
+            initialize()?
+            for _ in 0..200 { add_job()? }
+            checkpoint()?
+            // An entry of an index that leads to the wrong row, which reading alone doesn't show.
+            let root = sql.scalar<i64>("SELECT rootpage FROM sqlite_schema WHERE name = 'jobs_ready'", [])?.to_u64()
+            let size = sql.scalar<i64>("PRAGMA page_size", [])?.to_u64()
+            let fd = std.sys.Fs.open(path,.ReadWrite)?
+            defer { std.sys.Fs.close_quiet(move fd) }
+            let last = std.sys.Fs.read_exact_at(fd,root * size - 1,1)?
+            let _ = std.sys.Fs.write_at(fd,root * size - 1,[last[0] ^ 1])?
+            assert why_not(path) is .Some(.Failed(_))
+            assert !std.sys.Fs.exists("$path$UNFINISHED")?
+        }
+    }
 }
 
 priv fn cut_backup(confirmed: std.sync.Atomic<i64>, broken: std.sync.Atomic<bool>)

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { request } from "node:http";
+import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -130,6 +130,21 @@ try {
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(leftovers(dir), []);
 
+  // An answer that ends early without an error, as HTTP/1.0 proxies give it.
+  const part = readFileSync(file("cut.db"));
+  const proxy = createServer((req, res) => {
+    res.useChunkedEncodingByDefault = false;
+    res.writeHead(200, { Connection: "close" });
+    res.end(part.subarray(0, 40_960));
+  }).listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  r = await cli({ url: "http://127.0.0.1:" + proxy.address().port }, ["backup", "half.db"]);
+  proxy.close();
+  assert.equal(r.code, 1);
+  assert.match(r.out, /whole database/);
+  assert.ok(!existsSync(file("half.db")));
+  assert.deepEqual(leftovers(dir), []);
+
   // One at a time, and a client that leaves makes room for the next.
   const ok = await count(s, "ok");
   const interrupted = await count(s, "interrupted");
@@ -165,9 +180,10 @@ try {
   s = await start(dir, TOKEN);
   assert.deepEqual(leftovers(dir), []);
   const again = spawn(binary, ["backup", "killed.db"], { cwd: dir, env: { ...process.env, SYSTOLE_URL: s.url, SYSTOLE_TOKEN: TOKEN }, stdio: "ignore" });
+  const gone = once(again, "close");
   await eventually(() => existsSync(file("systole.db.backup-unfinished")) || existsSync(file("killed.db")));
   await s.stop("SIGKILL");
-  await once(again, "close");
+  await gone;
   s = await start(dir, TOKEN);
   assert.deepEqual(leftovers(dir), []);
   await s.stop();

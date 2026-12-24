@@ -15,10 +15,21 @@ const every = { every_ms: 3_600_000 };
 const missing = "999999";
 
 const source = await readFile(new URL("../routes.blood", import.meta.url), "utf8");
-const table = [...source.matchAll(/Route \{ method: \.(\w+), path: "([^"]+)", id: (\w+), need: \.(\w+)(?:\(\.(\w+)\))? \}/g)]
-  .map(([, method, path, id, need, right]) => ({ method: method.toUpperCase(), path, id, need, right: right?.toLowerCase() }));
+const table = [...source.matchAll(/Route \{ method: \.(\w+), path: "([^"]+)", id: (\w+), need: [^}]+ \}/g)]
+  .map(([, method, path, id]) => ({ method: method.toUpperCase(), path, id }));
 const declared = Number(source.match(/ROUTES: \[Route; (\d+)\]/)[1]);
 assert.equal(table.length, declared, "this test can't read the whole route table");
+// Written out again, so that a wrong entry in the table fails.
+const takes = {
+  nothing: ["ROOT", "HEALTH"],
+  "any token": ["READY", "MCP"],
+  "the main token": ["TOKENS", "PUT_TOKEN", "DELETE_TOKEN", "BACKUP"],
+  enqueue: ["ENQUEUE", "BATCH"],
+  work: ["EVENTS", "CLAIM", "COMPLETE", "COMPLETE_MANY", "FAIL_JOB", "HEARTBEAT", "SAVE_STEP", "WAIT"],
+  read: ["EVENTS", "JOBS", "JOB", "QUEUES", "QUEUE", "SCHEDULES"],
+  manage: ["CANCEL", "RETRY", "RUN", "SETTLE", "CANCEL_KEY", "RUN_KEY", "SIGNAL", "PATCH_QUEUE", "PUT_SCHEDULE", "DELETE_SCHEDULE", "RUN_SCHEDULE"],
+  metrics: ["METRICS"],
+};
 
 const dir = await mkdtemp(join(tmpdir(), "systole-tokens-"));
 let s = await start(dir, main);
@@ -222,13 +233,17 @@ try {
   for (const route of table) {
     assert.ok(cases[route.id], `route ${route.id} has no case here: say what a token for another queue gets`);
     await cases[route.id]();
+    assert.ok(Object.values(takes).flat().includes(route.id), `say what ${route.id} takes`);
     const path = route.path.replace("{id}", missing).replace("{q}", "mine").replace("{name}", "none").replace("{key}", "k");
     const bare = token => call(token, route.method, path, route.method === "GET" || route.method === "DELETE" ? undefined : {});
-    if (route.need === "Public") continue;
+    if (takes.nothing.includes(route.id)) continue;
     for (const wrong of ["", "wrong", "systole_" + "0".repeat(64)]) assert.equal((await bare(wrong)).status, 401, route.id);
-    if (route.need === "Valid") continue;
+    if (takes["any token"].includes(route.id)) {
+      for (const right of everything) assert.notEqual((await bare(narrow[right])).status, 403, route.id);
+      continue;
+    }
     for (const right of everything) {
-      const allowed = right === route.right || (route.need === "Listen" && (right === "work" || right === "read"));
+      const allowed = takes[right].includes(route.id);
       if (allowed && route.id === "EVENTS") {
         const stream = await listen(narrow[right]);
         assert.equal(stream.status, 200);
@@ -253,7 +268,7 @@ try {
 
   // A job that waits for one of another queue doesn't say so.
   const both = (await ok(main, "POST", "/v1/jobs", { queue: "mine-2", after: { jobs: [ids.active, mine] } })).id;
-  assert.deepEqual((await ok(other, "GET", "/v1/jobs/" + both)).after, [{ id: mine, state: "ready" }]);
+  assert.deepEqual((await ok(other, "GET", "/v1/jobs/" + both)).after, [{ id: mine, state: "ready", waiting: true }]);
   assert.equal((await ok(main, "GET", "/v1/jobs/" + both)).after.length, 2);
 
   // Changes count with the next request, and streams close.

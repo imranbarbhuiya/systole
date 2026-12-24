@@ -49,8 +49,11 @@ struct Answer {
     results: Vec<Outcome>,
 }
 
+/// `{"ok":true}` or an error. Anything else is not our server's.
 #[derive(Deserialize)]
 struct Outcome {
+    #[serde(default)]
+    ok: bool,
     error: Option<Refusal>,
 }
 
@@ -63,19 +66,15 @@ impl Completer {
         (Completer { items }, send_all(transport, timeout, queue))
     }
 
-    /// Returns once the server has saved the result, or the lease has ended.
+    /// Returns once the server has answered, or a try got no answer and the lease has ended. The
+    /// server gets every result at least once, because it may keep a job for longer than we count on.
     pub(crate) async fn complete(&self, run: &Arc<Run>, result: Json) -> Result<(), Error> {
         let (reply, answer) = oneshot::channel();
         let item = Item { run: Arc::clone(run), result, unsure: false, alone: false, reply };
         if self.items.send(item).is_err() {
             return Err(Error::Stopped(StopReason::Shutdown));
         }
-        let answer = tokio::select! {
-            biased;
-            answer = answer => answer.unwrap_or(Err(Error::Stopped(StopReason::Shutdown))),
-            reason = run.until_gone() => Err(Error::Stopped(reason)),
-        };
-        match answer {
+        match answer.await.unwrap_or(Err(Error::Stopped(StopReason::Shutdown))) {
             Err(error) if error.lease_gone() => Err(run.lost().await),
             answer => answer,
         }
@@ -95,24 +94,23 @@ async fn send_all(transport: Arc<Transport>, timeout: Duration, mut items: mpsc:
         while let Ok(item) = items.try_recv() {
             queue.push_back(item);
         }
-        queue.retain(|item| item.run.gone().is_none());
         let mut batch = take(&mut queue);
-        if batch.is_empty() {
-            continue;
-        }
         match send(&transport, timeout, &batch).await {
             Ok(results) => {
                 failures = 0;
-                let mut results = results.into_iter();
-                for item in batch {
-                    let outcome = match results.next() {
-                        None => Err(odd("the server skipped a result")),
-                        Some(Outcome { error: None }) => Ok(()),
+                for (item, result) in batch.into_iter().zip(results) {
+                    let outcome = match result {
+                        Outcome { ok: true, error: None } => Ok(()),
                         // After a lost answer, a refusal within the lease means that the first request got through.
-                        Some(Outcome { error: Some(Refusal { code, .. }) }) if item.unsure && code == "lease_lost" => Ok(()),
-                        Some(Outcome { error: Some(Refusal { code, message }) }) => {
+                        Outcome { ok: false, error: Some(Refusal { code, .. }) }
+                            if item.unsure && code == "lease_lost" && item.run.gone().is_none() =>
+                        {
+                            Ok(())
+                        }
+                        Outcome { ok: false, error: Some(Refusal { code, message }) } => {
                             Err(Error::Api { code: Code::parse(&code), status: 200, message, request: request() })
                         }
+                        _ => Err(odd("a result is neither saved nor refused")),
                     };
                     let _ = item.reply.send(outcome);
                 }
@@ -120,19 +118,24 @@ async fn send_all(transport: Arc<Transport>, timeout: Duration, mut items: mpsc:
             Err(error) if error.worth_repeating(true) => {
                 for mut item in batch.into_iter().rev() {
                     item.unsure |= error.outcome_unknown();
-                    queue.push_front(item); // Fencing makes the repeat safe.
+                    match item.run.gone() {
+                        None => queue.push_front(item), // Fencing makes the repeat safe.
+                        Some(reason) => drop(item.reply.send(Err(Error::Stopped(reason)))),
+                    }
                 }
                 tokio::time::sleep(backoff(failures, Duration::from_millis(100), Duration::from_secs(2))).await;
                 failures += 1;
             }
             Err(error) if batch.len() == 1 => {
                 if let Some(item) = batch.pop() {
-                    let _ = item.reply.send(Err(error));
+                    let hides = item.unsure && !error.permanent();
+                    let _ = item.reply.send(Err(if hides { error.after_unknown() } else { error }));
                 }
             }
-            Err(_) => {
+            Err(error) => {
                 for mut item in batch.into_iter().rev() {
                     item.alone = true;
+                    item.unsure |= error.outcome_unknown();
                     queue.push_front(item);
                 }
             }
@@ -143,6 +146,9 @@ async fn send_all(transport: Arc<Transport>, timeout: Duration, mut items: mpsc:
 async fn send(transport: &Transport, timeout: Duration, batch: &[Item]) -> Result<Vec<Outcome>, Error> {
     let jobs = batch.iter().map(|item| Completion { id: &item.run.info.id, lease: &item.run.lease, result: &item.result }).collect();
     let answer: Answer = transport.once(&Call::post(PATH).body(&Batch { jobs })?, timeout).await?;
+    if answer.results.len() != batch.len() {
+        return Err(odd("the number of results is wrong"));
+    }
     Ok(answer.results)
 }
 

@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, RwLock, RwLockReadGuard, watch};
+use tokio::sync::{Notify, RwLock, RwLockReadGuard, oneshot, watch};
 use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::error::{Code, Error, JobError, StopReason, check_name, segment};
-use crate::model::{Claimed, Json};
-use crate::time::{backoff, millis};
+use crate::model::{Claimed, JobState, Json, State as Moved};
+use crate::time::{MAX_DELAY, MAX_TIME_MS, backoff, millis};
 use crate::transport::{Call, Transport};
 
 /// Leaves room for the longest prefix below within the server's 200 bytes.
@@ -186,6 +186,9 @@ impl Context {
     /// A crash after `work` and before the save repeats it, so make its effect safe to repeat. Give
     /// each step its own key. In a loop, add the index. A step that failed may be tried again.
     ///
+    /// Dropping the future stops `work`. Once `work` is done, its result is saved all the same, and
+    /// another call with the key returns it. In a task that outlives its handler, `work` stops too.
+    ///
     /// ```
     /// # use systole::{Context, JobResult};
     /// # async fn render(page: u32) -> Result<String, std::io::Error> { Ok(String::new()) }
@@ -204,7 +207,8 @@ impl Context {
     {
         check_key("step key", key)?;
         let run = &self.run;
-        let mut taken = {
+        let (mut taken, unsaved) = {
+            run.check_lease();
             let _going_on = run.go_on().await?;
             if let Some(reason) = self.stop_reason() {
                 return Err(Error::Stopped(reason).into());
@@ -216,15 +220,27 @@ impl Context {
                 return Ok(saved.parse_as(format!("the saved result of step {key:?}"))?);
             }
             state.running.push(key.to_owned());
-            TakenKey { run, key, done: false }
+            (TakenKey { run, key, done: false }, state.unsaved.get(key).cloned())
         };
-        let result = {
-            let value = work.await?;
-            Json::new(&value).map_err(|source| Error::decode(format!("the result of step {key:?}"), source))?
+        let result = match unsaved {
+            Some(result) => result,
+            None => {
+                let value = tokio::select! {
+                    biased;
+                    reason = run.left_behind() => return Err(Error::Stopped(reason).into()),
+                    value = work => value?,
+                };
+                let result = Json::new(&value).map_err(|source| Error::decode(format!("the result of step {key:?}"), source))?;
+                lock(&run.state).unsaved.insert(key.to_owned(), result.clone());
+                result
+            }
         };
-        let result = {
-            let _going_on = run.go_on().await?;
-            run.save(key, &result).await?
+        let result = match run.save_result(key, result).await {
+            Err(error) if error.permanent() => {
+                lock(&run.state).unsaved.remove(key); // Other work may have a result that fits.
+                return Err(error.into());
+            }
+            saved => saved?,
         };
         taken.done = true;
         Ok(result.parse_as(format!("the result of step {key:?}"))?)
@@ -319,13 +335,15 @@ pub(crate) struct Run {
     lease_ends: Mutex<Instant>,
     /// Requests that need the job hold it to read. Parking and finishing hold it to write, so that
     /// they come after everything else.
-    gate: RwLock<()>,
+    gate: Arc<RwLock<()>>,
     /// The handler has returned, and its outcome is on the way.
     settled: AtomicBool,
     /// The job's last request is out. A refused heartbeat may then only mean that it got through.
     last_request: AtomicBool,
     /// Why the server says that the lease is gone, while the last request is out.
     refused: Mutex<Option<StopReason>>,
+    /// A request that was given up without an answer.
+    unanswered: Mutex<Option<Error>>,
     /// Tells the handler to stop. The lease may still be ours, when the worker is shutting down.
     stop: watch::Sender<Option<StopReason>>,
     /// Set when the lease is gone.
@@ -340,6 +358,8 @@ pub(crate) struct Run {
 #[derive(Default)]
 struct State {
     steps: HashMap<String, Json>,
+    /// Results of steps whose work is done, until the server has them.
+    unsaved: HashMap<String, Json>,
     signals: HashMap<String, Json>,
     used: HashSet<String>,
     running: Vec<String>,
@@ -407,10 +427,11 @@ impl Run {
             state: Mutex::new(state),
             // Counted from before the request, so that we never think we hold a lease that has ended.
             lease_ends: Mutex::new(asked_at + lease_for),
-            gate: RwLock::new(()),
+            gate: Arc::default(),
             settled: AtomicBool::new(false),
             last_request: AtomicBool::new(false),
             refused: Mutex::new(None),
+            unanswered: Mutex::new(None),
             stop: watch::Sender::new(None),
             gone: watch::Sender::new(None),
             handler_over: watch::Sender::new(false),
@@ -439,6 +460,19 @@ impl Run {
         self.gone().or_else(|| self.settled.load(Ordering::Acquire).then_some(StopReason::Finished))
     }
 
+    /// Notices that the lease has run out, also when a blocked thread kept `keep_alive` from it.
+    fn check_lease(&self) {
+        if Instant::now() >= *lock(&self.lease_ends) {
+            self.end(StopReason::LeaseLost);
+        }
+    }
+
+    /// Resolves in a task that its handler left behind.
+    async fn left_behind(&self) -> StopReason {
+        let _ = self.handler_over.subscribe().wait_for(|over| *over).await;
+        self.gone().unwrap_or(StopReason::Finished)
+    }
+
     /// The error for a job that is not ours. One that is parked waits here for the worker to drop
     /// the handler, so a handler never sees that. A task that outlives its handler does.
     async fn stopped(&self, reason: StopReason) -> Error {
@@ -459,7 +493,13 @@ impl Run {
         let saved = lock(&self.state).steps.get(key).cloned();
         let saved = match saved {
             Some(saved) => saved,
-            None => self.save(key, &json(&self.server_now().saturating_add(millis(duration)))?).await?,
+            None => {
+                let deadline = self.server_now().saturating_add(millis(duration));
+                if duration > MAX_DELAY || deadline > MAX_TIME_MS {
+                    return Err(Error::InvalidInput(format!("a wait must be at most ten years and end before 2200, not {duration:?}")));
+                }
+                self.save(key, &json(&deadline)?).await?
+            }
         };
         saved.parse_as(format!("the time in step {key:?}"))
     }
@@ -483,8 +523,64 @@ impl Run {
             Err(error) if error.lease_gone() => return Err(self.lost().await),
             answer => answer?,
         };
-        lock(&self.state).steps.insert(key.to_owned(), result.clone());
+        let mut state = lock(&self.state);
+        state.unsaved.remove(key);
+        state.steps.insert(key.to_owned(), result.clone());
         Ok(result)
+    }
+
+    /// Saves the result of a step whose work is done, even if this future is dropped.
+    async fn save_result(self: &Arc<Self>, key: &str, result: Json) -> Result<Json, Error> {
+        let (run, owned) = (Arc::clone(self), key.to_owned());
+        // Taken before anything else can run, so that the job neither parks nor finishes before the save.
+        let gate = Arc::clone(&self.gate).try_read_owned();
+        let saving = async move {
+            let _gate = match gate {
+                Ok(gate) => gate,
+                Err(_) => Arc::clone(&run.gate).read_owned().await,
+            };
+            match run.closed() {
+                None => run.save(&owned, &result).await,
+                Some(reason) => Err(Error::Stopped(reason)),
+            }
+        };
+        match self.see_through(format!("PUT /v1/jobs/{}/steps/{key}", self.info.id), saving).await {
+            Err(Error::Stopped(reason)) => Err(self.stopped(reason).await),
+            saved => saved,
+        }
+    }
+
+    /// Runs a request to its end in a task of its own, even if this future is dropped. Once nobody
+    /// waits for it any more, it can hold up the job for one more lease, and then the lease is given up.
+    async fn see_through<T: Send + 'static>(
+        self: &Arc<Self>,
+        name: String,
+        request: impl Future<Output = Result<T, Error>> + Send + 'static,
+    ) -> Result<T, Error> {
+        let run = Arc::clone(self);
+        let (waiting, dropped) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let too_long = async {
+                tokio::select! {
+                    _ = dropped => {}
+                    _ = run.left_behind() => {}
+                }
+                sleep(run.lease_for).await;
+            };
+            tokio::select! {
+                outcome = request => outcome,
+                () = too_long => {
+                    let source = "nobody waits for it any more, so it was given up".into();
+                    *lock(&run.unanswered) = Some(Error::Network { sent: true, request: name, source });
+                    run.end(StopReason::LeaseLost);
+                    Err(Error::Stopped(StopReason::LeaseLost))
+                }
+            }
+        });
+        // An error means that the runtime is going away, and the handler with it.
+        let outcome = task.await.unwrap_or(Err(Error::Stopped(StopReason::Shutdown)));
+        drop(waiting);
+        outcome
     }
 
     /// Returns why the job could not be parked. When it is parked, the worker drops the handler here,
@@ -492,34 +588,29 @@ impl Run {
     async fn park(self: &Arc<Self>, signal: Option<&str>, deadline: i64) -> Error {
         let run = Arc::clone(self);
         let signal = signal.map(str::to_owned);
-        // In a task of its own: once the request is out, dropping this future must not hide that the
-        // job is parked.
-        let parking = tokio::spawn(async move {
+        // Once the request is out, dropping this future must not hide that the job is parked.
+        let parking = async move {
             let _gate = run.gate.write().await;
             if let Some(reason) = run.closed() {
-                return Error::Stopped(reason);
+                return Err(Error::Stopped(reason));
             }
-            if let Err(error) = lock(&run.state).may_park() {
-                return error;
-            }
+            lock(&run.state).may_park()?;
             run.last_request.store(true, Ordering::Release);
             let left = deadline.saturating_sub(run.server_now()).max(1);
             match run.wait(signal.as_deref(), left).await {
                 Ok(()) => {
                     run.end(StopReason::Parked);
-                    Error::Stopped(StopReason::Parked)
+                    Ok(StopReason::Parked)
                 }
                 Err(error) => {
                     run.last_request.store(false, Ordering::Release);
-                    error
+                    Err(error)
                 }
             }
-        });
-        match parking.await {
-            Ok(Error::Stopped(reason)) => self.stopped(reason).await,
-            Ok(error) => error,
-            // The runtime is going away, and the handler with it.
-            Err(_) => Error::Stopped(StopReason::Shutdown),
+        };
+        match self.see_through(format!("POST /v1/jobs/{}/wait", self.info.id), parking).await {
+            Ok(reason) | Err(Error::Stopped(reason)) => self.stopped(reason).await,
+            Err(error) => error,
         }
     }
 
@@ -530,8 +621,17 @@ impl Run {
         *self.gone.borrow()
     }
 
-    pub(crate) async fn until_gone(&self) -> StopReason {
+    async fn until_gone(&self) -> StopReason {
         first(&self.gone).await
+    }
+
+    /// Whether only our own clock says that the lease is over. The server may still hold it for us.
+    pub(crate) fn may_still_count(&self) -> bool {
+        self.gone() == Some(StopReason::LeaseLost) && lock(&self.refused).is_none()
+    }
+
+    pub(crate) fn take_unanswered(&self) -> Option<Error> {
+        lock(&self.unanswered).take()
     }
 
     pub(crate) fn stop_changes(&self) -> watch::Receiver<Option<StopReason>> {
@@ -605,7 +705,11 @@ impl Run {
     async fn last_call(&self, action: &str, body: &impl Serialize) -> Result<(), Error> {
         let path = format!("/v1/jobs/{}/{action}", segment("job id", &self.info.id)?);
         let call = Call::post(path).body(body)?.repeatable(true);
-        match self.while_ours::<serde::de::IgnoredAny>(&call).await {
+        match self.while_ours::<Moved>(&call).await {
+            (Ok(Moved { state: JobState::Active }), _) => {
+                let message = "the job is still active".into();
+                Err(Error::UnexpectedResponse { status: 200, message, request: call.name() })
+            }
             // After a lost answer, a refusal within the lease means that the first request got through.
             (Err(error), true) if error.code() == Some(&Code::LeaseLost) => Ok(()),
             (Err(error), _) if error.lease_gone() => Err(self.lost().await),
@@ -635,6 +739,7 @@ impl Run {
         };
         match answer {
             Err(Error::Stopped(reason)) => (Err(self.stopped(reason).await), unsure),
+            Err(error) if unsure && !error.lease_gone() && !error.permanent() => (Err(error.after_unknown()), unsure),
             answer => (answer, unsure),
         }
     }
@@ -651,18 +756,21 @@ impl Run {
 
     /// Keeps the lease until the run is over.
     pub(crate) async fn keep_alive(self: Arc<Self>) {
-        let mut wait = self.lease_for / 3;
+        // Counted from when the claim was sent, so that a slow answer to it leads to a heartbeat at once.
+        let mut next = *lock(&self.lease_ends) - self.lease_for * 2 / 3;
         loop {
             let ends = *lock(&self.lease_ends);
             tokio::select! {
                 _ = self.until_gone() => return,
                 () = self.check_now.notified() => {}
-                () = sleep_until(ends.min(Instant::now() + wait)) => {}
+                () = sleep_until(ends.min(next)) => {}
             }
-            if Instant::now() >= *lock(&self.lease_ends) {
-                return self.end(StopReason::LeaseLost);
+            self.check_lease();
+            if self.gone().is_some() {
+                return;
             }
-            wait = if self.heartbeat(None).await.is_ok() { self.lease_for / 3 } else { self.lease_for / 10 };
+            let wait = if self.heartbeat(None).await.is_ok() { self.lease_for / 3 } else { self.lease_for / 10 };
+            next = Instant::now() + wait;
         }
     }
 

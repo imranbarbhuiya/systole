@@ -3,6 +3,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, de::Error as _};
 
+/// The server's limit for delays and waits: ten years.
+pub(crate) const MAX_DELAY: Duration = Duration::from_millis(315_360_000_000);
+/// The server's clock stops at the year 2200, and nothing may end later.
+pub(crate) const MAX_TIME_MS: i64 = 7_258_118_400_000;
+
 /// Whole milliseconds, rounded up, so that no wait is shorter than asked.
 pub(crate) fn millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(i64::MAX)

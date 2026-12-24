@@ -9,6 +9,8 @@ use crate::transport::Transport;
 
 /// The server sends a comment every 15 s.
 const IDLE: Duration = Duration::from_secs(45);
+/// The server's events are far shorter.
+const MAX_LINE: usize = 64 * 1024;
 /// The server takes about 8 KB.
 const MAX_PATH: usize = 7_000;
 
@@ -55,11 +57,14 @@ async fn follow(
     on_hint(Hint::Look); // Events may have passed while there was no stream.
     let mut parser = Parser::default();
     while let Some(chunk) = timeout(IDLE, stream.chunk()).await.map_err(|_| quiet())?.map_err(|error| lost(error.without_url().into()))? {
-        parser.push(&chunk, |event, data| {
+        let fits = parser.push(&chunk, |event, data| {
             if let Some(hint) = read(event, data, queues) {
                 on_hint(hint);
             }
         });
+        if !fits {
+            return Err(lost("the event stream sent a line that is too long".into()));
+        }
     }
     Ok(())
 }
@@ -104,15 +109,19 @@ struct Parser {
 }
 
 impl Parser {
-    fn push(&mut self, chunk: &[u8], mut on_event: impl FnMut(&[u8], &[u8])) {
+    /// `false` once a line is too long. The rest of the stream is then of no use.
+    #[must_use]
+    fn push(&mut self, chunk: &[u8], mut on_event: impl FnMut(&[u8], &[u8])) -> bool {
         for &byte in chunk {
             let after_return = std::mem::replace(&mut self.after_return, byte == b'\r');
             match byte {
                 b'\n' if after_return => {}
                 b'\n' | b'\r' => self.end_line(&mut on_event),
+                _ if self.line.len() == MAX_LINE => return false,
                 _ => self.line.push(byte),
             }
         }
+        true
     }
 
     fn end_line(&mut self, on_event: &mut impl FnMut(&[u8], &[u8])) {
@@ -152,13 +161,22 @@ mod tests {
             let mut parser = Parser::default();
             let (mut events, mut hints) = (0, Vec::new());
             for chunk in stream.chunks(size) {
-                parser.push(chunk, |event, data| {
+                assert!(parser.push(chunk, |event, data| {
                     events += 1;
                     hints.extend(read(event, data, &queues));
-                });
+                }));
             }
             assert_eq!((events, hints), (5, vec![Hint::Look, Hint::Cancelled("1".into()), Hint::Look]), "chunks of {size}");
         }
+    }
+
+    #[test]
+    fn a_line_without_an_end_stops_the_stream() {
+        let mut parser = Parser::default();
+        let chunk = [b' '; 16 * 1024];
+        assert!((0..4).all(|_| parser.push(&chunk, |_, _| {})));
+        assert!(!parser.push(&chunk, |_, _| {}));
+        assert_eq!(parser.line.len(), MAX_LINE);
     }
 
     #[test]

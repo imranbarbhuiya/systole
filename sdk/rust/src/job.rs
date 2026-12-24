@@ -153,8 +153,9 @@ impl NewJob {
     }
 
     /// Refuses a second job with this key until the first one finishes, or for
-    /// [`unique_for`](NewJob::unique_for). It also makes the enqueue safe to repeat after a network
-    /// failure, which the client then does.
+    /// [`unique_for`](NewJob::unique_for). The client then repeats the enqueue after a network
+    /// failure. If the first job has already finished by then, the repeat adds a second one, unless
+    /// `unique_for` covers the retries.
     ///
     /// ```
     /// let job = systole::NewJob::new("mail").unique_key("welcome:42");

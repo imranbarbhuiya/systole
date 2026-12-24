@@ -18,15 +18,15 @@ use crate::error::{Error, JobError, JobResult, MAX_NAME, Retry, StopReason, chec
 use crate::events::{Hint, listen};
 use crate::model::{Claimed, Jobs, Json};
 use crate::run::{Context, JobInfo, Run, lock};
-use crate::time::{backoff, millis, random};
+use crate::time::{MAX_DELAY, backoff, millis, random};
 use crate::transport::{Call, Transport};
 
 /// How many jobs one claim may ask for.
 const MAX_CLAIM: usize = 100;
 /// How many queues one claim may name.
 const MAX_QUEUES: usize = 100;
-/// The server's limit for one body, less some room for the rest of it.
-const MAX_RESULT_BYTES: usize = 1024 * 1024 - 1024;
+/// The server's limit for one result. A batch of them may be larger.
+const MAX_RESULT_BYTES: usize = 1024 * 1024;
 /// How long a dropped handler may take to get out of the way.
 const DROP_TIME: Duration = Duration::from_secs(1);
 
@@ -350,6 +350,11 @@ impl WorkerBuilder {
         if settings.poll_interval.is_zero() {
             return invalid("the poll interval must not be zero".into());
         }
+        let times =
+            [("poll interval", settings.poll_interval), ("shutdown timeout", settings.shutdown_timeout), ("stop grace", stop_grace)];
+        if let Some((name, time)) = times.into_iter().find(|(_, time)| *time > MAX_DELAY) {
+            return invalid(format!("the {name} must be at most ten years, not {time:?}"));
+        }
         let shared = Shared { transport: client.transport, handlers, stop_grace, on_error, wake: Notify::new(), live: Mutex::default() };
         Ok(Worker { shared: Arc::new(shared), settings })
     }
@@ -414,8 +419,9 @@ impl Worker {
         &self.settings.name
     }
 
-    /// Claims and runs jobs until the future is dropped, which drops the running handlers too. Their
-    /// jobs run again when their leases end. [`run_until`](Worker::run_until) ends well.
+    /// Claims and runs jobs until the future is dropped, which drops the running handlers too, and
+    /// the results that the server doesn't have yet. All those jobs run again when their leases end.
+    /// To stop without that, use [`run_until`](Worker::run_until).
     ///
     /// ```no_run
     /// # async fn f(worker: systole::Worker) {
@@ -429,7 +435,8 @@ impl Worker {
     /// Claims and runs jobs until `shutdown` resolves. Then it claims nothing more and lets the
     /// running jobs finish. After the [`shutdown_timeout`](WorkerBuilder::shutdown_timeout) it asks
     /// them to stop through [`Context::cancelled`], drops those that don't, and gives their jobs back
-    /// without using up an attempt.
+    /// without using up an attempt. Wait for it to return: dropping it early loses results, as with
+    /// [`run`](Worker::run).
     ///
     /// ```no_run
     /// # async fn f(worker: systole::Worker) {
@@ -447,6 +454,7 @@ impl Worker {
         let mut runs = JoinSet::new();
         let mut phase = Phase::Working;
         let mut claiming = None;
+        let mut claim_started = false;
         let mut may_have_work = true;
         let mut next_poll = Instant::now();
         let mut failures = 0;
@@ -461,6 +469,7 @@ impl Worker {
                 may_have_work = false;
                 next_poll = Instant::now() + settings.poll_interval;
                 claiming = Some(Box::pin(claim(&shared.transport, &settings, free.min(MAX_CLAIM))));
+                claim_started = false;
             }
             if !working && claiming.is_none() && runs.is_empty() {
                 return;
@@ -470,11 +479,15 @@ impl Worker {
                 Phase::Finishing { until } | Phase::Stopping { until } => Some(until),
             };
             tokio::select! {
+                biased;
                 _ = &mut shutdown, if working => {
                     events.take();
+                    if !claim_started {
+                        claiming = None; // Nothing was sent yet, and now nothing will be.
+                    }
                     phase = Phase::Finishing { until: Instant::now() + settings.shutdown_timeout };
                 }
-                claimed = until_ready(&mut claiming) => {
+                claimed = async { claim_started = true; until_ready(&mut claiming).await } => {
                     claiming = None;
                     match claimed {
                         Ok(Claim { jobs, asked_at, limit }) => {
@@ -594,12 +607,19 @@ impl Shared {
                 let ending = self.handle(&run, payload).await;
                 run.handler_is_over();
                 match run.settle().await {
+                    // The work is done, so the server decides whether it still counts.
+                    Some(_) if matches!(ending, Ending::Returned(Ok(_))) && run.may_still_count() => {
+                        self.finish(&run, ending, &completer).await
+                    }
                     Some(reason) => Err(Error::Stopped(reason)), // Whatever the handler made of it.
                     None => self.finish(&run, ending, &completer).await,
                 }
             }
             None => run.put_back().await,
         };
+        if let Some(error) = run.take_unanswered() {
+            return self.report(Some(&run), WorkerErrorKind::Server(error));
+        }
         match outcome {
             Ok(()) | Err(Error::Stopped(StopReason::Parked | StopReason::Cancelled | StopReason::Shutdown)) => {}
             Err(Error::Stopped(_)) => self.report(Some(&run), WorkerErrorKind::LeaseLost),
@@ -647,7 +667,7 @@ impl Shared {
                 Err(error) if error.permanent() => JobError::fatal(format!("the result can't be saved: {error}")),
                 outcome => return outcome,
             },
-            Ending::Returned(Err(_)) if run.told_of_shutdown() => return run.put_back().await,
+            Ending::Returned(Err(error)) if run.told_of_shutdown() && error.retry != Retry::Never => return run.put_back().await,
             Ending::Returned(Err(error)) => error,
             Ending::Dropped => return run.put_back().await,
             Ending::Stuck => {
@@ -656,9 +676,14 @@ impl Shared {
                 return Ok(());
             }
         };
-        let text = error.describe();
+        let mut text = error.describe();
         let (retry, retry_in) = match error.retry {
             Retry::Backoff => (true, None),
+            // The server would refuse the whole call, and with it the reason.
+            Retry::In(delay) if delay > MAX_DELAY => {
+                text.push_str(&format!(" (not tried again: a retry delay must be at most ten years, not {delay:?})"));
+                (false, None)
+            }
             Retry::In(delay) => (true, Some(delay)),
             Retry::Never => (false, None),
         };

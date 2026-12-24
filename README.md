@@ -53,7 +53,7 @@ new Worker(systole, {
 }).start();
 ```
 
-If your data is in Postgres, the client's [outbox](sdk/typescript/README.md#postgres-outbox) adds a job only if your transaction commits.
+If your data is in Postgres, the client's [outbox](sdk/typescript/README.md#postgres-outbox) adds a job only if your transaction commits (from 0.3.0, not released yet).
 
 With the [Rust client](sdk/rust/README.md), `cargo add systole`: the same client, worker and workflows for Tokio, with your own `serde` types.
 

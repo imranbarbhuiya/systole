@@ -257,6 +257,8 @@ The token comes only from `SYSTOLE_TOKEN`, never a flag, because process lists s
 
 - State machine: every arrow above, and every refused arrow.
 - Model test: random ops against a simple in-memory model, schedules and clocks that go back included, with every job, counter, unique key, schedule and event compared after each group.
-- Power cut at every disk write (`std.sim.sim_fs_cut_sweep`): after reopening, the file holds every confirmed group whole, and at most the next one, compared row by row. It covers every op, ticks, retention and a checkpoint, with the server's own settings. `PRAGMA integrity_check` is `ok`.
+- Power cut at every disk write (`std.sim.sim_fs_cut_sweep`): after reopening, the file holds every confirmed group whole, and at most the next one, compared row by row. It covers every op, ticks, retention, a checkpoint, and separate sweeps for the upgrade from migration 1 and the first grouped enqueue, with the server's own settings. `PRAGMA integrity_check` is `ok`.
 - `kill -9` of the real server under load: every `201` is still there.
 - Two workers, one job: only one current lease.
+- Run `node apps/systole/tests/upgrade.mjs ./systole /path/to/v0.1.0/systole` with the released binary. All seven job states, a lease and a schedule must survive, and the old server must refuse the upgraded file.
+- Run `node apps/systole/tests/groups-load.mjs ./systole 100000` to compare claims, cap changes and group lookups with and without a full group's backlog.

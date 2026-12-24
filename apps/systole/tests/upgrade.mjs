@@ -56,7 +56,7 @@ try {
   assert.deepEqual((await get("jobs/" + JSON.parse(next.body).id)).after.map(a => a.state), ["completed", "active"]);
   assert.equal((await get("jobs/" + then.id)).state, "blocked");
   await act(4, "fail", { error: "?", hold: true });
-  await act(4, "complete", { result: "still leased" });
+  await post(`jobs/${claimed[4].id}/settle`, { result: "checked by hand" });
   assert.equal((await post("claim", { queues: ["next"] })).jobs[0].after.length, 2);
   await api("PUT", "queues/upgrade", { max_active_per_group: 1 });
   await post("jobs/batch", { jobs: [{ queue, group: "x" }, { queue, group: "x" }] });

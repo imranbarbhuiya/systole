@@ -52,7 +52,8 @@ const systole = new Systole({ jobs });
 | `jobs.run(id)` | Start a delayed job now, or one that waits for its next retry |
 | `jobs.settle(id, result?)` | Complete a held job by hand |
 | `jobs.getByKey`, `.runByKey`, `.cancelByKey` | The same for the job that has a `uniqueKey` now: `(queue, uniqueKey)` |
-| `queues.list`, `.get`, `.update` | Pause, cap, rate limit or push |
+| `jobs.redact(id)` | Remove a finished job's private data |
+| `queues.list`, `.get`, `.update` | Pause, cap, rate limit, push, or how long jobs are kept |
 | `schedules.list`, `.put`, `.delete`, `.run` | Cron or fixed interval |
 
 Failed calls throw a `SystoleError`. Its `code` is the server's (`not_found`, `conflict`, ...), or `network` when no answer came.
@@ -94,6 +95,17 @@ const { jobs, then } = await systole.enqueueManyThen(pages, { queue: "books", na
 ```
 
 The job is `blocked` until all of them have completed. If one fails or is cancelled, it stays blocked, because a retry can still complete that one. With `when: "finished"` it runs however they ended, and its handler sees that in `ctx.after`. `after` doesn't work together with a delay, or in a schedule. `enqueueManyThen` is only repeated after a lost answer if every job and the last one have a `uniqueKey`.
+
+### Remove private data
+
+```ts
+await systole.jobs.redact(id);
+await systole.queues.update("mail", { redactAfterMs: 0, keepDoneMs: 86_400_000, keepFailedMs: 7 * 86_400_000 });
+```
+
+Redacting removes the payload, result, errors, steps and signals of a finished job for good. The job stays in lists and counts, with `redacted: true`, and can't be retried. With `redactAfterMs` a queue does it by itself, that long after a job finished. With `0` it happens at once, so whoever reads the result of such a job gets `null`. Return nothing from its handler, or save the result somewhere else.
+
+`keepDoneMs` and `keepFailedMs` say when the queue deletes its jobs. `null` turns any of the three off again.
 
 ## Worker
 
@@ -150,13 +162,47 @@ order: async (payload, ctx) => {
 - A wait that timed out stays timed out, even if the signal comes later.
 - Parking throws an internal signal through your handler. If you catch errors around it, let that one pass: `if (isParkSignal(error)) throw error`. If you don't, the job is still parked. What the handler does or returns after that is ignored and reported to `onError`.
 
+## Tracing
+
+With [OpenTelemetry](https://opentelemetry.io), one trace shows the request that added a job and every attempt that ran it. Needs server 0.3, since older ones refuse a job with a `traceparent`.
+
+```sh
+npm install @opentelemetry/api
+```
+
+```ts
+import { Systole } from "systole";
+import { openTelemetry } from "systole/otel";
+
+const systole = new Systole({ tracing: openTelemetry() });
+```
+
+Its workers and its outbox are traced too. It uses the tracer provider that your app has registered, or the one you pass as `openTelemetry({ tracerProvider })`. Without this option, nothing of OpenTelemetry is loaded.
+
+| Span | Kind | Around |
+|---|---|---|
+| `send {queue}` | producer | One `enqueue` |
+| `create {queue}` | producer | Each job of an `enqueueMany` or `enqueueManyThen`, or one `outbox.add` |
+| `send {queue}` | client | The request of such a batch. It links to its jobs |
+| `process {queue}` | consumer | One attempt, as a child of the span that added the job |
+| `step {key}` | internal | A step that really runs, not one that was saved |
+
+In a handler, the attempt is the active span, so your own spans go under it. Its `systole.job.outcome` says how it ended. `failed` is the only one that is an error, and it has the exception. The others are `completed`, `sleeping`, `waiting`, `held`, `cancelled`, `released` when a worker that stops gave the job back, and `lease_lost`. A workflow that wakes up is a new span in the same trace.
+
+- **What is in a span:** the queue, the job's id and name, the attempt, the worker, step keys and the text of errors. Never payloads, results, groups or unique keys. So keep private data out of names and error messages.
+- **Your own `traceparent`** in the options of a job wins. That job gets no producer span. A handler reads it as `ctx.traceparent`, also without `tracing`.
+- **`tracestate` is dropped**, because the server doesn't store it. Baggage isn't sent either.
+- **Sampling** follows the span that added the job, with the usual parent-based sampler.
+- **A tracer that throws** never fails or repeats a job. The error goes to OpenTelemetry's `diag` logger.
+- **Names may still change.** They follow the [messaging conventions](https://opentelemetry.io/docs/specs/semconv/messaging/messaging-spans/) of version 1.46, which aren't stable yet.
+
 ## Push queues
 
 ```ts
 const job = await verifyWebhook({ secret, headers: request.headers, body: await request.text() });
 ```
 
-Throws unless your server signed the request within the last five minutes. Use the raw body.
+Throws unless your server signed the request within the last five minutes. Use the raw body. `job.traceparent` comes from a header that the signature doesn't cover, so use it for tracing only.
 
 ## Postgres outbox
 
@@ -183,7 +229,7 @@ process.once("SIGTERM", () => relay.stop());
 
 `add` takes the options of `enqueue`, typed the same way. A job over one of Systole's limits throws there, so your transaction fails and not the relay. Only Systole itself notices a payload nested more than 128 deep or a broken emoji (half of a surrogate pair), or an `after` that names a job it doesn't have: that job [stays in the table](#running-the-relay). If the transaction rolls back, there is no job.
 
-`onLost`, `onDuplicate` and `after` work too. `after` takes ids of jobs that Systole already has. A job that is still in the outbox has no id, so one outbox job can't wait for another, and there is no `enqueueManyThen`. For that, let the job from the outbox add the others from its handler.
+`onLost`, `onDuplicate`, `traceparent` and `after` work too. `after` takes ids of jobs that Systole already has. A job that is still in the outbox has no id, so one outbox job can't wait for another, and there is no `enqueueManyThen`. For that, let the job from the outbox add the others from its handler.
 
 ### The table
 
@@ -252,7 +298,7 @@ What it doesn't promise:
 - **If something in between turns one job away**, such as a firewall that answers 403, that job waits a minute and the rest go on. `onError` gets it as a `row` with `refused: false`.
 - **A transaction that stays open for hours** on the same database keeps Postgres from cleaning up sent rows, and the relay's queries slow down until it ends.
 
-**A job Systole refuses** (invalid, or above 1 MiB) stays in the table with its `error`, and `ready_at` set to null. The rest go on. `onError(error, row)` gets it too, with `row.refused` set. Look at them, then try again or delete them:
+**A job Systole refuses** (invalid, or with a payload above 1 MiB) stays in the table with its `error`, and `ready_at` set to null. The rest go on. `onError(error, row)` gets it too, with `row.refused` set. Look at them, then try again or delete them:
 
 ```sql
 SELECT id, error, job FROM systole_outbox WHERE ready_at IS NULL;
@@ -282,7 +328,7 @@ The outbox tests need a Postgres database and the server program. They skip with
 SYSTOLE_TEST_POSTGRES=postgres://postgres:postgres@127.0.0.1:5432/outbox_test SYSTOLE_TEST_SERVER=../../systole npm test
 ```
 
-[test/outcomes.test.ts](test/outcomes.test.ts) needs only the program. With `SYSTOLE_TEST_OLD_SERVERS`, paths of older ones with commas between, it also runs against those.
+[test/outcomes.test.ts](test/outcomes.test.ts) and [test/otel.test.ts](test/otel.test.ts) need only the program. With `SYSTOLE_TEST_OLD_SERVERS`, paths of older ones with commas between, the first also runs against those.
 
 With the first two variables, `node test/outbox-load.ts` measures how fast one relay empties 50,000 waiting rows.
 

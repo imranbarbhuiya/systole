@@ -88,6 +88,9 @@ export class JobError extends Error {
   }
 }
 
+/** A payload that its validator refused. The message may quote it, so it stays out of traces. */
+export class InvalidPayloadError extends JobError {}
+
 /**
  * Throw this from a handler when you can't tell whether its work happened. The job is then `held`
  * until a person settles, retries or cancels it. If the server can't be reached until the lease is

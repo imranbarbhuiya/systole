@@ -5,7 +5,7 @@
     "noEmit": true,
     "skipLibCheck": true,
     "rootDir": ".",
-    "paths": { "systole": ["./src/index.ts"], "systole/outbox": ["./src/outbox.ts"] }
+    "paths": { "systole": ["./src/index.ts"], "systole/outbox": ["./src/outbox.ts"], "systole/otel": ["./src/otel.ts"] }
   },
   "include": ["src", "test", "examples"]
 }

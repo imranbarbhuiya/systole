@@ -1,4 +1,4 @@
-import { JobError } from "./errors.ts";
+import { InvalidPayloadError } from "./errors.ts";
 import type { Json, Jsonify } from "./json.ts";
 
 export interface StandardIssue {
@@ -60,5 +60,5 @@ export async function validate<Output>(what: string, schema: StandardSchema<unkn
     const path = (issue.path ?? []).map((part) => String(typeof part === "object" ? part.key : part)).join(".");
     return path === "" ? issue.message : `${path}: ${issue.message}`;
   });
-  throw new JobError(`${what} is not valid: ${issues.join("; ")}`, { retry: false });
+  throw new InvalidPayloadError(`${what} is not valid: ${issues.join("; ")}`, { retry: false });
 }

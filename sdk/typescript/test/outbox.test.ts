@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test, type TestContext } from "node:test";
+import { SpanKind } from "@opentelemetry/api";
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { sql as drizzleSql } from "drizzle-orm";
 import { CompiledQuery, Kysely, PostgresDialect } from "kysely";
 import { Pool } from "pg";
 import postgres from "postgres";
 import { Systole, SystoleError, defineJobs, payload, type StandardSchema } from "../src/index.ts";
+import { openTelemetry } from "../src/otel.ts";
 import { Outbox, outboxTable, type OutboxJob, type RunSql } from "../src/outbox.ts";
 import { newQueue, until } from "./harness.ts";
 import { database, empty, jobsIn, namesIn, newOutbox, onPool, pool, real, relay, rows, shared } from "./outbox-harness.ts";
@@ -20,6 +23,10 @@ test("only plain table names are accepted", () => {
   for (const table of ["", "a b", "a;b", "a.b.c", "A", 'a"b', "x".repeat(51)]) assert.throws(() => outboxTable(table), TypeError, table);
   assert.match(outboxTable("app.outbox"), /CREATE TABLE "app"\."outbox" .*CREATE INDEX "outbox_waiting" ON "app"\."outbox" /s);
 });
+
+const TRACE = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+/** With its quotes 1 MiB, as much as Systole takes. */
+const LARGEST = "x".repeat(1024 * 1024 - 2);
 
 const refused: [string, object][] = [
   ["a long queue name", { queue: "q".repeat(201) }],
@@ -45,7 +52,8 @@ const refused: [string, object][] = [
   ["a wait for something else than an id", { after: { jobs: ["order-1"] } }],
   ["an unknown when", { after: { jobs: ["1"], when: "started" } }],
   ["a wait and a delay", { after: { jobs: ["1"] }, delayMs: 1 }],
-  ["a large payload", { payload: "x".repeat(1024 * 1024) }],
+  ["a malformed traceparent", { traceparent: "00-1-2-3" }],
+  ["a large payload", { payload: `${LARGEST}x` }],
 ];
 
 test("add refuses a bad job before it runs any SQL", async () => {
@@ -210,7 +218,7 @@ test("a job arrives with every option it was added with", real, async (t) => {
     queue, group: "customer-42", name: "welcome", payload: [1.5, null], priority: 7, runAt: new Date(runAt), maxAttempts: 2,
     backoff: { kind: "fixed", baseMs: 5, maxMs: 9 }, uniqueKey: "ada", uniqueForMs: 60_000,
   });
-  await outbox.add(onPool, { queue });
+  await outbox.add(onPool, { queue, traceparent: TRACE, payload: LARGEST });
   const { problems } = relay(t, outbox);
   await until("the relay is done with both", async () => (await rows(table)).every((row) => row.ready_at === null));
   assert.deepEqual(problems, []);
@@ -222,7 +230,29 @@ test("a job arrives with every option it was added with", real, async (t) => {
     ["customer-42", "welcome", 7, runAt, 2, { kind: "fixed", baseMs: 5, maxMs: 9 }, "ada"],
   );
   assert.deepEqual([second.name, second.group, second.priority, second.maxAttempts], ["", null, 0, 5]);
+  assert.deepEqual([first.traceparent, second.traceparent], [null, TRACE]);
+  assert.equal((await client.jobs.get(second.id))?.payload, LARGEST);
   assert.match(second.uniqueKey ?? "", /^outbox:[0-9a-f-]{36}$/);
+});
+
+test("a job from the outbox keeps the trace of whoever added it", real, async (t) => {
+  const exporter = new InMemorySpanExporter();
+  const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+  const client = new Systole({ url: shared.url, token: "", tracing: openTelemetry({ tracerProvider: provider }) });
+  const { outbox } = await newOutbox(t, client);
+  const queue = newQueue();
+  await outbox.add(onPool, { queue, name: "traced" });
+  await outbox.add(onPool, { queue, name: "given", traceparent: TRACE });
+  await assert.rejects(outbox.add(() => Promise.reject(new RangeError("no table")), { queue }), RangeError);
+  relay(t, outbox);
+  await until("both arrive", async () => (await jobsIn(client, queue)).length === 2);
+  const spans = exporter.getFinishedSpans();
+  assert.deepEqual(spans.map((span) => [span.name, span.kind, span.attributes["error.type"]]), [
+    [`create ${queue}`, SpanKind.PRODUCER, undefined],
+    [`create ${queue}`, SpanKind.PRODUCER, "RangeError"],
+  ]);
+  const { traceId, spanId } = spans[0]!.spanContext();
+  assert.deepEqual((await jobsIn(client, queue)).map((job) => job.traceparent), [`00-${traceId}-${spanId}-01`, TRACE]);
 });
 
 test("a delay counts from the call, however long the job waits in the table", real, async (t) => {

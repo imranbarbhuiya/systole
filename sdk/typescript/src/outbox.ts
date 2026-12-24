@@ -1,9 +1,10 @@
-import { getJobBody, getTransport, type NewJob, type Systole } from "./client.ts";
+import { getJobBody, getTracing, getTransport, traced, type NewJob, type Systole } from "./client.ts";
 import { Enqueuer } from "./enqueuer.ts";
 import { isBadRequest, SystoleError } from "./errors.ts";
 import { byteLength, checkText, decode, encode, whole } from "./json.ts";
 import type { JobDefinitions, UntypedJobs } from "./schema.ts";
 import { backoff, delay } from "./time.ts";
+import { parseTraceparent } from "./traceparent.ts";
 
 /**
  * Runs one SQL statement with `$1`, `$2`, ... in it. Answers with the rows, or with an object that
@@ -66,8 +67,10 @@ const MIN_WINDOW_MS = 60_000;
 /** How long a job waits that something in front of Systole turned away. */
 const HOLD_MS = 60_000;
 const YEAR_2200_MS = 7_258_118_400_000;
-/** The server's limit for one job. */
-const MAX_JOB_BYTES = 1024 * 1024;
+/** The server's limit for one payload. */
+const MAX_PAYLOAD_BYTES = 1024 * 1024;
+/** And for the whole request that adds one job. */
+const MAX_JOB_BYTES = MAX_PAYLOAD_BYTES + 64 * 1024;
 /** Of jobs read at once. */
 const MAX_BATCH_BYTES = 4 * 1024 * 1024;
 
@@ -128,14 +131,21 @@ export class Outbox<Jobs extends JobDefinitions = UntypedJobs> {
   async add(run: RunSql, job: OutboxJob<Jobs>): Promise<void> {
     const { delayMs, uniqueKey, uniqueForMs, ...rest } = job;
     check(job);
-    const text = encode(await getJobBody(this.#client, rest));
+    const body = await getJobBody(this.#client, rest);
     const key = uniqueKey ?? `outbox:${crypto.randomUUID()}`;
     const window = String(uniqueForMs ?? this.#uniqueForMs);
     const wait = delayMs === undefined ? "" : String(delayMs);
-    checkSize(requestBody(text, key, window, wait));
     const insert = `INSERT INTO ${this.#table} (job, unique_key, unique_for_ms, due_at)
 VALUES ($1::text, $2::text, $3::text::bigint, clock_timestamp() + nullif($4::text, '')::bigint * interval '1 millisecond')`;
-    await run(this.#notify ? `WITH added AS (${insert}) SELECT pg_notify('${CHANNEL}', '')::text AS sent` : insert, [text, key, window, wait]);
+    const sql = this.#notify ? `WITH added AS (${insert}) SELECT pg_notify('${CHANNEL}', '')::text AS sent` : insert;
+    const save = async () => {
+      const text = encode(body);
+      const bytes = checkSize("job", requestBody(text, key, window, wait), MAX_JOB_BYTES);
+      if (bytes > MAX_PAYLOAD_BYTES) checkSize("payload", encode(body["payload"]), MAX_PAYLOAD_BYTES);
+      await run(sql, [text, key, window, wait]);
+    };
+    const tracing = getTracing(this.#client);
+    await (tracing ? traced(tracing, "outbox", [body], getTransport(this.#client).server, save, () => []) : save());
   }
 
   /** A relay for this table. Several can run at once, in one process or many. */
@@ -172,6 +182,9 @@ function check(job: OutboxJob): void {
     if (when !== undefined) oneOf("after.when", when, ["completed", "finished"]);
     if (job.delayMs !== undefined || job.runAt !== undefined) throw new TypeError("Use after or a delay, not both");
   }
+  if (job.traceparent !== undefined && !parseTraceparent(job.traceparent)) {
+    throw new TypeError(`traceparent must be as W3C Trace Context says, not ${JSON.stringify(job.traceparent)}`);
+  }
   if (job.group !== undefined) checkText("group", job.group);
   if (job.name !== undefined) checkText("name", job.name);
   if (job.priority !== undefined) whole("priority", job.priority, -100, 100);
@@ -189,9 +202,10 @@ function oneOf(what: string, value: string, allowed: readonly string[]): void {
   if (!allowed.includes(value)) throw new TypeError(`${what} must be ${allowed.map((one) => `"${one}"`).join(" or ")}, not ${JSON.stringify(value)}`);
 }
 
-function checkSize(body: string): void {
-  const bytes = byteLength(body);
-  if (bytes > MAX_JOB_BYTES) throw new TypeError(`A job can be at most ${MAX_JOB_BYTES} bytes of JSON, not ${bytes}`);
+function checkSize(what: string, text: string, max: number): number {
+  const bytes = byteLength(text);
+  if (bytes > max) throw new TypeError(`A ${what} can be at most ${max} bytes of JSON, not ${bytes}`);
+  return bytes;
 }
 
 /** Puts the row's own columns in front of the fields of its job. Empty `wait` means no delay. */
@@ -357,7 +371,7 @@ FROM json_to_recordset($1::text::json) AS r(id bigint, error text) WHERE o.id = 
       const job = decode(row.job);
       if (typeof job !== "object" || job === null || Array.isArray(job)) throw new TypeError("The job is not a JSON object");
       body = requestBody(row.job, row.key, row.keep, row.wait);
-      checkSize(body);
+      checkSize("job", body, MAX_JOB_BYTES);
     } catch (error) {
       return { refused: error };
     }

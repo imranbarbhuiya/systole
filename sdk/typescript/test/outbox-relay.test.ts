@@ -141,6 +141,7 @@ test("bad rows stay in the table with their error, and the rest go on", real, as
   const bad = {
     priority: JSON.stringify({ queue, name: "fixed", priority: 101 }),
     large: JSON.stringify({ queue, payload: "x".repeat(1024 * 1024) }),
+    huge: JSON.stringify({ queue, payload: "x".repeat(1024 * 1024 + 64 * 1024) }),
     text: "not JSON",
     two: `{"queue":"${queue}"},{"queue":"${queue}"}`,
   };
@@ -151,19 +152,20 @@ test("bad rows stay in the table with their error, and the rest go on", real, as
   assert.deepEqual(await namesIn(shared.client(), queue), numbers(20));
 
   const left = await rows(table);
-  assert.equal(left.length, 4);
+  assert.equal(left.length, 5);
   assert.ok(problems.every(({ row }) => row?.refused));
   assert.ok(problems.some(({ error }) => error instanceof SystoleError && error.code === "invalid"));
   assert.match(left[0]!.error!, /priority must be -100 to 100/);
-  assert.match(left[1]!.error!, /at most 1048576 bytes/);
-  assert.match(left[2]!.error!, /JSON/);
+  assert.match(left[1]!.error!, /payload must be at most 1 MiB/);
+  assert.match(left[2]!.error!, /at most 1114112 bytes/);
   assert.match(left[3]!.error!, /JSON/);
+  assert.match(left[4]!.error!, /JSON/);
   assert.deepEqual(problems.map(({ row }) => row?.job).toSorted(), Object.values(bad).toSorted());
 
   // What the README says to do with one.
   await pool.query(`UPDATE ${table} SET job = replace(job, '101', '100') WHERE id = $1`, [left[0]!.id]);
   await pool.query(`UPDATE ${table} SET ready_at = now(), error = NULL WHERE id = $1`, [left[0]!.id]);
-  await until("the repaired row is sent", async () => (await rows(table)).length === 3);
+  await until("the repaired row is sent", async () => (await rows(table)).length === 4);
   assert.equal((await jobsIn(shared.client(), queue)).at(-1)?.name, "fixed");
 });
 

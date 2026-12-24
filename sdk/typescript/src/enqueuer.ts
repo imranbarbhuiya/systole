@@ -17,6 +17,11 @@ interface Item {
   reject: (error: unknown) => void;
 }
 
+/** Whether the jobs themselves are at fault. A proxy in front of the server may have a size limit of its own. */
+export function isRefusal(error: unknown): error is SystoleError {
+  return error instanceof SystoleError && (error.code === "invalid" || error.code === "too_large" || error.status === 413);
+}
+
 /**
  * Sends jobs that are added at the same time together, without ever waiting to fill a request. A
  * request costs far more than a job, for the server's disk and for Node.
@@ -72,7 +77,7 @@ export class Enqueuer {
         else item.reject(new SystoleError("unexpected_response", "The server skipped a job"));
       });
     } catch (error) {
-      if (items.length > 1 && error instanceof SystoleError && (error.code === "invalid" || error.code === "too_large")) {
+      if (items.length > 1 && isRefusal(error)) {
         // The server added none of them. Halve until the bad one is alone with its error.
         const half = items.length >> 1;
         await this.#send(items.slice(0, half));

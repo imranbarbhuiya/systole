@@ -12,7 +12,7 @@ from typing import Any
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from systole import (
+from systole_client import (
     AsyncClient,
     AsyncContext,
     AsyncWorker,
@@ -27,7 +27,7 @@ from systole import (
     WorkerStoppedError,
     verify_webhook,
 )
-from systole._http import parse_events
+from systole_client._http import parse_events
 
 
 def refused(code: str, status: int) -> web.Response:

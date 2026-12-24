@@ -1,15 +1,15 @@
-# systole
+# systole-client
 
 The Python client and worker for [Systole](https://github.com/imranbarbhuiya/systole), a background job server. Python 3.11 or later.
 
-Install from the repository root in a virtual environment. The name `systole` on PyPI belongs to a different package.
-
 ```sh
-python -m pip install ./sdk/python
+pip install systole-client
 ```
 
+`systole` on PyPI is a different project.
+
 ```python
-from systole import Client, Context, Worker
+from systole_client import Client, Context, Worker
 
 with Client() as client:
     client.enqueue("mail", {"to": "ada@example.com"}, name="welcome", group="team-42")
@@ -32,7 +32,7 @@ The client reads `SYSTOLE_URL` (default `http://127.0.0.1:7717`) and `SYSTOLE_TO
 Use `AsyncClient`, `AsyncWorker` and `await` the same calls. Keep one client per event loop.
 
 ```python
-from systole import AsyncClient, AsyncContext, AsyncWorker
+from systole_client import AsyncClient, AsyncContext, AsyncWorker
 
 async def main() -> None:
     async with AsyncClient() as client:

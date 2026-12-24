@@ -11,7 +11,7 @@ from uuid import uuid4
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 
-from systole import (
+from systole_client import (
     JSON,
     AsyncClient,
     AsyncContext,
@@ -475,7 +475,7 @@ class Restarts(unittest.IsolatedAsyncioTestCase):
 
 CHILD = """
 import sys
-from systole import Client, Worker
+from systole_client import Client, Worker
 
 with Client(sys.argv[1], token=sys.argv[2]) as c:
     worker = Worker(c, [sys.argv[3]], lease_ms=2000)

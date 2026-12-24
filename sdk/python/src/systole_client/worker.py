@@ -32,7 +32,7 @@ Handler = Callable[[Any, Context], object]
 AsyncHandler = Callable[[Any, AsyncContext], Awaitable[object]]
 H = TypeVar("H", bound=Handler | AsyncHandler)
 F = TypeVar("F", bound=Handler)
-_log = logging.getLogger("systole")
+_log = logging.getLogger(__name__)
 
 
 class WorkerOptions(TypedDict, total=False):

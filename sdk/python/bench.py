@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from systole import AsyncClient, AsyncContext, AsyncWorker, Client, Context, Worker
+from systole_client import AsyncClient, AsyncContext, AsyncWorker, Client, Context, Worker
 from tests.server import TOKEN, server
 
 

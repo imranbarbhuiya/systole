@@ -136,9 +136,11 @@ pub(crate) enum Fault {
     Slow(oneshot::Receiver<()>),
     /// The server never sees it, and this comes back.
     Instead(&'static str),
+    /// It takes effect, but this comes back.
+    Replaced(&'static str),
 }
 
-/// A canned answer for [`Fault::Instead`].
+/// A canned answer for [`Fault::Instead`] and [`Fault::Replaced`].
 pub(crate) fn answer(status: &str, body: &str) -> &'static str {
     format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).leak()
 }
@@ -257,6 +259,7 @@ async fn relay(
     server.read_to_end(&mut answer).await.ok()?;
     match fault {
         Fault::Unanswered => return None,
+        Fault::Replaced(other) => return stream.write_all(other.as_bytes()).await.ok(),
         Fault::Slow(until) => drop(until.await),
         _ => {}
     }

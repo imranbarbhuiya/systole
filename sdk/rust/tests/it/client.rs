@@ -105,6 +105,67 @@ async fn a_lost_answer_repeats_an_enqueue_only_with_a_unique_key() {
 }
 
 #[tokio::test]
+async fn only_the_servers_own_refusal_is_certain() {
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    let client = network.client();
+    for code in ["overloaded", "upstream_reset"] {
+        network.forget();
+        let proxy = answer("502 Bad Gateway", &format!(r#"{{"error":{{"code":"{code}"}}}}"#));
+        network.fault_once("/v1/jobs", Fault::Replaced(proxy));
+        let error = client.enqueue(NewJob::new("q")).await.unwrap_err();
+        assert!(error.outcome_unknown(), "{error:?}");
+        assert_eq!(network.sent().len(), 1, "{code}");
+    }
+    assert_eq!(client.jobs(JobFilter::new()).await.unwrap().len(), 2);
+
+    network.forget();
+    network.fault_once("/v1/jobs", Fault::Instead(answer("503 Busy", r#"{"error":{"code":"overloaded"}}"#)));
+    client.enqueue(NewJob::new("q")).await.unwrap();
+    assert_eq!(network.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn a_refusal_after_a_lost_answer_does_not_make_the_outcome_certain() {
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    let client = network.client();
+    let then = |refusal: &'static str| {
+        let mut tries = 0;
+        network.fault(move |_| {
+            tries += 1;
+            if tries == 1 { Fault::Unanswered } else { Fault::Instead(refusal) }
+        });
+    };
+    then(answer("401 Unauthorized", r#"{"error":{"code":"unauthorized","message":"expired"}}"#));
+    let error = client.enqueue(NewJob::new("q").unique_key("k")).await.unwrap_err();
+    assert!(error.outcome_unknown(), "{error:?}");
+    let refusal = std::error::Error::source(&error).and_then(|source| source.downcast_ref::<Error>());
+    assert_eq!(refusal.and_then(Error::code), Some(&Code::Unauthorized));
+    assert_eq!(server.client().jobs(JobFilter::new()).await.unwrap().len(), 1);
+
+    // A read has no outcome to be unsure of.
+    then(answer("404 Not Found", r#"{"error":{"code":"not_found"}}"#));
+    assert!(client.job("1").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_success_has_to_say_what_the_server_says() {
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    let client = network.client();
+    for body in ["<html>sign in</html>", "{}", r#"{"ok":false}"#, r#"{"jobs":[]}"#, r#"{"jobs":[{"id":"1","duplicate":false}]}"#] {
+        network.fault(move |_| Fault::Instead(answer("200 OK", body)));
+        let outcomes = [
+            client.update_queue("q", QueueSettings::new().paused(true)).await,
+            client.run_schedule("s").await,
+            client.enqueue_many([NewJob::new("q"), NewJob::new("q")]).await.map(drop),
+        ];
+        assert!(outcomes.iter().all(|outcome| outcome.as_ref().is_err_and(Error::outcome_unknown)), "{body}: {outcomes:?}");
+    }
+}
+
+#[tokio::test]
 async fn an_enqueue_waits_for_a_server_that_is_not_there_yet() {
     let mut server = Server::start().await;
     let client = Client::builder().url(server.url()).token(TOKEN).retries(12).build().unwrap();

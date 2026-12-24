@@ -4,7 +4,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, Response, Url, redirect};
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Code, Error};
@@ -60,7 +60,7 @@ impl Call {
         self
     }
 
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         format!("{} {}", self.method, self.path)
     }
 }
@@ -105,17 +105,28 @@ impl Transport {
 
     /// For calls whose answer says no more than that they worked.
     pub(crate) async fn done(&self, call: Call) -> Result<(), Error> {
-        self.call_with(call, |_| Ok(())).await
+        #[derive(Deserialize)]
+        struct Done {
+            ok: bool,
+        }
+        let read = |text: &[u8]| match serde_json::from_slice(text)? {
+            Done { ok: true } => Ok(()),
+            Done { ok: false } => Err(serde_json::Error::custom("not ok")),
+        };
+        self.call_with(call, read).await
     }
 
     pub(crate) async fn call_with<T>(&self, call: Call, read: impl Fn(&[u8]) -> serde_json::Result<T>) -> Result<T, Error> {
         let mut failures = 0;
+        let mut unsure = false;
         loop {
             match self.once_with(&call, self.timeout, &read).await {
                 Err(error) if failures < self.retries && error.worth_repeating(call.repeatable) => {
+                    unsure |= call.method != Method::GET && error.outcome_unknown();
                     tokio::time::sleep(backoff(failures, Duration::from_millis(200), Duration::from_secs(5))).await;
                     failures += 1;
                 }
+                Err(error) if unsure => return Err(error.after_unknown()),
                 outcome => return outcome,
             }
         }

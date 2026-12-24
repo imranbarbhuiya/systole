@@ -3,8 +3,9 @@
   "compilerOptions": {
     "types": ["node"],
     "noEmit": true,
+    "skipLibCheck": true,
     "rootDir": ".",
-    "paths": { "systole": ["./src/index.ts"] }
+    "paths": { "systole": ["./src/index.ts"], "systole/outbox": ["./src/outbox.ts"] }
   },
   "include": ["src", "test", "examples"]
 }

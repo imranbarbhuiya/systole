@@ -100,10 +100,16 @@ export interface QueueSettings {
 const MAX_BATCH = 1_000;
 
 let transportOf: (client: Systole<never>) => Transport;
+let bodyOf: (client: Systole<never>, job: JobOptions) => Promise<object>;
 
 /** For the worker only: not part of the package's API. */
 export function getTransport(client: object): Transport {
   return transportOf(client as Systole<never>);
+}
+
+/** For the outbox only: checks a job and makes the body of its request. */
+export function getJobBody(client: object, job: JobOptions): Promise<object> {
+  return bodyOf(client as Systole<never>, job);
 }
 
 export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
@@ -114,6 +120,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
 
   static {
     transportOf = (client) => client.#transport;
+    bodyOf = (client, job) => client.#jobBody(job);
   }
 
   constructor(options: SystoleOptions<Jobs> = {}) {
@@ -209,7 +216,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
         rate_limit: rateLimit ? { limit: rateLimit.limit, per_ms: rateLimit.perMs } : rateLimit,
         push: settings.push,
       });
-      await this.#transport.call({ method: "PUT", path: `/v1/queues/${segment("queue", name)}`, body, repeatable: true });
+      await this.#transport.done({ method: "PUT", path: `/v1/queues/${segment("queue", name)}`, body, repeatable: true });
     },
   };
 
@@ -225,16 +232,16 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
         job: await this.#jobBody(schedule.job),
         paused: schedule.paused,
       });
-      await this.#transport.call({ method: "PUT", path: `/v1/schedules/${segment("schedule", name)}`, body, repeatable: true });
+      await this.#transport.done({ method: "PUT", path: `/v1/schedules/${segment("schedule", name)}`, body, repeatable: true });
     },
 
     delete: async (name: string): Promise<void> => {
-      await this.#transport.call({ method: "DELETE", path: `/v1/schedules/${segment("schedule", name)}`, repeatable: false });
+      await this.#transport.done({ method: "DELETE", path: `/v1/schedules/${segment("schedule", name)}`, repeatable: false });
     },
 
     /** Runs it now, on top of its usual times. */
     run: async (name: string): Promise<void> => {
-      await this.#transport.call({ method: "POST", path: `/v1/schedules/${segment("schedule", name)}/run`, repeatable: false });
+      await this.#transport.done({ method: "POST", path: `/v1/schedules/${segment("schedule", name)}/run`, repeatable: false });
     },
   };
 

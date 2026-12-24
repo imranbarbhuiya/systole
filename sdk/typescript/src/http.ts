@@ -1,4 +1,4 @@
-import { SystoleError, isApiErrorCode } from "./errors.ts";
+import { SystoleError, isApiErrorCode, worthRepeating } from "./errors.ts";
 import { decode, type Json } from "./json.ts";
 import { backoff, delay } from "./time.ts";
 
@@ -43,10 +43,8 @@ export class Transport {
       try {
         return await this.#once(call);
       } catch (error) {
-        const again =
-          error instanceof SystoleError &&
-          // The server refuses with `overloaded` before it writes anything.
-          (error.code === "overloaded" || (call.repeatable && error.outcomeUnknown));
+        // The server refuses with `overloaded` before it writes anything.
+        const again = worthRepeating(error) && (call.repeatable || error.code === "overloaded");
         if (!again || failures >= retries) {
           if (!answerLost || !(error instanceof SystoleError) || error.outcomeUnknown) throw error;
           throw new SystoleError(error.code, `${error.message} (an earlier try got no answer)`, { status: error.status, cause: error, answerLost });
@@ -56,6 +54,13 @@ export class Transport {
         call.signal?.throwIfAborted();
       }
     }
+  }
+
+  /** For a call whose answer says no more than that it worked. */
+  async done(call: Call): Promise<void> {
+    const answer = await this.call(call);
+    if (typeof answer === "object" && answer !== null && !Array.isArray(answer) && answer["ok"] === true) return;
+    throw new SystoleError("unexpected_response", `${call.method} ${call.path}: the answer is not the server's`, { status: 200 });
   }
 
   /** Opens the event stream. The caller reads the body and owns `signal`. */

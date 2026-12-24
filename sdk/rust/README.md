@@ -49,7 +49,7 @@ async fn main() -> Result<(), systole::Error> {
 
 `Error` is one enum. `Error::Api` has the server's `Code`, such as `NotFound` or `Conflict`. `error.outcome_unknown()` tells whether a failed write may have happened all the same.
 
-**Retries.** Reads and other calls that are safe to repeat are tried again after a network failure. `enqueue` is only when the job has a `unique_key`: without one, a lost answer could mean two jobs, so you get the error and decide. The key blocks duplicates until its job finishes. If that could happen before the retry, set `unique_for` too. A call that never got a connection did nothing, so that is always tried again.
+**Retries.** Reads and other calls that are safe to repeat are tried again after a network failure. `enqueue` is only when the job has a `unique_key`: without one, a lost answer could mean two jobs, so you get the error and decide. The key blocks duplicates only until its job finishes: a retry after that adds a second job, unless `unique_for` covers the retries. A signal that is sent again after a lost answer can reach a later run of the same job, if somebody retried the job by hand in between. A call that never got a connection did nothing, so that is always tried again.
 
 **Groups.** `NewJob::group("customer-42")` with `QueueSettings::max_active_per_group(2)` keeps one customer from taking every worker. `JobFilter::new().queue("mail").group("customer-42")` lists their jobs. This needs server 0.2.
 
@@ -64,7 +64,7 @@ A handler takes any `Deserialize` payload and returns `JobResult<T>` with any `S
 
 **When a job has to stop**, because somebody cancelled it, another worker may have taken it over, or a shutdown ran out of time, `ctx.cancelled()` resolves with the reason. The handler can clean up and return. After `stop_grace` (default 3 s) its future is dropped where it waits.
 
-**Shutdown** starts when the future you give to `run_until` resolves. Running jobs may finish for `shutdown_timeout` (default 25 s). Those that don't are stopped as above and go back to the server without using an attempt.
+**Shutdown** starts when the future you give to `run_until` resolves. Running jobs may finish for `shutdown_timeout` (default 25 s). Those that don't are stopped as above and go back to the server without using an attempt. Wait for `run_until` to return. Dropping the worker instead loses the results it has not sent yet, and those jobs run again.
 
 Use `tokio::task::spawn_blocking` for work that blocks. A handler that blocks its thread can't be stopped, and can hold up the heartbeats that keep its job.
 

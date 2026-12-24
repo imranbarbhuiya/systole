@@ -1,5 +1,6 @@
 use std::error::Error as StdError;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 /// What went wrong with a call.
@@ -85,20 +86,22 @@ impl Error {
         }
     }
 
-    /// Whether a write may have happened although the call failed.
+    /// Whether a write may have happened although the call failed. If one try got no answer and a
+    /// later one was refused, that is still so, and the refusal is the error's `source`.
     ///
     /// ```
     /// # async fn f(client: systole::Client) -> Result<(), systole::Error> {
     /// if let Err(error) = client.enqueue(systole::NewJob::new("mail")).await {
     ///     if error.outcome_unknown() {
-    ///         // Adding it again could make two jobs. A unique key prevents that.
+    ///         // Adding it again could make two jobs. A unique key prevents that while it is held.
     ///     }
     /// }
     /// # Ok(()) }
     /// ```
     pub fn outcome_unknown(&self) -> bool {
         match self {
-            Error::Api { code, .. } => *code == Code::CommitUnknown,
+            // Only our server's own refusals are certain. A proxy may answer after the server did its work.
+            Error::Api { code, status, .. } => *code == Code::CommitUnknown || (*status >= 500 && !self.overloaded()),
             Error::Network { sent, .. } => *sent,
             Error::UnexpectedResponse { status, .. } => *status >= 500 || (200..300).contains(status),
             _ => false,
@@ -111,11 +114,24 @@ impl Error {
             // Nothing reached the server, so even an enqueue can't happen twice.
             Error::Network { sent: false, .. } => true,
             // The server says this before it writes anything.
-            Error::Api { code: Code::Overloaded, .. } => true,
+            _ if self.overloaded() => true,
             // The server did act on a 2xx. A repeat would get the same unusable answer.
             Error::UnexpectedResponse { status, .. } => repeatable && *status >= 500,
             _ => repeatable && self.outcome_unknown(),
         }
+    }
+
+    fn overloaded(&self) -> bool {
+        matches!(self, Error::Api { code: Code::Overloaded, status: 503, .. })
+    }
+
+    /// The error for a write whose earlier try may have worked: how the last try failed doesn't change that.
+    pub(crate) fn after_unknown(self) -> Self {
+        let request = match &self {
+            Error::Api { request, .. } | Error::Network { request, .. } | Error::UnexpectedResponse { request, .. } => request.clone(),
+            _ => return self,
+        };
+        if self.outcome_unknown() { self } else { Error::Network { sent: true, request, source: Box::new(self) } }
     }
 
     /// Whether the job behind a lease is no longer ours.
@@ -350,6 +366,11 @@ impl JobError {
 
     /// The text for the job's `error` field: the error and everything that caused it.
     pub(crate) fn describe(&self) -> String {
+        // The error is the user's code, and a panic in it must not cost the report.
+        catch_unwind(AssertUnwindSafe(|| self.full_text())).unwrap_or_else(|_| "the error panicked while it was written out".into())
+    }
+
+    fn full_text(&self) -> String {
         const MAX_CHARS: usize = 4_000;
         let mut text = self.source.to_string();
         let mut cause = self.source.source();
@@ -402,11 +423,7 @@ impl fmt::Debug for JobError {
 /// Checks a queue, job, step or signal name against the server's rules. `.` and `..` are refused
 /// too, because a URL can't carry them as a path segment.
 pub(crate) fn check_name(kind: &str, value: &str, max_bytes: usize) -> Result<(), Error> {
-    let bad = value.is_empty()
-        || value.len() > max_bytes
-        || value.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
-        || value == "."
-        || value == "..";
+    let bad = value.is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) || value == "." || value == "..";
     if !bad {
         return Ok(());
     }
@@ -443,10 +460,10 @@ mod tests {
     #[test]
     fn names_follow_the_servers_rules() {
         assert_eq!(segment("queue", "a b/é,").unwrap(), "a%20b%2F%C3%A9%2C");
-        for bad in ["", ".", "..", "a\nb", "\u{7f}", &"x".repeat(201), &"é".repeat(101)] {
+        for bad in ["", ".", "..", "a\nb", "\u{7f}", "\u{80}", "a\u{9f}", &"x".repeat(201), &"é".repeat(101)] {
             assert!(matches!(segment("queue", bad), Err(Error::InvalidInput(_))), "{bad:?}");
         }
-        assert!(segment("queue", &"x".repeat(200)).is_ok());
+        assert!(segment("queue", &"x".repeat(200)).is_ok() && segment("queue", "\u{a0}").is_ok());
     }
 
     #[test]
@@ -466,15 +483,17 @@ mod tests {
     #[test]
     fn only_safe_calls_are_repeated() {
         let network = |sent| Error::Network { sent, request: String::new(), source: "x".into() };
-        let api = |code| Error::Api { code, status: 503, message: String::new(), request: String::new() };
+        let api = |code, status| Error::Api { code, status, message: String::new(), request: String::new() };
         let odd = |status| Error::UnexpectedResponse { status, message: String::new(), request: String::new() };
         let cases = [
             // error, repeated if repeatable, repeated otherwise, outcome unknown
             (network(true), true, false, true),
             (network(false), true, true, false),
-            (api(Code::Overloaded), true, true, false),
-            (api(Code::CommitUnknown), true, false, true),
-            (api(Code::Conflict), false, false, false),
+            (api(Code::Overloaded, 503), true, true, false),
+            (api(Code::Overloaded, 502), true, false, true),
+            (api(Code::Other("upstream_reset".into()), 502), true, false, true),
+            (api(Code::CommitUnknown, 503), true, false, true),
+            (api(Code::Conflict, 409), false, false, false),
             (odd(502), true, false, true),
             (odd(200), false, false, true),
             (odd(404), false, false, false),

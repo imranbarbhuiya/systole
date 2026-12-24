@@ -55,7 +55,7 @@ Failed calls throw a `SystoleError`. Its `code` is the server's (`not_found`, `c
 
 **Speed.** Jobs you add at the same time share requests, so `Promise.all` over many `enqueue` calls is fine. Each call still succeeds or fails on its own. Use `enqueueMany` when they must be added all or none.
 
-**Retries.** Reads and other calls that are safe to repeat are tried again after a network failure. `enqueue` is only when the job has a `uniqueKey`: without one, a lost answer could mean two jobs, so you get the error and decide. The key blocks duplicates until its job finishes. If that could happen before the retry, set `uniqueForMs` too.
+**Retries.** Reads and other calls that are safe to repeat are tried again after a network failure. `enqueue` is only when the job has a `uniqueKey`: without one, a lost answer could mean two jobs, so you get the error and decide. The key blocks duplicates only until its job finishes: a retry after that adds a second job, unless `uniqueForMs` covers the retries. A signal that is sent again after a lost answer can reach a later run of the same job, if somebody retried the job by hand in between.
 
 ### Limits per customer
 
@@ -107,6 +107,111 @@ const job = await verifyWebhook({ secret, headers: request.headers, body: await 
 
 Throws unless your server signed the request within the last five minutes. Use the raw body.
 
+## Postgres outbox
+
+From 0.3.0, which isn't released yet.
+
+An app that saves an order in its own Postgres and then calls `enqueue` can crash between the two, and the job is never added. With an outbox, the app writes the job to a table **in the same transaction** as the order. A relay sends it to Systole after the commit.
+
+```ts
+import { Systole } from "systole";
+import { Outbox } from "systole/outbox";
+
+const outbox = new Outbox(new Systole());
+
+// In your app, in the transaction that saves the order:
+await client.query("BEGIN");
+await client.query("INSERT INTO orders (id) VALUES ($1)", [id]);
+await outbox.add((sql, params) => client.query(sql, params), { queue: "mail", name: "receipt", payload: { id } });
+await client.query("COMMIT");
+
+// In one or more long-running processes:
+const relay = outbox.relay({ run: (sql, params) => pool.query(sql, params) }).start();
+process.once("SIGTERM", () => relay.stop());
+```
+
+`add` takes the options of `enqueue`, typed the same way. A job over one of Systole's limits throws there, so your transaction fails and not the relay. Only Systole itself notices a payload nested more than 128 deep or a broken emoji (half of a surrogate pair): that job [stays in the table](#running-the-relay). If the transaction rolls back, there is no job.
+
+### The table
+
+Put this in a migration, or call `await outbox.createTable(run)` when your app starts. `outboxTable("my_schema.my_outbox")` returns it for another name, which you also pass as `new Outbox(systole, { table })`.
+
+```sql
+CREATE TABLE "systole_outbox" (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  job text NOT NULL,
+  unique_key text NOT NULL,
+  unique_for_ms bigint NOT NULL,
+  due_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  ready_at timestamptz DEFAULT now(),
+  error text
+);
+CREATE INDEX "systole_outbox_waiting" ON "systole_outbox" (id) WHERE ready_at IS NOT NULL;
+```
+
+Tested on Postgres 14 and 19. In the app, `INSERT` on the table is enough. The relay needs `SELECT`, `UPDATE` and `DELETE`.
+
+### Your library
+
+`add` needs a function that runs SQL in your transaction. The relay needs one that runs it outside any transaction: the same line, with the pool or `db` in place of `tx`.
+
+```ts
+// pg: a client that has begun a transaction
+(text, params) => client.query(text, params)
+
+// postgres.js, in sql.begin(async (tx) => ...)
+(text, params) => tx.unsafe(text, params)
+
+// Kysely, in db.transaction().execute(async (tx) => ...)
+(text, params) => tx.executeQuery(CompiledQuery.raw(text, params))
+
+// Prisma ORM with @prisma/adapter-pg, in prisma.$transaction(async (tx) => ...)
+(text, params) => tx.$queryRawUnsafe(text, ...params)
+
+// Drizzle, in db.transaction(async (tx) => ...)
+(text, params) =>
+  tx.execute(sql.join(text.split(/\$\d+/).flatMap((part, i) =>
+    i === 0 ? [sql.raw(part)] : [sql`${params[i - 1]}`, sql.raw(part)])))
+```
+
+### What it promises
+
+- **A committed job is not lost.** Its row is deleted only after Systole has confirmed the job. While Systole is down, rows wait.
+- **A repeat adds no second job for 24 hours.** After a lost answer or a crash, the relay may send a job again. Each row has its own unique key, which Systole remembers for 24 hours from when it first saved the job, even if the job has finished or either side restarted. `new Outbox(systole, { uniqueForMs })` changes that time.
+- **With your own `uniqueKey`, that time is your `uniqueForMs`.** You must set it. Without it the key would be free as soon as the job finishes, and a repeat would add the job again. Make it longer than any outage you want to be safe from. The least is a minute. As with `enqueue`, a job whose key is taken is dropped.
+
+What it doesn't promise:
+
+- **After that time, a repeat can add the job twice.** This takes a repeat after Systole saved the job, and that the time is over by then. A crash or a lost answer causes one, and so does a relay that is slower than `leaseMs` while another one runs.
+- **Order.** One relay sends jobs in the order they were added. Overlapping transactions, a second relay or a crash can change that.
+- **One run per job.** As with any job, a worker can run it more than once. Use `ctx.id`.
+
+`delayMs` counts from the call to `add`, by Postgres's clock. Time spent in the table is part of the delay, and a job that is overdue runs at once. `uniqueForMs` counts from when Systole saves the job.
+
+### Running the relay
+
+- **Give its pool timeouts** for connecting and for statements. The relay waits for its SQL, so a query that never ends would stop it silently.
+- **Several relays** can run at once and share the work. Each takes up to `batchSize` jobs (500) for `leaseMs` (30 s). If one dies, others send its jobs after that.
+- **Idle**, it runs one small query every `pollIntervalMs` (1 s). `relay.wake()` makes it look at once. Call it after a commit in the same process.
+- **From other processes**, set `new Outbox(systole, { notify: true })` and listen: `await sql.listen("systole_outbox", () => relay.wake())` with postgres.js, or `LISTEN systole_outbox` and the `notification` event on a `pg` client of its own. `LISTEN` doesn't work through a pooler in transaction mode; the relay still polls. It is off by default because Postgres commits transactions that notify one after another.
+- **When Systole can't be reached** or refuses the token, nothing is marked as failed. The relay reports it to `onError` and tries again, at most 10 s apart.
+- **If something in between turns one job away**, such as a firewall that answers 403, that job waits a minute and the rest go on. `onError` gets it as a `row` with `refused: false`.
+- **A transaction that stays open for hours** on the same database keeps Postgres from cleaning up sent rows, and the relay's queries slow down until it ends.
+
+**A job Systole refuses** (invalid, or above 1 MiB) stays in the table with its `error`, and `ready_at` set to null. The rest go on. `onError(error, row)` gets it too, with `row.refused` set. Look at them, then try again or delete them:
+
+```sql
+SELECT id, error, job FROM systole_outbox WHERE ready_at IS NULL;
+UPDATE systole_outbox SET ready_at = now(), error = NULL WHERE id = 42;
+```
+
+To see whether the relay keeps up, watch the oldest waiting job:
+
+```sql
+SELECT count(*), now() - min(created_at) AS oldest FROM systole_outbox WHERE ready_at IS NOT NULL;
+```
+
 ## Examples and tests
 
 [examples/](examples) has a worker, a cron and an approval workflow.
@@ -117,5 +222,13 @@ npm run check
 npm test                                             # against an in-memory fake
 SYSTOLE_TEST_URL=http://127.0.0.1:7717 npm test      # against a real server
 ```
+
+The outbox tests need a Postgres database and the server program. They skip without them:
+
+```sh
+SYSTOLE_TEST_POSTGRES=postgres://postgres:postgres@127.0.0.1:5432/outbox_test SYSTOLE_TEST_SERVER=../../systole npm test
+```
+
+With the same two variables, `node test/outbox-load.ts` measures how fast one relay empties 50,000 waiting rows.
 
 `SYSTOLE_TEST_TOKEN` is that server's token, if it has one. For Bun, run one file at a time: `bun test ./test/worker.test.ts`.

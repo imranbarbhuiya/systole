@@ -283,7 +283,7 @@ async fn a_worker_that_lost_its_lease_stops_and_cannot_overwrite_the_next_one() 
     assert_eq!((found.result.get(), found.job.attempt, found.attempts[0].error.as_str()), ("\"fresh\"", 2, "lease expired"));
     until("the first worker lets go", async || first.reports.about(&id) == ["lease lost"]).await;
     assert_eq!(reasons.all(), [StopReason::LeaseLost]);
-    assert_eq!(cut_off.count("/v1/complete"), 0);
+    assert_eq!(get(&client, &id).await.result.get(), "\"fresh\"");
     assert!(second.reports.kinds().is_empty());
 }
 
@@ -316,6 +316,79 @@ async fn a_late_result_is_refused() {
     until("the first worker lets go", async || first.reports.about(&id) == ["lease lost"]).await;
 }
 
+/// The answer to the claim takes most of the lease, but the server counts from when it got the claim.
+#[tokio::test]
+async fn a_slow_claim_does_not_cost_the_job() {
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    let client = server.client();
+    let id = client.enqueue(job("job").max_attempts(1)).await.unwrap().id;
+    network.fault_once("/v1/claim", Fault::Late(ms(1_500)));
+    let working = work(&network.client(), |worker| {
+        worker.lease(ms(2_000)).handle("job", |(): (), ctx: Context| async move {
+            sleep(ms(900)).await;
+            Ok(ctx.stop_reason().is_none())
+        })
+    });
+    let found = finished(&client, &id).await;
+    assert_eq!((found.job.state, found.result.get()), (JobState::Completed, "true"));
+    assert!(working.reports.kinds().is_empty());
+}
+
+/// The worker has to assume that its lease is over, but the server still holds it.
+#[tokio::test]
+async fn the_server_decides_about_a_finished_result() {
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    let client = server.client();
+    let id = client.enqueue(job("job").max_attempts(1)).await.unwrap().id;
+    let mut claims = 0;
+    network.fault(move |sent| {
+        claims += u32::from(sent.path == "/v1/claim");
+        match sent.path.as_str() {
+            "/v1/claim" if claims == 1 => Fault::Late(ms(1_200)),
+            path if path.ends_with("/heartbeat") => Fault::Lost,
+            _ => Fault::None,
+        }
+    });
+    let reasons = Seen::new();
+    let working = work(&network.client(), |worker| {
+        let reasons = reasons.clone();
+        worker.lease(ms(2_000)).handle("job", move |(): (), ctx: Context| {
+            let reasons = reasons.clone();
+            async move {
+                reasons.push(ctx.cancelled().await);
+                Ok("done")
+            }
+        })
+    });
+    let found = finished(&client, &id).await;
+    assert_eq!((found.job.state, found.result.get()), (JobState::Completed, "\"done\""));
+    assert_eq!(reasons.all(), [StopReason::LeaseLost]);
+    assert!(working.reports.kinds().is_empty(), "{:?}", working.reports.kinds());
+}
+
+#[tokio::test]
+async fn no_step_starts_after_the_lease() {
+    let server = Server::start().await;
+    let client = server.client();
+    let id = client.enqueue(job("job").max_attempts(1)).await.unwrap().id;
+    let effects = Counter::default();
+    let working = work(&client, |worker| {
+        let effects = effects.clone();
+        worker.lease(ms(1_000)).handle("job", move |(): (), ctx: Context| {
+            let effects = effects.clone();
+            async move {
+                std::thread::sleep(ms(1_200)); // Holds up the heartbeats as well.
+                ctx.step("charge", async { Ok(effects.add()) }).await
+            }
+        })
+    });
+    assert_eq!(finished(&client, &id).await.job.state, JobState::Failed);
+    until("the loss is reported", async || working.reports.about(&id) == ["lease lost"]).await;
+    assert_eq!(effects.get(), 0);
+}
+
 async fn post(server: &Server, path: &str, body: &str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
@@ -343,6 +416,9 @@ async fn failures_and_panics_retry_unless_the_error_says_not_to() {
     let unknown = add(job("unknown").max_attempts(1)).await;
     let odd = add(job("odd")).await;
     let large = add(job("large")).await;
+    let largest = add(job("largest")).await;
+    let patient = add(job("patient")).await;
+    let unspeakable = add(job("unspeakable").max_attempts(1)).await;
     let working = work(&client, |worker| {
         worker
             .handle("flaky", |(): (), ctx: Context| async move {
@@ -363,7 +439,10 @@ async fn failures_and_panics_retry_unless_the_error_says_not_to() {
                 if ctx.attempt() == 1 { Err(JobError::from("soon").retry_in(ms(1))) } else { Ok(()) }
             })
             .handle("odd", |(): (), _| async { Ok(std::collections::HashMap::from([((1, 2), 3)])) })
-            .handle("large", |(): (), _| async { Ok("x".repeat(1024 * 1024)) })
+            .handle("large", |(): (), _| async { Ok("x".repeat(1024 * 1024 - 1)) })
+            .handle("largest", |(): (), _| async { Ok("x".repeat(1024 * 1024 - 2)) }) // And two quotes.
+            .handle("patient", |(): (), _| async { Err::<(), _>(JobError::from("busy").retry_in(Duration::MAX)) })
+            .handle("unspeakable", |(): (), _| async { Err::<(), _>(Unspeakable.into()) })
     });
     let found = finished(&client, &flaky).await;
     assert_eq!((found.result.get(), found.attempts.len()), ("3", 2));
@@ -375,14 +454,32 @@ async fn failures_and_panics_retry_unless_the_error_says_not_to() {
     assert_eq!((found.job.state, found.job.attempt), (JobState::Completed, 3));
 
     assert_eq!(finished(&client, &later).await.job.state, JobState::Completed);
-    for (id, error) in
-        [(&fatal, "never"), (&unknown, "no handler for \"unknown\""), (&odd, "can't be saved"), (&large, "larger than 1 MiB")]
-    {
+    let largest = finished(&client, &largest).await;
+    assert_eq!((largest.job.state, largest.result.get().len()), (JobState::Completed, 1024 * 1024));
+    for (id, error) in [
+        (&fatal, "never"),
+        (&unknown, "no handler for \"unknown\""),
+        (&odd, "can't be saved"),
+        (&large, "larger than 1 MiB"),
+        (&patient, "busy (not tried again: a retry delay must be at most ten years"),
+        (&unspeakable, "panicked while it was written out"),
+    ] {
         let job = finished(&client, id).await.job;
         assert_eq!((job.state, job.attempt), (JobState::Failed, 1), "{error}");
         assert!(job.error.as_deref().unwrap().contains(error), "{:?}", job.error);
     }
-    assert_eq!(working.reports.kinds(), vec!["failed"; 9]);
+    assert_eq!(working.reports.kinds(), vec!["failed"; 11]);
+}
+
+#[derive(Debug)]
+struct Unspeakable;
+
+impl std::error::Error for Unspeakable {}
+
+impl std::fmt::Display for Unspeakable {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        panic!("in Display")
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -436,6 +533,39 @@ async fn a_lost_answer_to_a_last_request_is_repeated_and_harmless() {
     let reports = working.reports.clone();
     working.stop().await;
     assert_eq!(reports.kinds(), ["failed"]);
+}
+
+#[tokio::test]
+async fn an_answer_that_does_not_confirm_a_result_is_reported() {
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    let client = network.client();
+    for body in [r#"{"results":[{"ok":false}]}"#, r#"{"results":[{}]}"#, r#"{"results":[]}"#] {
+        network.fault(move |sent| if sent.path == "/v1/complete" { Fault::Instead(answer("200 OK", body)) } else { Fault::None });
+        let id = client.enqueue(job("job")).await.unwrap().id;
+        let working = work(&client, |worker| worker.handle("job", |(): (), _| async { Ok(1) }));
+        until(body, async || working.reports.about(&id) == ["server"]).await;
+    }
+
+    // A batch whose answer is unreadable may be saved. Asking about each job by itself finds out.
+    network.fault_once("/v1/complete", Fault::Replaced(answer("200 OK", "<html>")));
+    let added = client.enqueue_many([job("two"), job("two")]).await.unwrap();
+    let both = Arc::new(tokio::sync::Barrier::new(2));
+    let working = work(&client, |worker| {
+        worker.handle("two", move |(): (), _| {
+            let both = Arc::clone(&both);
+            async move {
+                both.wait().await;
+                Ok(())
+            }
+        })
+    });
+    for added in added {
+        assert_eq!(finished(&client, &added.id).await.job.state, JobState::Completed);
+    }
+    let reports = working.reports.clone();
+    working.stop().await;
+    assert!(reports.kinds().is_empty(), "{:?}", reports.kinds());
 }
 
 #[tokio::test]
@@ -576,6 +706,39 @@ async fn shutdown_gives_back_jobs_that_arrive_in_a_late_claim() {
 }
 
 #[tokio::test]
+async fn a_shutdown_that_is_already_due_claims_nothing() {
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    for _ in 0..10 {
+        let worker = Worker::builder(network.client()).queue("q").handle("job", |(): (), _| async { Ok(()) });
+        worker.build().unwrap().run_until(std::future::ready(())).await;
+    }
+    assert_eq!(network.count("/v1/claim"), 0);
+}
+
+#[tokio::test]
+async fn a_fatal_error_during_a_shutdown_stays_fatal() {
+    let server = Server::start().await;
+    let client = server.client();
+    let id = client.enqueue(job("job")).await.unwrap().id;
+    let started = Counter::default();
+    let working = work(&client, |worker| {
+        let started = started.clone();
+        worker.shutdown_timeout(ms(10)).handle("job", move |(): (), ctx: Context| {
+            started.add();
+            async move {
+                ctx.cancelled().await;
+                Err::<(), _>(JobError::fatal("payment rejected"))
+            }
+        })
+    });
+    until("the job runs", async || started.get() == 1).await;
+    working.stop().await;
+    let job = get(&client, &id).await.job;
+    assert_eq!((job.state, job.error.as_deref()), (JobState::Failed, Some("payment rejected")));
+}
+
+#[tokio::test]
 async fn shutdown_ends_in_time_without_a_server() {
     let mut server = Server::start().await;
     let client = server.client();
@@ -605,5 +768,8 @@ fn settings_are_checked() {
     assert!(worker().queues((0..101).map(|n| n.to_string())).build().is_err());
     assert!(worker().queue("q").concurrency(0).build().is_err());
     assert!(worker().queue("q").lease(ms(999)).build().is_err());
+    assert!(worker().queue("q").poll_interval(Duration::MAX).build().is_err());
+    assert!(worker().queue("q").shutdown_timeout(Duration::MAX).build().is_err());
+    assert!(worker().queue("q").stop_grace(Duration::MAX).build().is_err());
     assert!(worker().queue("q").name("host").build().is_ok_and(|worker| worker.name() == "host"));
 }

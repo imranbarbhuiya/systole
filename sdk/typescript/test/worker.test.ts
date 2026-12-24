@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as abortableSleep } from "node:timers/promises";
-import { JobCancelledError, JobError, LeaseLostError, Systole, Worker, WorkerStoppedError, defineJobs, payload } from "../src/index.ts";
+import { JobCancelledError, JobError, LeaseLostError, Systole, Worker, WorkerStoppedError, defineJobs, payload, type Handler } from "../src/index.ts";
 import { Network, connect, finished, newQueue, sleep, token, until, url, work } from "./harness.ts";
 
 const fast = { kind: "fixed", baseMs: 1 } as const;
@@ -180,8 +180,103 @@ test("a worker that lost its lease stops, and can't overwrite the next one", asy
   await until("the first worker lets go", () => first.worker.running === 0);
   assert.ok(reason instanceof LeaseLostError);
   assert.ok(first.errors.some(({ error, id: about }) => error === reason && about === id));
-  assert.equal(cutOff.count("complete"), 0);
+  await until("the late result is out", () => cutOff.count("complete") === 1);
+  assert.equal((await connect().jobs.get(id))?.result, "fresh");
   assert.deepEqual(second.errors, []);
+});
+
+test("a result still counts when only our own clock says that the lease is over", async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const { id } = await client.enqueue({ queue, name: "job" });
+  network.fault = ({ path }) => (path.endsWith("/heartbeat") ? "unanswered" : undefined); // The server does extend the lease.
+  let aborted = false;
+  const handler: Handler<unknown> = async (_, ctx) => {
+    await new Promise((resolve) => ctx.signal.addEventListener("abort", resolve));
+    aborted = true;
+    return "done all the same";
+  };
+  const { worker, errors } = work(t, client, { queues: [queue], leaseMs: 1_000, handlers: { job: handler } });
+  const job = await finished(client, id);
+  assert.deepEqual([aborted, job.state, job.attempt, job.result], [true, "completed", 1, "done all the same"]);
+  await until("the worker is done", () => worker.running === 0);
+  assert.deepEqual(errors, []);
+});
+
+test("a slow answer to the claim leads to a heartbeat at once", async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const { id } = await client.enqueue({ queue, name: "job" });
+  network.fault = ({ path }) => (path === "/v1/claim" ? sleep(700) : undefined);
+  const beats: number[] = [];
+  work(t, client, {
+    queues: [queue],
+    leaseMs: 1_000,
+    handlers: {
+      job: async () => {
+        await sleep(150);
+        beats.push(network.count("/heartbeat"));
+      },
+    },
+  });
+  assert.equal((await finished(client, id)).attempt, 1);
+  assert.deepEqual(beats, [1]);
+});
+
+test("no step starts once a blocked event loop has outlived the lease", async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  await client.enqueue({ queue, name: "job", maxAttempts: 1 });
+  let ran = false;
+  const { worker, errors } = work(t, client, {
+    queues: [queue],
+    leaseMs: 1_000,
+    handlers: {
+      job: (_, ctx) => {
+        for (const end = Date.now() + 1_100; Date.now() < end; );
+        return ctx.step("charge", () => (ran = true));
+      },
+    },
+  });
+  await until("the worker lets go", () => errors.length > 0 && worker.running === 0);
+  assert.equal(ran, false);
+  assert.ok(errors[0]?.error instanceof LeaseLostError);
+});
+
+test("a result may be exactly 1 MiB", async (t) => {
+  const client = connect();
+  const queue = newQueue();
+  const text = "x".repeat(1024 * 1024 - 2);
+  const fits = await client.enqueue({ queue, name: "job", payload: 0 });
+  const over = await client.enqueue({ queue, name: "job", payload: 1 });
+  work(t, client, { queues: [queue], handlers: { job: (more) => (more === 0 ? text : `${text}x`) } });
+  assert.equal((await finished(client, fits.id)).result, text);
+  assert.match((await finished(client, over.id)).error ?? "", /larger than 1 MiB/);
+});
+
+test("a failure is reported whatever was thrown and however long the delay", async (t) => {
+  const client = connect();
+  const queue = newQueue();
+  const odd = await client.enqueue({ queue, name: "odd", maxAttempts: 1 });
+  const late = await client.enqueue({ queue, name: "late" });
+  work(t, client, {
+    queues: [queue],
+    handlers: {
+      odd: () => {
+        throw Object.create(null);
+      },
+      late: () => {
+        throw new JobError("try next century", { retryInMs: 1e13 });
+      },
+    },
+  });
+  assert.match((await finished(client, odd.id)).error ?? "", /can't be turned into text/);
+  const job = await finished(client, late.id);
+  assert.deepEqual([job.state, job.attempt], ["failed", 1]);
+  assert.match(job.error ?? "", /try next century[^]*from zero to ten years, not 10000000000000/);
 });
 
 test("a failed handler retries, unless its error says not to", async (t) => {

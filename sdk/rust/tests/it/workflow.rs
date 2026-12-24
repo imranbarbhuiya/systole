@@ -5,7 +5,7 @@ use systole::{Backoff, Context, Error, JobError, JobState, NewJob, StopReason};
 use tokio::sync::oneshot;
 use tokio::time::sleep;
 
-use crate::harness::{Counter, Fault, Network, Seen, Server, finished, get, ms, until, work};
+use crate::harness::{Counter, Fault, Network, Seen, Server, answer, finished, get, ms, until, work};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -48,6 +48,55 @@ async fn a_saved_step_does_not_run_again() {
     let expected = Charge { run: 1, note: None };
     assert_eq!(finished(&client, &id).await.result.parse::<Charge>().unwrap(), expected);
     assert_eq!((runs.get(), seen.all()), (1, vec![expected; 3]));
+}
+
+/// The work is done, so only its save may still be under way when the step's future is dropped.
+#[tokio::test]
+async fn a_step_dropped_during_its_save_does_not_repeat_its_work() {
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    network.fault(|sent| if sent.path.contains("/steps/") { Fault::Late(ms(400)) } else { Fault::None });
+    let client = network.client();
+    let add = async |name: &str| client.enqueue(flow().name(name)).await.unwrap().id;
+    let (again, crash, park) = (add("again").await, add("crash").await, add("park").await);
+    let effects = Seen::new();
+    let working = work(&client, |mut worker| {
+        for name in ["again", "crash", "park"] {
+            let effects = effects.clone();
+            worker = worker.handle(name, move |(): (), ctx: Context| {
+                let effects = effects.clone();
+                async move {
+                    let charge = async || {
+                        let work = async {
+                            effects.push(name);
+                            Ok(ctx.attempt())
+                        };
+                        ctx.step("charge", work).await
+                    };
+                    let first = tokio::time::timeout(ms(100), charge()).await;
+                    if first.is_err() && name == "crash" {
+                        return Err("crash".into());
+                    }
+                    if name == "park" {
+                        ctx.sleep("nap", ms(10)).await?;
+                    }
+                    match first {
+                        Ok(saved) => saved,
+                        Err(_) => charge().await,
+                    }
+                }
+            });
+        }
+        worker
+    });
+    for id in [&again, &crash, &park] {
+        let found = finished(&client, id).await;
+        assert_eq!((found.job.state, found.result.get()), (JobState::Completed, "1"), "{}", found.job.name);
+    }
+    let mut effects = effects.all();
+    effects.sort_unstable();
+    assert_eq!(effects, ["again", "crash", "park"]);
+    assert_eq!(working.reports.kinds(), ["failed"]);
 }
 
 #[tokio::test]
@@ -238,6 +287,61 @@ async fn a_sleep_whose_answer_gets_lost_parks_all_the_same() {
     assert!(working.reports.kinds().is_empty(), "{:?}", working.reports.kinds());
 }
 
+/// Nobody waits for the sleep any more, and heartbeats alone must not keep the job for ever.
+#[tokio::test]
+async fn a_dropped_sleep_that_gets_no_answer_gives_up() {
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    network.fault(|sent| if sent.path.ends_with("/wait") { Fault::Lost } else { Fault::None });
+    let client = server.client();
+    let add = async |name: &str| client.enqueue(NewJob::new("q").name(name).max_attempts(1)).await.unwrap().id;
+    let (returns, goes_on) = (add("returns").await, add("goes on").await);
+    let working = work(&network.client(), |worker| {
+        let nap = async |ctx: &Context| tokio::time::timeout(ms(200), ctx.sleep("nap", MINUTE)).await.is_err();
+        worker.lease(ms(1_000)).handle("returns", move |(): (), ctx: Context| async move { Ok(nap(&ctx).await) }).handle(
+            "goes on",
+            move |(): (), ctx: Context| async move {
+                nap(&ctx).await;
+                ctx.step("next", async { Ok(1) }).await
+            },
+        )
+    });
+    // The job never was parked, so its result counts.
+    let found = finished(&client, &returns).await;
+    assert_eq!((found.job.state, found.result.get()), (JobState::Completed, "true"));
+    let found = finished(&client, &goes_on).await;
+    assert_eq!((found.job.state, found.steps.len()), (JobState::Failed, 1)); // Only the sleep's deadline.
+    until("both are reported", async || working.reports.kinds() == ["server"; 2]).await;
+}
+
+#[tokio::test]
+async fn a_sleep_needs_a_real_answer_and_a_possible_duration() {
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    network.fault_once("/wait", Fault::Instead(answer("200 OK", "{}")));
+    let client = network.client();
+    let id = client.enqueue(flow()).await.unwrap().id;
+    let long = client.enqueue(NewJob::new("q").name("long")).await.unwrap().id;
+    let naps = Counter::default();
+    let working = work(&client, |worker| {
+        worker.handle("flow", |(): (), ctx: Context| async move { Ok(ctx.sleep("nap", ms(100)).await?) }).handle(
+            "long",
+            move |(): (), ctx: Context| {
+                let nap = if naps.add() == 1 { Duration::MAX } else { ms(1) };
+                async move { Ok(ctx.sleep("nap", nap).await?) }
+            },
+        )
+    });
+    assert_eq!(finished(&client, &id).await.job.state, JobState::Completed);
+    assert_eq!(working.reports.about(&id), ["failed"]);
+
+    let found = finished(&client, &long).await;
+    assert!(found.job.error.as_deref().unwrap().contains("at most ten years"), "{:?}", found.job.error);
+    assert!(found.steps.is_empty(), "{:?}", found.steps);
+    client.retry(&long).await.unwrap();
+    until("the shorter sleep ends", async || get(&client, &long).await.job.state == JobState::Completed).await;
+}
+
 /// Parking never shows up as an error in the handler: its future is dropped where it waits.
 #[tokio::test]
 async fn a_parked_handler_is_dropped_and_can_neither_complete_nor_fail_its_job() {
@@ -326,6 +430,36 @@ async fn a_task_that_outlives_its_handler_can_do_nothing() {
     working.stop().await;
     assert!(reports.kinds().is_empty(), "{:?}", reports.kinds());
     assert!(get(&client, &id).await.steps.is_empty());
+}
+
+#[tokio::test]
+async fn a_step_that_its_handler_left_behind_stops() {
+    let server = Server::start().await;
+    let client = server.client();
+    let id = client.enqueue(flow()).await.unwrap().id;
+    let (effects, seen) = (Counter::default(), Seen::new());
+    let _working = work(&client, |worker| {
+        let (effects, seen) = (effects.clone(), seen.clone());
+        worker.handle("flow", move |(): (), ctx: Context| {
+            let (effects, seen) = (effects.clone(), seen.clone());
+            async move {
+                let (started, running) = oneshot::channel();
+                tokio::spawn(async move {
+                    let work = async {
+                        let _ = started.send(());
+                        sleep(ms(500)).await;
+                        Ok(effects.add())
+                    };
+                    seen.push(ctx.step("charge", work).await.unwrap_err().to_string());
+                });
+                Ok(running.await?)
+            }
+        })
+    });
+    assert_eq!(finished(&client, &id).await.job.state, JobState::Completed);
+    until("the step stops", async || seen.all().len() == 1).await;
+    sleep(ms(600)).await;
+    assert_eq!((effects.get(), seen.all()), (0, vec!["the handler has already returned".to_owned()]));
 }
 
 #[tokio::test]

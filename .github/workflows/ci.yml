@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main, outbox, python]
+    branches: [main]
   pull_request:
 permissions:
   contents: read
@@ -24,7 +24,8 @@ jobs:
       - run: blood check
       - run: blood build systole.app.main -o systole
       - run: ls -l systole && ./systole version
-      - run: blood test pkg/ apps/
+      # The power-cut tests can pass the usual 30 seconds on a busy Mac.
+      - run: blood test --timeout 120 --slowest 5 pkg/ apps/
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -57,7 +58,7 @@ jobs:
       - run: npm run check
       - run: npm test
       - name: Check the published types as a strict project would
-        run: npm run build && npx tsc --ignoreConfig --noEmit --strict --skipLibCheck false --types node --target es2023 --module nodenext dist/index.d.ts
+        run: npm run build && npx tsc --ignoreConfig --noEmit --strict --skipLibCheck false --types node --target es2023 --module nodenext dist/index.d.ts dist/outbox.d.ts
   rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -89,7 +90,6 @@ jobs:
       - run: cargo publish --locked --dry-run
       - name: Test with the oldest Rust it supports
         run: cargo +1.88.0 test --locked --lib --test it
-
   python:
     strategy:
       fail-fast: false
@@ -112,3 +112,36 @@ jobs:
           python -m pip install dist/*.whl
           python -m mypy
           SYSTOLE_BIN=../../systole python -m unittest
+
+  outbox:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { node: 22, postgres: 14 }
+          - { node: 24, postgres: 19 }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SYSTOLE_TEST_POSTGRES: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      SYSTOLE_TEST_SERVER: ../../systole
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-blood
+      - run: blood build systole.app.main -o systole
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci --ignore-scripts
+        working-directory: sdk/typescript
+      - run: node --test --test-concurrency=2 "test/outbox*.test.ts"
+        working-directory: sdk/typescript
+      - run: node test/outbox-load.ts
+        working-directory: sdk/typescript

@@ -179,6 +179,28 @@ test("parallel sleeps, and a sleep whose answer gets lost", async (t) => {
   assert.deepEqual(errors.filter(({ id }) => id === both.id), []);
 });
 
+test("a sleep nobody awaits and nobody answers holds its job for one more lease", async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const { id } = await client.enqueue({ queue, name: "job" });
+  network.fault = ({ path }) => (path.endsWith("/wait") ? "lost" : undefined);
+  const { worker, errors } = work(t, client, { queues: [queue], leaseMs: 1_000, handlers: { job: (_, ctx) => void ctx.sleep("nap", 60_000) } });
+  await until("the job runs", () => worker.running === 1);
+  await until("the worker lets go", () => worker.running === 0, 3_000);
+  assert.deepEqual([errors.length, errors[0]?.id], [1, id]);
+});
+
+test("a sleep the server would refuse saves nothing", async (t) => {
+  const client = connect();
+  const queue = newQueue();
+  const { id } = await client.enqueue({ queue, name: "job", maxAttempts: 1 });
+  work(t, client, { queues: [queue], handlers: { job: (_, ctx) => ctx.sleep("nap", 1e12) } });
+  const job = await finished(client, id);
+  assert.deepEqual([job.state, job.steps], ["failed", []]);
+  assert.match(job.error ?? "", /from zero to ten years/);
+});
+
 test("a handler that swallows parking neither completes nor fails its job", async (t) => {
   const client = connect();
   const queue = newQueue();

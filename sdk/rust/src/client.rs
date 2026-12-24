@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use reqwest::Method;
 use serde::Serialize;
+use serde::de::Error as _;
 
 use crate::error::{Code, Error, segment};
 use crate::job::NewJob;
@@ -18,7 +19,8 @@ const MAX_BATCH: usize = 1_000;
 ///
 /// Calls that are safe to repeat are repeated after a network failure: reads, signals, settings, and
 /// an enqueue whose jobs all have a [`unique_key`](NewJob::unique_key). The others are repeated only
-/// when they can't have reached the server.
+/// when they can't have reached the server. [`signal`](Client::signal) and
+/// [`unique_key`](NewJob::unique_key) say what a repeat can still do.
 ///
 /// It honours `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`.
 ///
@@ -169,8 +171,8 @@ impl Client {
     ///
     /// Without a [`unique_key`](NewJob::unique_key), a lost answer is an error and yours to handle:
     /// sending the job again could make two. With one, the client does that itself. The key is free
-    /// again when its job finishes. If that could happen before the repeat, set
-    /// [`unique_for`](NewJob::unique_for) as well.
+    /// again when its job finishes, so a repeat after that adds a second job, unless
+    /// [`unique_for`](NewJob::unique_for) covers the retries.
     ///
     /// ```
     /// # async fn f(client: systole::Client) -> Result<(), systole::Error> {
@@ -206,12 +208,20 @@ impl Client {
         }
         batch.jobs.iter().try_for_each(NewJob::check)?;
         let repeatable = batch.jobs.iter().all(NewJob::repeatable);
-        let answer: Jobs<Enqueued> = self.transport.call(Call::post("/v1/jobs/batch").body(&batch)?.repeatable(repeatable)).await?;
-        Ok(answer.jobs)
+        let read = |text: &[u8]| {
+            let Jobs::<Enqueued> { jobs } = serde_json::from_slice(text)?;
+            let sent = batch.jobs.len();
+            if jobs.len() == sent { Ok(jobs) } else { Err(serde_json::Error::custom(format!("{} jobs for {sent}", jobs.len()))) }
+        };
+        self.transport.call_with(Call::post("/v1/jobs/batch").body(&batch)?.repeatable(repeatable), read).await
     }
 
     /// Sends a signal to a job. It is kept if the job isn't waiting for it yet. The first one with a
     /// name wins. Returns the job's state.
+    ///
+    /// It is sent again after a lost answer. If somebody [retries](Client::retry) the finished job in
+    /// that moment, the repeat can reach the new run. If that matters, put something in the payload
+    /// that tells the runs apart.
     ///
     /// ```
     /// # async fn f(client: systole::Client) -> Result<(), systole::Error> {

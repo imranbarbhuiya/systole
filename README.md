@@ -34,7 +34,7 @@ curl http://127.0.0.1:7717/v1/jobs -H 'content-type: application/json' \
 
 ## Run jobs
 
-With the [TypeScript client](sdk/typescript/README.md):
+With the [TypeScript client](sdk/typescript/README.md), `npm install systole`:
 
 ```ts
 import { Systole, Worker } from "systole";

@@ -347,14 +347,23 @@ class Outcomes(unittest.IsolatedAsyncioTestCase):
             if not path.endswith("/fail"):
                 return None
             holds += 1
-            return "unanswered" if holds == 1 else REFUSED
+            return "unanswered" if holds == 1 else None
 
-        self.relay.fault = fault
+        answers: list[str] = []
+
+        def answer(path: str, text: str) -> str:
+            if path.endswith("/fail"):
+                answers.append(text)
+            return text
+
+        self.relay.fault, self.relay.answer = fault, answer
         worker.handler("unsure")(self.no_answer)
         async with worker:
             job = await self.direct.enqueue(self.q, name="unsure")
             await until(self.direct, job.id, "held")
             await self.done(worker)
+            await until(self.direct, job.id, "held")
+        self.assertIn("lease_lost", answers[-1])
         self.assertEqual((holds, [type(error) for _, error in self.errors]), (2, [OutcomeUnknownError]))
 
     async def no_answer(self, payload: object, ctx: AsyncContext) -> None:

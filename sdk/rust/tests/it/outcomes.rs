@@ -303,18 +303,18 @@ async fn a_refused_repeat_of_a_hold_means_that_the_first_one_worked() {
     let server = Server::start().await;
     let network = Network::to(&server).await;
     let client = server.client();
-    let mut holds = 0;
-    network.fault(move |sent| {
-        holds += u32::from(sent.path.ends_with("/fail"));
-        match (sent.path.ends_with("/fail"), holds) {
-            (false, _) => Fault::None,
-            (true, 1) => Fault::Unanswered,
-            (true, _) => lease_lost(),
+    let answers = Seen::new();
+    let heard = answers.clone();
+    network.fault_once("/fail", Fault::Unanswered);
+    network.rewrite(move |sent, body| {
+        if sent.path.ends_with("/fail") {
+            heard.push(body.contains("lease_lost"));
         }
+        body
     });
     let id = client.enqueue(job("job")).await.unwrap().id;
     let working = work(&network.client(), |worker| worker.handle("job", no_answer));
-    until("it is repeated", async || network.count("/fail") == 2).await;
+    until("it is repeated", async || answers.all() == [false, true]).await;
     let reports = working.reports.clone();
     working.stop().await;
     assert_eq!((get(&client, &id).await.job.state, reports.kinds()), (JobState::Held, vec!["failed"]));

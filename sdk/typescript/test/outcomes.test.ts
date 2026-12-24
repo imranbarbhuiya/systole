@@ -276,8 +276,10 @@ test("a refused repeat of a hold means that the first one worked", real, async (
   let holds = 0;
   network.fault = ({ path }) => {
     if (!path.endsWith("/fail")) return undefined;
-    return ++holds === 1 ? "unanswered" : Response.json({ error: { code: "lease_lost", message: "over" } }, { status: 409 });
+    return ++holds === 1 ? "unanswered" : undefined;
   };
+  let answer = "";
+  network.answer = ({ path }, text) => (path.endsWith("/fail") ? (answer = text) : text);
   const { worker, errors } = work(t, client, {
     queues: [queue],
     handlers: {
@@ -288,6 +290,8 @@ test("a refused repeat of a hold means that the first one worked", real, async (
   });
   await inState(client, id, "held");
   await until("the worker is done", () => holds === 2 && worker.running === 0);
+  assert.match(answer, /lease_lost/);
+  assert.equal((await client.jobs.get(id))?.state, "held");
   assert.deepEqual(errors.map(({ error }) => (error as Error).name), ["OutcomeUnknownError"]);
 });
 

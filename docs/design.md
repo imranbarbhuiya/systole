@@ -229,7 +229,7 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 | One job | The job, plus `"attempts":[{"attempt","worker","started_at","ended_at","error"}]`, `"steps":[{"key","result"}]`, `"signals":[{"name","payload"}]`, `"after":[{"id","state","waiting"}]` or `null` |
 | Job list | `{"jobs":[..]}`, without `payload` and `result`, and with `error` cut to 1,000 characters |
 | Enqueue | `{"id","duplicate","replaced"}`, batch `{"jobs":[{"id","duplicate","replaced"}]}`, with `"then":{"id","duplicate","replaced"}` if it was asked for |
-| Claim | `{"jobs":[{"id","lease","queue","group","name","payload","attempt","max_attempts","lease_until","steps","signals","after"}]}` |
+| Claim | `{"jobs":[{"id","lease","queue","group","name","payload","attempt","max_attempts","lease_until","on_lost","steps","signals","after"}]}` |
 | Batch complete | `{"results":[{"ok":true} or {"error":{"code","message"}}]}`, in order |
 | Step | `{"result"}` |
 | Heartbeat | `{"lease_until","cancelled"}` |

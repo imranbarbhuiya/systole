@@ -197,14 +197,42 @@ priv const MAX_LIST_QUEUES: u64 = 50
 @derive(sql.Row)
 priv struct PlaceRow { priv id: i64, priv queue: str }
 
+@derive(sql.Row)
+priv struct SizeRow {
+    priv name: str,
+    priv ready: i64,
+    priv grouped: i64,
+    priv scheduled: i64,
+    priv blocked: i64,
+    priv completed: i64,
+    priv failed: i64,
+    priv cancelled: i64,
+}
+
+/// How many jobs `list_queues_of` reads to find the newest in these states, or in all.
+priv fn SizeRow.entries(q: SizeRow, states: Vec<i64>) -> i64 {
+    let n: i64 = 0
+    for pair in [(READY, q.ready), (GROUPED, q.grouped), (SCHEDULED, q.scheduled), (BLOCKED, q.blocked), (COMPLETED, q.completed), (FAILED, q.failed), (CANCELLED, q.cancelled)] {
+        if states.is_empty() || states.contains(pair.0) { n = std.i64.saturating_add(n, pair.1) }
+    }
+    n
+}
+
+/// One id costs up to this many times as much to walk past as one entry of `jobs_ready`.
+priv const WALK_COST: i64 = 16
+
 /// The jobs of one queue, or of all that the caller can reach. Looks through the newest ids first,
 /// which often fills the page. After that a few queues are asked one by one through `jobs_ready`, so
-/// that other queues' jobs cost nothing. No index has the name, so a filter by it walks on.
+/// that other queues' jobs cost nothing. That reads all their jobs in most states, so with many of
+/// them it walks further first. No index has the name, so a filter by it walks on.
 priv fn list_some(f: JobFilter, states: Vec<i64>, limit: i64) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
     let jobs: Vec<Job> = []
     let newest = sql"SELECT id FROM jobs ORDER BY id DESC LIMIT 1".scalar_opt<i64>()? ?? return jobs
     let before = std.num.min(f.before ?? std.i64.MAX, std.i64.saturating_add(newest, 1))
     let span = LIST_WINDOW
+    let queues: Vec<str> = []
+    let more: i64 = 0
+    let first = true
     while before > 1 && jobs.len().to_i64() < limit {
         let from = std.num.max(before - span, 1)
         let only = sql.where_all([
@@ -223,14 +251,22 @@ priv fn list_some(f: JobFilter, states: Vec<i64>, limit: i64) -> Vec<Job> needs 
         push_jobs(mut jobs, found, f, states)?
         // A job may have changed or gone since, so a full page can come up short and goes on.
         before = if found.len() == left { found[found.len() - 1] } else { from }
-        if span == LIST_WINDOW && f.name is .None {
-            let queues: Vec<str> = match f.queue {
-                .Some(q) => [q.clone()],
-                .None => [q.name.clone() for q in sql"SELECT name FROM queues".query_as<NameRow>()? if f.scope.covers(q.name)],
+        if first && f.name is .None {
+            let which = sql.where_all([sql.opt(f.queue, { q => sql.eq(sql.frag("name"), q) })])
+            for q in sql"SELECT name, ready, grouped, scheduled, blocked, completed, failed, cancelled FROM queues $which".query_as<SizeRow>()? {
+                if !f.scope.covers(q.name) { continue }
+                queues.push(q.name.clone())
+                more = std.i64.saturating_add(more, q.entries(states))
             }
-            if queues.len() <= MAX_LIST_QUEUES { return list_queues_of(move jobs, queues, f, states, before, limit)? }
+            more /= WALK_COST
         }
+        first = false
+        more -= span
         span = std.num.min(span * 4, MAX_LIST_WINDOW)
+        if f.name is .None && queues.len() <= MAX_LIST_QUEUES {
+            if more <= 0 { return list_queues_of(move jobs, queues, f, states, before, limit)? }
+            span = std.num.min(span, more)
+        }
     }
     jobs
 }
@@ -253,18 +289,17 @@ priv fn list_queues_of(move jobs: Vec<Job>, queues: Vec<str>, f: JobFilter, stat
     -> Vec<Job> needs { sql.Db } fails { sql.Error }
 {
     let below = before
-    let all: Vec<i64> = if states.is_empty() { [READY, ACTIVE, WAITING, COMPLETED, FAILED, CANCELLED, SCHEDULED, GROUPED, HELD, BLOCKED] } else { states.clone() }
+    let all: Vec<i64> = if states.is_empty() { [READY, ACTIVE, WAITING, COMPLETED, FAILED, CANCELLED, SCHEDULED, GROUPED, HELD, BLOCKED, COMPLETED + REDACTED, FAILED + REDACTED, CANCELLED + REDACTED] } else { states.clone() }
     while jobs.len().to_i64() < limit {
         let left = limit - jobs.len().to_i64()
         let found: Vec<i64> = []
         for queue in queues {
             for state in all {
-                // Those that wait for their turn are ranked by it, all others by their id.
-                let ranked = state == READY || state == GROUPED || state == SCHEDULED || state == BLOCKED
-                let ids = if ranked {
-                    sql"SELECT id FROM jobs INDEXED BY jobs_ready WHERE queue = $queue AND state = $state AND id < $below ORDER BY id DESC LIMIT $left".query_as<IdRow>()?
-                } else {
+                // These are ranked by their id, the others by their turn or the time they finished.
+                let ids = if state == ACTIVE || state == WAITING || state == HELD {
                     sql"SELECT id FROM jobs INDEXED BY jobs_ready WHERE queue = $queue AND state = $state AND rank < $below ORDER BY rank DESC LIMIT $left".query_as<IdRow>()?
+                } else {
+                    sql"SELECT id FROM jobs INDEXED BY jobs_ready WHERE queue = $queue AND state = $state AND id < $below ORDER BY id DESC LIMIT $left".query_as<IdRow>()?
                 }
                 for r in ids { found.push(r.id) }
             }

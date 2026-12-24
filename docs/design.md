@@ -158,9 +158,9 @@ Migration 5 adds these. A server without alerts never writes to them, and reads 
 
 `find_job` reads in one transaction on a reader's connection, so the job, its attempts, steps and signals fit together however fast they change, and the writer never waits for it.
 
-A list of a queue's jobs has no index of its own. It looks through the newest 2,048 ids first, which often fills the page, and reads the rest by queue and state through `jobs_ready`. A token for more than 50 queues, or one that filters by name, walks on through the ids instead, up to 65,536 at a time, so its lists take longer the rarer the match.
-
 Migration 5 adds the three times of a queue. A job that finished before it has its id as `rank`. The next ticks give it the time instead, at most 256 for each queue and state in a second, so for a while such jobs can outlive a time that is set shorter than before.
+
+A list of a queue's jobs has no index of its own. It looks through the newest 2,048 ids first, which often fills the page, and reads the rest by queue and state through `jobs_ready`. In most states a job's `rank` isn't its id, so that reads all entries of the queue in those states: about 15 ms for 200,000. With so many it first walks further down the ids, up to a sixteenth of their number. It never goes by the time a job finished or was added, since the clock can go back. A token for more than 50 queues, or one that filters by name, walks on through the ids instead, up to 65,536 at a time, so its lists take longer the rarer the match.
 
 `migrate` upgrades an older file and refuses one that a newer version wrote. Older versions refuse a file with tables they don't know during schema inspection.
 

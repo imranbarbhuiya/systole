@@ -52,7 +52,7 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
     let signals = std.sys.Signals.open([.Int,.Term])?
     defer { signals.close() ?? () }
     if config.workers == 0 || config.workers > http.WorkerPool.max_workers() ||
-        config.workers + 8 + MAX_DELIVERIES + ALERTERS > std.tasks.Tasks.carrier_limit() {
+        config.workers + 9 + MAX_DELIVERIES + ALERTERS > std.tasks.Tasks.carrier_limit() {
         fail Stop { message: "Invalid worker count for this host" }
     }
     let mutations = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: CONNECTIONS + 512 })
@@ -100,8 +100,10 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
         }
         // Blood 0.0.20 refuses to build a function whose forks capture much more than these do.
         let readers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
-        for lane in 0u64..3 {
-            let task = fork { lane_reader(lane < 2,reads,lists,ch,handle,door,stats,hub,about,backup,turns) }
+        for i in 0u64..3 {
+            let task = fork {
+                if i == 2 { reader(lists,ch,handle,door,stats,hub,about,backup,turns) } else { reader(reads,ch,handle,door,stats,hub,about,backup,turns) }
+            }
             readers.push_linear(move task)
         }
         let workers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()

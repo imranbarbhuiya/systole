@@ -40,10 +40,12 @@ priv const CLAIM_CHUNK: i64 = 64
 /// A queue's claim order in one number: priority first, then `run_at`. Ties go to the lower id.
 priv fn rank_of(priority: i64, run_at: i64) -> i64 { (100 - priority) * 8_796_093_022_208 + run_at }
 
-priv fn find_stored(id: i64) -> Stored needs { sql.Db } fails { sql.Error, Refusal } {
+/// The job that an op names by id. One of another queue doesn't exist for its caller.
+priv fn find_stored(g: Group, id: i64) -> Stored needs { sql.Db } fails { sql.Error, Refusal } {
     let found = sql"SELECT ${sql.frag(STORED)} FROM jobs WHERE id = $id".query_opt<Stored>()?
     let .Some(h) = found else { fail Refusal.NotFound }
     check_stored(h)?
+    if !g.scope.covers(h.queue) { fail Refusal.NotFound }
     h
 }
 
@@ -62,8 +64,8 @@ priv fn check_run(attempt: i64, max_attempts: i64, claim_no: i64, parts: i64, pa
 
 /// The job, if the lease is still its current one. It can be held: nobody else has had the job
 /// then, so the lease still counts. Call `take_back` before the first write.
-priv fn leased(lease: Lease) -> Stored needs { sql.Db } fails { sql.Error, Refusal } {
-    let h = find_stored(lease.id)?
+priv fn leased(g: Group, lease: Lease) -> Stored needs { sql.Db } fails { sql.Error, Refusal } {
+    let h = find_stored(g, lease.id)?
     if (h.state != ACTIVE && h.state != HELD) || h.claim_no != lease.claim_no { fail Refusal.LeaseLost }
     h
 }
@@ -100,7 +102,7 @@ priv fn ran(mut g: Group, lane: u64, started_at: Option<i64>) {
 
 priv fn enqueue(mut g: Group, jobs: Vec<NewJob>) -> Vec<Enqueued> needs { sql.Db } fails { sql.Error, Refusal } {
     let starts = check_batch(mut g, jobs)?
-    check_after(jobs, .None, g.now_ms)?
+    check_after(g, jobs, .None)?
     let done: Vec<Enqueued> = Vec.with_capacity(jobs.len())
     for i in 0..jobs.len() { done.push(insert_job(mut g, jobs[i], starts[i], .None)?) }
     done
@@ -128,7 +130,7 @@ priv fn enqueue_then(mut g: Group, jobs: Vec<NewJob>, then: NewJob, when: When) 
     if !(then.start is .Now) { fail invalid("then can't have delay_ms or run_at") }
     let run_at = check_job(then, g.now_ms)?
     check_queue_name(mut g, then.queue)?
-    check_after(jobs, .Some(Follower { queue: then.queue.clone(), key: key_of(then), when }), g.now_ms)?
+    check_after(g, jobs, .Some(Follower { queue: then.queue.clone(), key: key_of(then), when }))?
     let done: Vec<Enqueued> = Vec.with_capacity(jobs.len())
     for i in 0..jobs.len() { done.push(insert_job(mut g, jobs[i], starts[i], .None, true)?) }
     let last = NewJob { after: .Some(After { jobs: [d.id for d in done], when }), ..then.clone() }
@@ -336,7 +338,7 @@ priv fn start_job(mut g: Group, lane: u64, queue: str, move r: ReadyRow, worker:
         on_lost: on_lost_of(r.on_lost),
         steps: if r.parts > 0 { find_steps(id)? } else { [] },
         signals: if r.parts > 0 { find_signals(id)? } else { [] },
-        after: if r.after_count > 0 { .Some(find_after(id, r.after_count)?) } else { .None },
+        after: if r.after_count > 0 { find_after(g.scope, id, r.after_count)? } else { .None },
     }
 }
 
@@ -359,6 +361,7 @@ priv fn complete(mut g: Group, items: Vec<Completion>) -> Reply needs { sql.Db }
             Refusal.LeaseLost => .Some(Refusal.LeaseLost),
             Refusal.Conflict { message } => .Some(Refusal.Conflict { message }),
             Refusal.Invalid { message } => .Some(Refusal.Invalid { message }),
+            Refusal.Forbidden { message } => .Some(Refusal.Forbidden { message }),
             _ => ?,
         }
         refusals.push(why)
@@ -371,9 +374,11 @@ priv fn complete(mut g: Group, items: Vec<Completion>) -> Reply needs { sql.Db }
 priv fn complete_one(mut g: Group, item: Completion) needs { sql.Db } fails { sql.Error, Refusal } {
     if item.result is .Some(r) { check_text("result", r)? }
     let id = item.lease.id
+    // The statement below writes at once, so a token's reach is settled before it.
+    if g.scope is .Only { .. } { let _ = leased(g, item.lease)? }
     let done = sql"UPDATE jobs SET state = 3, rank = $id, wake_at = ${g.now_ms}, error = NULL, result = ${item.result} WHERE id = $id AND +state = 1 AND claim_no = ${item.lease.claim_no} RETURNING queue, group_name, unique_key, unique_for, started_at, awaited".returning_opt<DoneRow>()?
     let .Some(d) = done else {
-        let h = leased(item.lease)?
+        let h = leased(g, item.lease)?
         sane(h.state == HELD)?
         take_back(mut g, mut h)?
         complete_one(mut g, item)?
@@ -421,7 +426,7 @@ priv fn release_job(mut g: Group, h: Stored, run_at: i64, attempt: i64, blocked:
 
 priv fn fail_job(mut g: Group, lease: Lease, error: str, retry: Retry) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
     if retry is .After(ms) { check_delay("retry_in_ms", ms, 0, g.now_ms)? }
-    let h = leased(lease)?
+    let h = leased(g, lease)?
     take_back(mut g, mut h)?
     .Moved { state: end_attempt(mut g, h, cut_error(error), retry)? }
 }
@@ -465,7 +470,7 @@ priv fn backoff_delay(h: Stored) -> i64 {
 priv fn heartbeat(mut g: Group, lease: Lease, lease_ms: i64, progress: Option<i64>) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
     check_lease(lease_ms, g.now_ms)?
     if progress is .Some(p) { check_range("progress", p, 0, 100)? }
-    let h = find_stored(lease.id)?
+    let h = find_stored(g, lease.id)?
     if h.claim_no != lease.claim_no { fail Refusal.LeaseLost }
     if h.state == CANCELLED && h.was_active == .Some(true) { return .Extended { lease_until: h.wake_at ?? g.now_ms, cancelled: true } }
     if h.state != ACTIVE && h.state != HELD { fail Refusal.LeaseLost }
@@ -487,7 +492,7 @@ priv fn check_part(h: Stored, name: str, value: str) -> i64 fails { Refusal } {
 priv fn save_step(mut g: Group, lease: Lease, key: str, result: str) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
     check_name("step key", key)?
     check_text("result", result)?
-    let h = leased(lease)?
+    let h = leased(g, lease)?
     let saved = sql"SELECT result FROM steps WHERE job_id = ${h.id} AND key = $key".scalar_opt<str>()?
     if saved is .Some(old) {
         take_back(mut g, mut h)?
@@ -507,7 +512,7 @@ priv fn has_signal(id: i64, name: str) -> bool needs { sql.Db } fails { sql.Erro
 priv fn wait(mut g: Group, lease: Lease, signal: Option<str>, timeout_ms: i64) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
     if signal is .Some(s) { check_name("signal", s)? }
     check_delay("timeout_ms", timeout_ms, 0, g.now_ms)?
-    let h = leased(lease)?
+    let h = leased(g, lease)?
     take_back(mut g, mut h)?
     // Waiting is not a failed run, so it gives the attempt back.
     let attempt = std.num.max(h.attempt - 1, 0)
@@ -522,7 +527,7 @@ priv fn wait(mut g: Group, lease: Lease, signal: Option<str>, timeout_ms: i64) -
 priv fn send_signal(mut g: Group, id: i64, name: str, payload: str) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
     check_name("signal", name)?
     check_text("signal payload", payload)?
-    let h = find_stored(id)?
+    let h = find_stored(g, id)?
     if is_finished(h.state) { fail Refusal.Conflict { message: "the job has already finished" } }
     if has_signal(id, name)? { return .Moved { state: state_of(h.state)? } }
     let bytes = check_part(h, name, payload)?
@@ -537,7 +542,7 @@ priv fn send_signal(mut g: Group, id: i64, name: str, payload: str) -> Reply nee
 priv fn is_finished(state: i64) -> bool { state == COMPLETED || state == FAILED || state == CANCELLED }
 
 priv fn cancel(mut g: Group, id: i64) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
-    let h = find_stored(id)?
+    let h = find_stored(g, id)?
     if is_finished(h.state) { fail Refusal.Conflict { message: "the job has already finished" } }
     end_job(mut g, h, CANCELLED)?
     .Moved { state: .Cancelled }
@@ -546,7 +551,7 @@ priv fn cancel(mut g: Group, id: i64) -> Reply needs { sql.Db } fails { sql.Erro
 /// Lets a scheduled job go now, also one that waits for its next attempt. A sleep or a wait for a
 /// signal is up to the handler, so those stay.
 priv fn run_now(mut g: Group, id: i64) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
-    let h = find_stored(id)?
+    let h = find_stored(g, id)?
     if h.state == READY || h.state == GROUPED { return .Moved { state: .Ready } }
     if h.state != SCHEDULED { fail Refusal.Conflict { message: "only a scheduled job can be run now" } }
     .Moved { state: release_job(mut g, h, g.now_ms, h.attempt)? }
@@ -555,7 +560,7 @@ priv fn run_now(mut g: Group, id: i64) -> Reply needs { sql.Db } fails { sql.Err
 /// A person says that a held job did its work.
 priv fn settle(mut g: Group, id: i64, result: Option<str>) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
     if result is .Some(r) { check_text("result", r)? }
-    let h = find_stored(id)?
+    let h = find_stored(g, id)?
     if h.state != HELD { fail Refusal.Conflict { message: "only a held job can be settled" } }
     let _ = sql"UPDATE jobs SET error = NULL, result = $result WHERE id = $id".exec()?
     let lane = open_lane(mut g, h.queue)?
@@ -567,7 +572,7 @@ priv fn settle(mut g: Group, id: i64, result: Option<str>) -> Reply needs { sql.
 /// Runs a finished or held job again with all its attempts back. A failed or cancelled workflow goes on
 /// from its saved steps. A completed one starts over, because its steps would leave nothing to do.
 priv fn retry_job(mut g: Group, id: i64) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
-    let h = find_stored(id)?
+    let h = find_stored(g, id)?
     if !is_finished(h.state) && h.state != HELD { fail Refusal.Conflict { message: "only a completed, failed, cancelled or held job can be retried" } }
     let unsettled = if h.after_count > 0 { unsettled_links(id)? } else { [] }
     // A held job never let go of its key.

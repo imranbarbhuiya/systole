@@ -22,6 +22,10 @@ pub struct Group {
     priv links_left: i64,
     priv telling: bool,
     priv behind: bool,
+    /// What the caller of the current op can reach.
+    priv scope: Scope,
+    /// The tokens this transaction has looked up, by hash.
+    priv scopes: std.BTreeMap<str, Option<Scope>>,
 }
 
 /// `now_ms` is Unix time. It is held between 1970 and 2200, so that no later sum can overflow.
@@ -36,6 +40,8 @@ pub fn Group.new(now_ms: i64) -> Group {
         links_left: TICK_ROWS,
         telling: false,
         behind: false,
+        scope: .All,
+        scopes: std.BTreeMap.new(),
     }
 }
 
@@ -43,14 +49,23 @@ pub fn Group.new(now_ms: i64) -> Group {
 /// before `finish`.
 pub fn Group.is_behind(g: Group) -> bool { g.behind }
 
-/// Applies one op. A refusal has written nothing, so the group can go on. A `sql.Error` means the
-/// whole transaction must be dropped.
+/// `apply_for` a caller who may do everything.
 pub fn Group.apply(mut g: Group, move op: Op) -> Reply needs { sql.Db, Zones } fails { sql.Error } {
-    try { apply_op(mut g, move op)? } catch {
+    g.apply_for(.Main, move op)?
+}
+
+/// Applies one op, if the caller may ask for it. A refusal has written nothing, so the group can go on. A `sql.Error` means the
+/// whole transaction must be dropped.
+pub fn Group.apply_for(mut g: Group, by: Caller, move op: Op) -> Reply needs { sql.Db, Zones } fails { sql.Error } {
+    // It was removed after the server let the request in.
+    g.scope = scope_of(mut g, by)? ?? return Reply.Refused { why: forbidden("this token no longer exists") }
+    defer { g.scope = .All }
+    try { permit(g.scope, op)?; apply_op(mut g, move op)? } catch {
         Refusal.NotFound => Reply.Refused { why: .NotFound },
         Refusal.LeaseLost => Reply.Refused { why: .LeaseLost },
         Refusal.Conflict { message } => Reply.Refused { why: .Conflict { message } },
         Refusal.Invalid { message } => Reply.Refused { why: .Invalid { message } },
+        Refusal.Forbidden { message } => Reply.Refused { why: .Forbidden { message } },
         _ => ?,
     }
 }
@@ -74,8 +89,10 @@ priv fn apply_op(mut g: Group, move op: Op) -> Reply needs { sql.Db, Zones } fai
         .Settle { id, result } => settle(mut g, id, result)?,
         .PatchQueue { name, patch } => patch_queue(mut g, name, patch)?,
         .PutSchedule { schedule } => put_schedule(mut g, schedule)?,
-        .DeleteSchedule { name } => delete_schedule(name)?,
+        .DeleteSchedule { name } => delete_schedule(g, name)?,
         .RunSchedule { name } => run_schedule(mut g, name)?,
+        .PutToken { token } => put_token(mut g, token)?,
+        .DeleteToken { name } => delete_token(mut g, name)?,
     }
 }
 

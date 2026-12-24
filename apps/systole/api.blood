@@ -64,33 +64,44 @@ priv fn filter_by(pairs: Vec<(str,str)>) -> systole.core.JobFilter fails { std.j
     f
 }
 
+/// The same whether there is such a queue or not.
+priv fn no_queue(name: str) -> Answer { forbidden("This token has no right to queue $name") }
+
 /// Asks only when the queue's counters say that a job is ready.
 priv fn oldest_in(q: systole.core.Queue) -> Option<i64> needs { sql.Db } fails { sql.Error } {
     if q.counts.ready > q.counts.scheduled { systole.core.oldest_ready(q.name)? } else { .None }
 }
 
-priv fn read_api(route: u32, arg: str, pairs: Vec<(str,str)>) -> Answer
+priv fn read_api(who: Who, route: u32, arg: str, pairs: Vec<(str,str)>) -> Answer
     needs { sql.Db, std.sys.Clock } fails { std.json.Bad, sql.Error }
 {
     if route == JOBS {
         let filter = filter_by(pairs)?
+        if filter.queue is .Some(q) { if !who.scope.covers(q) { return no_queue(q) } }
         filter.now_ms = now_ms()
+        filter.scope = who.scope.clone()
         return Answer { body: jobs_json(systole.core.list_jobs(filter)?) }
     }
     if !pairs.is_empty() { fail bad("no query parameters") }
     if route == JOB {
-        let j = systole.core.find_job(positive(arg)?)? ?? return missing()
+        let j = systole.core.find_job(positive(arg)?,who.scope)? ?? return missing()
         return Answer { body: job_json(j) }
     }
     if route == QUEUE {
-        let q = systole.core.find_queue(named(arg.clone())?)? ?? return missing()
+        let name = named(arg.clone())?
+        if !who.scope.covers(name) { return no_queue(name) }
+        let q = systole.core.find_queue(name)? ?? return missing()
         return Answer { body: queue_json(q,oldest_in(q)?) }
     }
     if route == QUEUES {
         let queues = systole.core.list_queues()?
-        return Answer { body: queues_json([(q.clone(),oldest_in(q)?) for q in queues]) }
+        return Answer { body: queues_json([(q.clone(),oldest_in(q)?) for q in queues if who.scope.covers(q.name)]) }
     }
-    if route == SCHEDULES { return Answer { body: schedules_json(systole.core.list_schedules()?) } }
+    if route == SCHEDULES {
+        let all = systole.core.list_schedules()?
+        return Answer { body: schedules_json([s.clone() for s in all if who.scope.covers(s.job.queue)]) }
+    }
+    if route == TOKENS { return Answer { body: tokens_json(systole.core.list_tokens()?) } }
     if route == READY {
         let _ = sql.scalar<i64>("SELECT 1", [])?
         return Answer {}
@@ -100,25 +111,38 @@ priv fn read_api(route: u32, arg: str, pairs: Vec<(str,str)>) -> Answer
 
 priv fn commit_unknown() -> Answer { error(503,"commit_unknown","Could not confirm commit") }
 
-priv fn write_api(ch: std.sync.Channel<Request>, route: u32, move op: systole.core.Op) -> Answer {
-    match move (try submit(ch,move op)) {
+priv fn write_api(ch: std.sync.Channel<Request>, by: systole.core.Caller, route: u32, move op: systole.core.Op) -> Answer {
+    match move (try submit(ch,by,move op)) {
         .Ok(reply) => answer(reply,route),
         .Err(.Overloaded) => overloaded(),
         .Err(.CommitUnknown) => commit_unknown(),
     }
 }
 
-priv fn decode_write(route: u32, req: http.Request, tls: bool) -> systole.core.Op fails { std.json.Bad } {
+priv fn decode_write(route: u32, req: http.Request, tls: bool) -> systole.core.Op needs { std.sys.Random } fails { std.json.Bad } {
     let bytes = req.body_bytes()
-    let empty = route == CANCEL || route == RETRY || route == RUN || route == SETTLE || route == DELETE_SCHEDULE || route == RUN_SCHEDULE
+    let empty = route == CANCEL || route == RETRY || route == RUN || route == SETTLE || route == DELETE_SCHEDULE || route == RUN_SCHEDULE || route == DELETE_TOKEN
     let c = if empty && bytes.is_empty() { std.json.Cursor.new("{}") } else { document(bytes)? }
-    operation(route,param(req,0)?,param(req,1)?,c,tls)?
+    if route != PUT_TOKEN { return operation(route,param(req,0)?,param(req,1)?,c,tls)? }
+    let token = token_wanted(c,named(param(req,0)?)?)?
+    let secret = new_secret() ?? fail bad("a working source of random numbers")
+    token.hash = token_hash(secret)
+    token.secret = secret
+    .PutToken(token)
 }
 
-priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: Control, tls: bool) {
+priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: Control, door: Door, tls: bool) needs { std.sys.Random } {
     while true {
         let item = writes.recv() ?? break
         let Work { route, req, job } = move item
+        let by = match enter(door,route,req) {
+            .Ok(who) => who.by.clone(),
+            .Err(why) => {
+                let _ = job.complete(.Reply(response(why.clone())))
+                wake_server(handle)
+                continue
+            },
+        }
         if route == CLAIM && stopping(handle) {
             let _ = job.complete(.Reply(response(overloaded())))
         } else if req.body_bytes().len() > limit(route) {
@@ -129,7 +153,7 @@ priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, h
                     let _ = job.complete(.Reply(response(invalid("Expected $expected"))))
                 },
                 .Ok(op) => {
-                    match ch.try_send(Request { op, answer: .Http { route, job } }) {
+                    match ch.try_send(Request { by, op, answer: .Http { route, job } }) {
                         .Ok(_) => continue,
                         .Err(err) => {
                             match move err {
@@ -148,15 +172,11 @@ priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, h
     }
 }
 
-priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, max_streams: u64, hub: std.sync.Mutex<std.Map<u64,Subscriber>>): http.Exchange {
+priv layer Api(door: Door, queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, max_streams: u64, hub: std.sync.Mutex<std.Map<u64,Subscriber>>): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register(mut b)? }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        let public = !token.is_empty() && (meta.route_id == HEALTH || meta.route_id == ROOT)
-        if !public &&
-            !authorized(token,port,req.header("Host") ?? "",req.header("Origin"),req.header("Authorization") ?? "") {
-            return .Reply(response(error(401,"unauthorized","Invalid credentials or origin")))
-        }
+        if enter(door,meta.route_id,req) is .Err(why) { return .Reply(response(why.clone())) }
         if meta.route_id != EVENTS && meta.route_id != JOBS && !req.query().is_empty() {
             return .Reply(response(invalid("Unexpected query parameters")))
         }
@@ -181,7 +201,10 @@ priv layer Api(token: str, port: u16, queries: http.OffloadQueue<http.Outcome>, 
         if meta.route_id == HEALTH { return .Reply(response(Answer {})) }
         if meta.route_id == ROOT { return .Reply(dashboard()) }
         if meta.route_id == EVENTS {
-            return events(meta.conn_id,req,hub) ?? http.Outcome.Reply(response(invalid("Invalid event filters")))
+            return match enter(door,EVENTS,req) {
+                .Ok(who) => events(meta.conn_id,req,who,hub) ?? http.Outcome.Reply(response(invalid("Invalid event filters"))),
+                .Err(why) => http.Outcome.Reply(response(why.clone())),
+            }
         }
         .Reply(response(missing()))
     }

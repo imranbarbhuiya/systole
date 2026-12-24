@@ -98,6 +98,16 @@ curl http://127.0.0.1:7717/v1/jobs/batch -H 'content-type: application/json' \
 
 Or name the jobs: `./systole enqueue publish --after 12,13`. If one of them fails, the job keeps waiting, because a retry can still complete that one. `"when": "finished"` runs it however they end.
 
+## A token for each app
+
+`SYSTOLE_TOKEN` opens everything. Give each app its own token instead, for its queues and for what it does there (from 0.3.0, not released yet):
+
+```sh
+./systole token add shop --queue mail --queue 'billing-*' --access enqueue,read
+```
+
+This prints the token once. To the app, all other queues and their jobs don't exist. There is also `work` for workers, `manage` to cancel, retry or pause, and `metrics`. `token list` shows what there is, and `token remove shop` ends it at once. [All the rules](docs/design.md#tokens-for-apps).
+
 ## What it promises
 
 - **A confirmed job is never lost.** The server answers only after the job is flushed to disk. Tests cut the power at every disk write, and kill the server under load.

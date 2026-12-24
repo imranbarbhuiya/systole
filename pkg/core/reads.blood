@@ -13,6 +13,8 @@ pub struct JobFilter {
     /// Only jobs with a smaller id, for the next page.
     pub before: Option<i64> = .None,
     pub limit: i64 = 50,
+    /// Leaves out what the caller can't reach.
+    pub scope: Scope = .All,
 }
 
 @derive(sql.Row)
@@ -92,8 +94,8 @@ priv fn find_signals(id: i64) -> Vec<Signal> needs { sql.Db } fails { sql.Error 
 
 priv fn signals_of(id: i64) -> sql.Query { sql"SELECT name, payload FROM signals WHERE job_id = $id ORDER BY seq" }
 
-/// Everything about one job, as it was at one moment. Call it outside a transaction.
-pub fn find_job(id: i64) -> Option<JobDetail> needs { sql.Db } fails { sql.Error } {
+/// Everything about one job, as it was at one moment, if the caller can reach it. Call it outside a transaction.
+pub fn find_job(id: i64, scope: Scope = .All) -> Option<JobDetail> needs { sql.Db } fails { sql.Error } {
     // `sql.tx` would take the writer's connection. A batch of queries stays on one reader, where a
     // transaction holds nobody up.
     let b = sql.batch()
@@ -106,7 +108,8 @@ pub fn find_job(id: i64) -> Option<JobDetail> needs { sql.Db } fails { sql.Error
     let _ = b.query_all<IdRow>(sql"COMMIT")
     let found = sql.Batch.run(move b)?
     let .Some(row) = found.opt(row_at)? else { return .None }
-    let after: Option<Vec<Awaited>> = if row.after_count > 0 { .Some(awaited_of(found.rows(after_at)?, row.after_count)?) } else { .None }
+    if !scope.covers(row.queue) { return .None }
+    let after: Option<Vec<Awaited>> = if row.after_count > 0 { awaited_of(scope, found.rows(after_at)?, row.after_count)? } else { .None }
     .Some(JobDetail {
         job: job_of(move row)?,
         attempts: found.rows(attempts_at)?,
@@ -136,6 +139,7 @@ priv fn first_chars(bytes: Vec<u8>, n: i64) -> str {
 /// Newest first, at most 200. `payload` is always `""` and `result` `.None`, because they can be
 /// large: this never reads them. `error` is cut to 1,000 characters. Use `find_job` for all of it.
 pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
+    if filter.queue is .Some(q) && !filter.scope.covers(q) { return [] }
     let limit = std.num.clamp(filter.limit, 1, MAX_LIST)
     let states: Vec<i64> = match filter.state {
         .None => [],
@@ -165,6 +169,7 @@ pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Err
         picked,
         sql.opt(filter.name, { n => sql.eq(sql.frag("name"), n) }),
         sql.opt(filter.before, { id => sql.lt(sql.frag("id"), id) }),
+        if filter.queue is .None { within_scope(filter.scope) } else { sql.frag("") },
     ])
     let rows = sql"SELECT ${sql.frag(JOB)}, NULL AS error, substr(CAST(error AS BLOB), 1, ${LIST_ERROR_CHARS * 4}) AS error_head, NULL AS result, '' AS payload FROM jobs $only ORDER BY id DESC LIMIT $limit".query_as<JobRow>()?
     let jobs: Vec<Job> = Vec.with_capacity(rows.len())

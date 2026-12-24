@@ -7,22 +7,31 @@ priv service Hints {
 // Nothing queued here contains payloads. Bound both the number of commits
 // and the work one large commit can leave for the reactor.
 priv const FRAME_BYTES: u64 = 8192
-priv enum Notice { Refresh, Changes { events: systole.core.Changes, refresh_jobs: bool } }
+priv enum Notice {
+    Refresh,
+    /// `dropped` names the queues whose job changes were too many to list.
+    Changes { events: systole.core.Changes, dropped: Vec<str> },
+}
 
 // A large enqueue on one queue should not make every worker claim. Keep
 // normal ready and cancellation hints for workers within the same bounds.
 priv fn compress(move changes: systole.core.Changes) -> Notice {
     if changes.ready.len() > 64 { return .Refresh }
-    if changes.jobs.len() <= 64 { return .Changes { events: move changes, refresh_jobs: false } }
+    if changes.jobs.len() <= 64 { return .Changes { events: move changes, dropped: [] } }
     let systole.core.Changes { jobs, ready } = move changes
     let cancelled: Vec<systole.core.Event> = []
+    let dropped: Vec<str> = []
     for e in move jobs {
+        if !dropped.contains(e.queue) {
+            if dropped.len() >= 64 { return .Refresh }
+            dropped.push(e.queue.clone())
+        }
         if e.state is .Cancelled {
             if cancelled.len() >= 64 { return .Refresh }
             cancelled.push(move e)
         }
     }
-    .Changes { events: systole.core.Changes { jobs: cancelled, ready }, refresh_jobs: true }
+    .Changes { events: systole.core.Changes { jobs: cancelled, ready }, dropped }
 }
 
 priv layer Outgoing(handle: Control, notices: std.sync.Channel<Notice>): Hints {
@@ -37,20 +46,27 @@ priv layer Outgoing(handle: Control, notices: std.sync.Channel<Notice>): Hints {
     }
 }
 
-priv struct Subscriber { id: http.ConnId, queues: Vec<str>, jobs: bool }
+priv struct Subscriber { id: http.ConnId, who: Who, queues: Vec<str>, jobs: bool }
+
+/// Whether a listener asked for this queue and may hear of it.
+priv fn hears(scope: systole.core.Scope, queues: Vec<str>, queue: str) -> bool {
+    (queues.is_empty() || queues.contains(queue)) && scope.covers(queue)
+}
 
 priv fn refresh(mut buf: std.bytes.Bytes) {
     buf.clear()
     http.sse_event(mut buf,"refresh","","{}")
 }
 
-priv fn encode_notice(mut buf: std.bytes.Bytes, notice: Notice, queues: Vec<str>, jobs: bool) {
+priv fn encode_notice(mut buf: std.bytes.Bytes, notice: Notice, scope: systole.core.Scope, queues: Vec<str>, jobs: bool) {
     buf.clear()
-    let .Changes { events, refresh_jobs } = notice else { refresh(mut buf); return }
-    if jobs && refresh_jobs { refresh(mut buf); return }
+    let .Changes { events, dropped } = notice else { refresh(mut buf); return }
+    if jobs {
+        for queue in dropped { if hears(scope,queues,queue) { refresh(mut buf); return } }
+    }
     for e in events.jobs {
         if !jobs && !(e.state is .Cancelled) { continue }
-        if !queues.is_empty() && !queues.contains(e.queue) { continue }
+        if !hears(scope,queues,e.queue) { continue }
         let q = std.json.encode(e.queue)
         if e.state is .Cancelled {
             http.sse_event(mut buf,"cancelled","","{\"id\":\"${e.id}\",\"queue\":$q}")
@@ -60,7 +76,7 @@ priv fn encode_notice(mut buf: std.bytes.Bytes, notice: Notice, queues: Vec<str>
         }
     }
     for queue in events.ready {
-        if !queues.is_empty() && !queues.contains(queue) { continue }
+        if !hears(scope,queues,queue) { continue }
         http.sse_event(mut buf,"ready","","{\"queue\":${std.json.encode(queue)}}")
     }
     if buf.len() > FRAME_BYTES { refresh(mut buf) }
@@ -74,11 +90,12 @@ priv fn fanout(mut reactor: http.Reactor, transport: http.SocketTransport, now: 
     let workers = std.bytes.Bytes.new()
     let watchers = std.bytes.Bytes.new()
     let filtered = std.bytes.Bytes.new()
-    encode_notice(mut workers,notice,[],false)
-    encode_notice(mut watchers,notice,[],true)
+    encode_notice(mut workers,notice,.All,[],false)
+    encode_notice(mut watchers,notice,.All,[],true)
     for sub in subscribers.values_view() {
-        let buf = if !sub.queues.is_empty() && notice is .Changes {
-            encode_notice(mut filtered,notice,sub.queues,sub.jobs)
+        let all = sub.queues.is_empty() && sub.who.scope is .All
+        let buf = if !all && notice is .Changes {
+            encode_notice(mut filtered,notice,sub.who.scope,sub.queues,sub.jobs)
             filtered.view_of()
         } else if sub.jobs { watchers.view_of() } else { workers.view_of() }
         if buf.len == 0 { continue }
@@ -88,7 +105,18 @@ priv fn fanout(mut reactor: http.Reactor, transport: http.SocketTransport, now: 
     }
 }
 
-priv fn events(conn: http.ConnId, req: http.Request, hub: std.sync.Mutex<std.Map<u64,Subscriber>>) -> http.Outcome fails { std.json.Bad } {
+/// Closes the streams whose token was removed or may do something else now. Clients connect again.
+priv fn close_stale(mut reactor: http.Reactor, transport: http.SocketTransport, subscribers: std.Map<u64,Subscriber>, door: Door)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    for sub in subscribers.values_view() {
+        let .Token { hash } = sub.who.by else { continue }
+        let same = rights_now(door,hash) is .Some(rights) && sub.who.scope == .Only { rights }
+        if !same { let _ = reactor.close_stream_sockets(transport,sub.id) }
+    }
+}
+
+priv fn events(conn: http.ConnId, req: http.Request, who: Who, hub: std.sync.Mutex<std.Map<u64,Subscriber>>) -> http.Outcome fails { std.json.Bad } {
     let query = params(req)?
     let queues: Vec<str> = []
     let jobs = false
@@ -105,8 +133,10 @@ priv fn events(conn: http.ConnId, req: http.Request, hub: std.sync.Mutex<std.Map
             jobs = pair.1 == "true"
         } else { fail bad("queues=a,b or jobs=true") }
     }
+    for q in queues { if !who.scope.covers(q) { return .Reply(response(no_queue(q))) } }
+    if jobs && !who.scope.has(.Read) { return .Reply(response(forbidden("This token has no read access, which jobs=true takes"))) }
     std.sync.Mutex.with(hub, |mut subs: std.Map<u64,Subscriber>| {
-        subs.insert(conn.raw(),Subscriber { id: conn, queues: queues.clone(), jobs })
+        subs.insert(conn.raw(),Subscriber { id: conn, who: who.clone(), queues: queues.clone(), jobs })
     })
     .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000, max_queue_bytes: FRAME_BYTES, write_timeout_ms: 1000 } }
 }

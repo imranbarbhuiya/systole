@@ -31,7 +31,7 @@ priv struct Config {
 
 priv struct Stop { message: str }
 
-priv fn serve(config: Config, token: str, connections: u64, hub: std.sync.Mutex<std.Map<u64,Subscriber>>,
+priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<std.Map<u64,Subscriber>>,
               peers: std.sync.Mutex<std.Map<i32,Peer>>, stats: std.sync.Mutex<Stats>, about: Vitals)
     needs { std.sys.Host, std.tasks.Tasks, sql.Db, sql.sqlite.Sqlite, std.os.Libc, systole.core.Zones }
     fails { Stop, std.sys.IoError }
@@ -64,6 +64,7 @@ priv fn serve(config: Config, token: str, connections: u64, hub: std.sync.Mutex<
     let listener = http.listen_on(config.addr,config.port)?
     defer { std.sys.Net.close_quiet(move listener) }
     let port = std.sys.Net.local_port(listener)?
+    door.port.store(port,.Release)
     let (cycle,reactor,transport) = http.SignalCycle.open(listener,signals,http.ServeOptions {
         max_conns: connections, tick_ms: .Some(100),
         config: .{ max_body: BODY_LIMIT, idle_ms: 120_000, read_progress_ms: 15_000, queue_at_cap: true },
@@ -76,26 +77,27 @@ priv fn serve(config: Config, token: str, connections: u64, hub: std.sync.Mutex<
     std.sys.Stdio.eprintln("Listening on http://$host:$port")
     let ok = scope {
         let writer_task = fork {
-            provide { Outgoing(handle,notices) } { writer(stats,wake,ch,config.keep,handle) }
+            provide { Outgoing(handle,notices) } { writer(stats,wake,ch,door,config.keep,handle) }
         }
-        let r1 = fork { reader(reads,ch,handle,stats,hub,about) }
-        let r2 = fork { reader(reads,ch,handle,stats,hub,about) }
+        let r1 = fork { reader(reads,ch,handle,door,stats,hub,about) }
+        let r2 = fork { reader(reads,ch,handle,door,stats,hub,about) }
         let workers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         for _ in 0u64..config.workers {
-            let task = fork { decoder(writes,ch,handle,config.tls) }
+            let task = fork { decoder(writes,ch,handle,door,config.tls) }
             workers.push_linear(move task)
         }
         let delivery = fork {
             push_loop(stats,wake,ch,handle,config.tls,scheduler_done)
             delivery_done.notify_all()
         }
-        let clean = provide { Connections(connections,peers), Lane(reads,writes,queries,mutations,handle), Api(token,port,queries,mutations,stream_limit(connections),hub), http.SseHub.None, http.PipeLane.None } {
+        let clean = provide { Connections(connections,peers), Lane(reads,writes,queries,mutations,handle), Api(door,queries,mutations,stream_limit(connections),hub), http.SseHub.None, http.PipeLane.None } {
             try {
                 let router = http.compile_exchange()?
                 let session = http.ExchangeSession.new()
                 defer session.close()
                 let rid = reactor.id()
                 defer { reactor.release_pipe_lane(); http.WorkerLane.release_reactor(rid); http.SseHub.release_reactor(rid) }
+                let known = keys_version(door)
                 while !reactor.is_drained() {
                     let now = cycle.begin(mut reactor,mut transport,signals)?
                     if reactor.is_draining() { stop_server(handle) }
@@ -111,6 +113,12 @@ priv fn serve(config: Config, token: str, connections: u64, hub: std.sync.Mutex<
                         for _ in 0..8 { if notices.try_recv().is_err() { break } }
                         .Some(Notice.Refresh)
                     } else { notices.try_recv().ok() }
+                    // After taking the notice, so that no stream gets what its token has lost the right to.
+                    let version = keys_version(door)
+                    if version != known {
+                        known = version
+                        std.sync.Mutex.with(hub, |mut subs: std.Map<u64,Subscriber>| { close_stale(mut reactor,transport,subs,door) })
+                    }
                     if notice is .Some(n) {
                         std.sync.Mutex.with(hub, |mut subs: std.Map<u64,Subscriber>| {
                             fanout(mut reactor,transport,now.ms,subs,n)
@@ -188,7 +196,9 @@ priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks,
             defer { let _ = peers.into_inner() }
             let counts = std.sync.Mutex.new(stats()?)
             defer { let _ = counts.into_inner() }
-            serve(config,token,connections,hub,peers,counts,Vitals { path: path.clone(), started_ms: now_ms() })?
+            let door = open_door(token)?
+            defer close_door(move door)
+            serve(config,door,connections,hub,peers,counts,Vitals { path: path.clone(), started_ms: now_ms() })?
         }
         checkpoint()?
     }

@@ -3,7 +3,7 @@ namespace systole.app
 priv const VERSION: str = "0.2.0"
 
 priv fn usage() -> Stop {
-    Stop { message: "Usage: systole serve | enqueue <queue> [json] [--group G] [--name N] [--key K] [--on-duplicate keep|replace] [--delay 5m] [--on-lost retry|hold] [--after ID,ID] [--when completed|finished] | queues | jobs [--queue Q] [--group G] [--key K] [--state S] | job <id> | run <id> | retry <id> | cancel <id> | settle <id> [json] | mcp | version" }
+    Stop { message: "Usage: systole serve | enqueue <queue> [json] [--group G] [--name N] [--key K] [--on-duplicate keep|replace] [--delay 5m] [--on-lost retry|hold] [--after ID,ID] [--when completed|finished] | queues | jobs [--queue Q] [--group G] [--key K] [--state S] | job <id> | run <id> | retry <id> | cancel <id> | settle <id> [json] | token add <name> --access A,A [--queue Q]... [--renew] | token list | token remove <name> | mcp | version" }
 }
 
 priv fn duration(s: str) -> i64 fails { Stop } {
@@ -74,6 +74,35 @@ priv fn stdio(base: str, token: str) needs { http.Client, std.sys.Stdio } fails 
     rpc_line(base,token,buf)?
 }
 
+/// `token add`, `token list` and `token remove`.
+priv fn token_request(args: Vec<str>, base: str) -> http.ClientRequest fails { Stop } {
+    let cmd = args.get_view(1) ?? fail usage()
+    if cmd == "list" && args.len() == 2 { return http.ClientRequest.get("$base/v1/tokens") }
+    let name = args.get_view(2) ?? fail usage()
+    if name.starts_with("--") { fail usage() }
+    let url = "$base/v1/tokens/"
+    std.enc.push_percent(mut url,name,.Component)
+    if cmd == "remove" && args.len() == 3 { return http.ClientRequest.delete(url) }
+    if cmd != "add" { fail usage() }
+    let queues: Vec<str> = []
+    let access: Vec<str> = []
+    let renew = false
+    let i: u64 = 3
+    while i < args.len() {
+        let flag = args.get_view(i) ?? fail usage()
+        i += 1
+        if flag == "--renew" { renew = true; continue }
+        let v = args.get_view(i) ?? fail usage()
+        i += 1
+        match flag {
+            "--queue" => queues.push(v.to_owned()),
+            "--access" => access = v.to_owned().split(","),
+            _ => fail usage(),
+        }
+    }
+    http.ClientRequest.put(url).with_json_body("{\"queues\":${json(queues)},\"access\":${json(access)},\"renew\":$renew}")
+}
+
 priv fn client_request(args: Vec<str>, base: str) -> http.ClientRequest fails { Stop } {
     let cmd = args.get_view(0) ?? fail usage()
     if cmd == "queues" && args.len() == 1 { return http.ClientRequest.get("$base/v1/queues") }
@@ -91,6 +120,7 @@ priv fn client_request(args: Vec<str>, base: str) -> http.ClientRequest fails { 
         }
         return http.ClientRequest.get(url)
     }
+    if cmd == "token" { return token_request(args,base)? }
     let arg = args.get_view(1) ?? fail usage()
     if cmd == "enqueue" {
         let body = "{\"queue\":${json(arg)}"

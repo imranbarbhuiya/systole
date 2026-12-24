@@ -1,0 +1,231 @@
+namespace systole.core
+
+// What an app's token may do, and where. The writer looks a token up in the same transaction as the
+// op it asks for, so a token that was changed or removed before that has no more to say.
+
+@derive(Copy, Eq, Show)
+pub enum Right {
+    /// Add jobs.
+    Enqueue,
+    /// Claim jobs, and everything a lease allows.
+    Work,
+    /// Jobs, queues, schedules and events.
+    Read,
+    /// Cancel, retry, run, settle and signal jobs, queue settings and schedules.
+    Manage,
+    /// The metrics, which cover all queues.
+    Metrics,
+}
+
+/// Every right in `access` holds for every queue in `queues`.
+@derive(Eq, Show)
+pub struct Rights {
+    /// Names, or beginnings of names that end in `*`.
+    pub queues: Vec<str>,
+    pub access: Vec<Right>,
+}
+
+pub fn Rights.has(r: Rights, right: Right) -> bool { r.access.contains(right) }
+
+/// Whether it has any business with this queue.
+pub fn Rights.covers(r: Rights, queue: str) -> bool {
+    for p in r.queues {
+        if p == queue || (p.ends_with("*") && queue.starts_with(p[0..p.len() - 1])) { return true }
+    }
+    false
+}
+
+/// What a caller can reach.
+@derive(Eq, Show)
+pub enum Scope {
+    All,
+    Only { rights: Rights },
+}
+
+pub fn Scope.has(s: Scope, right: Right) -> bool {
+    match s { .All => true, .Only { rights } => rights.has(right) }
+}
+
+pub fn Scope.covers(s: Scope, queue: str) -> bool {
+    match s { .All => true, .Only { rights } => rights.covers(queue) }
+}
+
+pub fn Scope.may(s: Scope, right: Right, queue: str) -> bool { s.has(right) && s.covers(queue) }
+
+/// Who asks for an op.
+@derive(Eq, Show)
+pub enum Caller {
+    /// Somebody who may do everything.
+    Main,
+    /// An app, by the hash of its token.
+    Token { hash: str },
+}
+
+@derive(Eq, Show)
+pub struct NewToken {
+    pub name: str,
+    pub rights: Rights,
+    /// A fresh secret and its hash. They are used for a new name, or with `renew`.
+    pub secret: str,
+    pub hash: str,
+    pub renew: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct Token {
+    pub name: str,
+    pub hash: str,
+    pub rights: Rights,
+    pub created_at: i64,
+}
+
+priv const MAX_TOKENS: i64 = 1_000
+priv const MAX_TOKEN_QUEUES: u64 = 100
+
+pub fn right_name(r: Right) -> str {
+    match r { .Enqueue => "enqueue", .Work => "work", .Read => "read", .Manage => "manage", .Metrics => "metrics" }
+}
+
+pub fn right_of(name: str) -> Option<Right> {
+    match name {
+        "enqueue" => .Some(.Enqueue),
+        "work" => .Some(.Work),
+        "read" => .Some(.Read),
+        "manage" => .Some(.Manage),
+        "metrics" => .Some(.Metrics),
+        _ => .None,
+    }
+}
+
+@derive(sql.Row)
+priv struct TokenRow {
+    priv name: str,
+    priv hash: str,
+    priv queues: str,
+    priv access: str,
+    priv created_at: i64,
+}
+
+/// No queue name has a newline.
+priv fn rights_of(queues: str, access: str) -> Rights fails { sql.Error } {
+    let r = Rights { queues: [], access: [] }
+    if !queues.is_empty() { for q in queues.split("\n") { r.queues.push(q.clone()) } }
+    for a in access.split(",") { r.access.push(right_of(a) ?? fail .Decode) }
+    sane((try check_rights(r)).is_ok())?
+    r
+}
+
+priv fn check_rights(r: Rights) fails { Refusal } {
+    if r.access.is_empty() { fail invalid("a token must have at least one kind of access") }
+    let only_metrics = r.access.len() == 1 && r.has(.Metrics)
+    if r.queues.is_empty() && !only_metrics { fail invalid("a token must name at least one queue") }
+    if r.queues.len() > MAX_TOKEN_QUEUES { fail invalid("a token must name at most 100 queues") }
+    for q in r.queues {
+        check_name("queue", q)?
+        if q[0..q.len() - 1].contains("*") { fail invalid("a token's queue can have a * only at its end") }
+    }
+}
+
+/// Every token, by name.
+pub fn list_tokens() -> Vec<Token> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT name, hash, queues, access, created_at FROM tokens ORDER BY name".query_as<TokenRow>()?
+    [Token { name: r.name.clone(), hash: r.hash.clone(), rights: rights_of(r.queues, r.access)?, created_at: r.created_at } for r in rows]
+}
+
+@derive(sql.Row)
+priv struct RightsRow { priv queues: str, priv access: str }
+
+/// `.None` if there is no such token.
+priv fn scope_of(mut g: Group, by: Caller) -> Option<Scope> needs { sql.Db } fails { sql.Error } {
+    let .Token { hash } = by else { return .Some(.All) }
+    if g.scopes.get_cloned(hash) is .Some(known) { return known }
+    let found = sql"SELECT queues, access FROM tokens WHERE hash = $hash".query_opt<RightsRow>()?
+    let scope: Option<Scope> = match found { .Some(r) => .Some(.Only { rights: rights_of(r.queues, r.access)? }), .None => .None }
+    g.scopes.insert(hash.clone(), scope.clone())
+    scope
+}
+
+priv fn forbidden(message: str) -> Refusal { Refusal.Forbidden { message: message.clone() } }
+
+priv fn need(s: Scope, right: Right) fails { Refusal } {
+    if !s.has(right) { fail forbidden("this token has no ${right_name(right)} access") }
+}
+
+/// For a queue that the caller named, so that the refusal gives nothing away.
+priv fn need_on(s: Scope, right: Right, queue: str) fails { Refusal } {
+    if !s.may(right, queue) { fail forbidden("this token has no ${right_name(right)} access to queue $queue") }
+}
+
+/// Settles before anything else whether the caller may ask for this at all, and names only queues
+/// it has a right to. What it names by id is up to `find_stored`, and schedules to `reach_schedule`.
+priv fn permit(s: Scope, op: Op) fails { Refusal } {
+    let .Only { .. } = s else { return }
+    match op {
+        .Enqueue { jobs } => { for j in jobs { need_on(s, .Enqueue, j.queue)?; if j.after is .Some(_) { need(s, .Read)? } } },
+        .EnqueueThen { jobs, then, .. } => {
+            for j in jobs {
+                need_on(s, .Enqueue, j.queue)?
+                need_on(s, .Read, j.queue)?
+            }
+            need_on(s, .Enqueue, then.queue)?
+        },
+        .Claim { queues, .. } => { for q in queues { need_on(s, .Work, q)? } },
+        .Complete { .. } | .Fail { .. } | .Heartbeat { .. } | .SaveStep { .. } | .Wait { .. } => need(s, .Work)?,
+        .SendSignal { .. } | .Cancel { .. } | .Retry { .. } | .Run { .. } | .Settle { .. } => need(s, .Manage)?,
+        .CancelKey { queue, .. } | .RunKey { queue, .. } => need_on(s, .Manage, queue)?,
+        .PatchQueue { name, patch } => {
+            need_on(s, .Manage, name)?
+            // It makes the server call an address.
+            if !(patch.push is .Keep) { fail forbidden("only the main token may set push") }
+        },
+        .PutSchedule { schedule } => need_on(s, .Manage, schedule.job.queue)?,
+        .DeleteSchedule { .. } | .RunSchedule { .. } => need(s, .Manage)?,
+        .PutToken { .. } | .DeleteToken { .. } => fail forbidden("only the main token may do this"),
+    }
+}
+
+/// Creates a token, or changes what it may do. Only a new secret is ever given out.
+priv fn put_token(mut g: Group, t: NewToken) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    check_name("token", t.name)?
+    check_new_name("token", t.name)?
+    check_rights(t.rights)?
+    let queues = std.text.join(t.rights.queues, "\n")
+    let access = std.text.join([right_name(a) for a in t.rights.access], ",")
+    let known = sql"SELECT id FROM tokens WHERE name = ${t.name}".scalar_opt<i64>()?
+    if known is .None && sql"SELECT count(*) FROM tokens".scalar<i64>()? >= MAX_TOKENS {
+        fail Refusal.Conflict { message: "there are already $MAX_TOKENS tokens" }
+    }
+    g.scopes = std.BTreeMap.new()
+    if known is .Some(id) {
+        let _ = sql"UPDATE tokens SET queues = $queues, access = $access WHERE id = $id".exec()?
+        if !t.renew { return .Token { secret: .None } }
+        let _ = sql"UPDATE tokens SET hash = ${t.hash} WHERE id = $id".exec()?
+    } else {
+        let _ = sql"INSERT INTO tokens(name, hash, queues, access, created_at) VALUES(${t.name}, ${t.hash}, $queues, $access, ${g.now_ms})".exec()?
+    }
+    .Token { secret: .Some(t.secret.clone()) }
+}
+
+priv fn delete_token(mut g: Group, name: str) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    if sql"DELETE FROM tokens WHERE name = $name".exec()? == 0 { fail Refusal.NotFound }
+    g.scopes = std.BTreeMap.new()
+    .Done
+}
+
+/// The part of a `WHERE` that leaves out other queues' rows. The plus keeps the planner from
+/// reading each queue's jobs one by one, which gives up the order by id.
+priv fn within_scope(s: Scope) -> sql.Query {
+    let .Only { rights } = s else { return sql.frag("") }
+    let any: Vec<sql.Query> = []
+    for q in rights.queues {
+        if q.ends_with("*") {
+            // `substr` counts characters. An empty beginning matches everything.
+            let start = q[0..q.len() - 1]
+            let n: i64 = 0
+            for _ in start.chars() { n += 1 }
+            any.push(sql"substr(queue, 1, $n) = $start")
+        } else { any.push(sql"+queue = $q") }
+    }
+    if any.is_empty() { any.push(sql.frag("0")) }
+    sql.or_all(any)
+}

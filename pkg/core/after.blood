@@ -9,14 +9,15 @@ namespace systole.core
 // the ending knows, so a job that ended, was retried and is waited for again isn't confused.
 
 /// Another job, as somebody who wants to wait for it sees it.
-@derive(sql.Row, Copy)
+@derive(sql.Row)
 priv struct Target {
+    priv queue: str,
     priv state: i64,
     priv awaited: bool,
 }
 
 priv fn find_target(id: i64) -> Option<Target> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT state, awaited FROM jobs WHERE id = $id".query_opt<Target>()?
+    sql"SELECT queue, state, awaited FROM jobs WHERE id = $id".query_opt<Target>()?
 }
 
 /// Whether a job in this state is no longer waited for.
@@ -32,11 +33,12 @@ priv struct Follower {
 }
 
 /// Checks what the jobs of one request wait for. Most requests have nothing of the kind.
-priv fn check_after(jobs: Vec<NewJob>, then: Option<Follower>, now: i64) needs { sql.Db } fails { sql.Error, Refusal } {
+priv fn check_after(g: Group, jobs: Vec<NewJob>, then: Option<Follower>) needs { sql.Db } fails { sql.Error, Refusal } {
     if then is .None {
         for j in jobs { if j.after is .Some(_) { break } } else { return }
     }
     // Jobs with a unique key that is taken, by an older job or by one before them, link nothing.
+    let now = g.now_ms
     let keys: std.BTreeMap<str, i64> = std.BTreeMap.new()
     let older: Vec<i64> = []
     let added: std.BTreeMap<i64, i64> = std.BTreeMap.new()
@@ -52,7 +54,9 @@ priv fn check_after(jobs: Vec<NewJob>, then: Option<Follower>, now: i64) needs {
             total += ids.len()
             if total > MAX_LINKS { fail invalid("the jobs of a batch must name at most $MAX_LINKS jobs in after together") }
             for id in ids {
-                let .Some(t) = find_target(id)? else { fail invalid("after names job $id, which doesn't exist") }
+                let absent = invalid("after names job $id, which doesn't exist")
+                let .Some(t) = find_target(id)? else { fail absent }
+                if !g.scope.may(.Read, t.queue) { fail absent }
                 if !taken { reserve(mut added, id, t.state, a.when)? }
             }
         }
@@ -107,7 +111,7 @@ priv fn link_jobs(job: i64, a: After) needs { sql.Db } fails { sql.Error } {
         let .Some(t) = find_target(id)? else { fail .Internal }
         let open = !counts_as_ended(t.state, a.when)
         let state: Option<i64> = if open { .None } else { .Some(t.state) }
-        let _ = sql"INSERT INTO links(job_id, on_id, finished, open, state) VALUES($job, $id, $finished, $open, $state)".exec()?
+        let _ = sql"INSERT INTO links(job_id, on_id, finished, open, state, queue) VALUES($job, $id, $finished, $open, $state, ${t.queue})".exec()?
         if open { add_waiter(id, t.awaited)? }
     }
 }
@@ -200,7 +204,8 @@ priv fn settle_link(mut g: Group, l: Link, e: Ending, any_end: bool) needs { sql
     sane(h.state == BLOCKED)?
     if e.state != COMPLETED && !any_end {
         let how = if e.state == FAILED { "failed" } else { "was cancelled" }
-        let error = "job ${e.job_id}, which this one waited for, $how and has been deleted"
+        // Not which one, since whoever reads this may have no right to its queue.
+        let error = "a job that this one waited for $how and has been deleted"
         let _ = sql"UPDATE jobs SET error = $error WHERE id = ${h.id}".exec()?
         end_job(mut g, h, FAILED)?
         return
@@ -223,7 +228,7 @@ priv fn unsettled_links(job: i64) -> Vec<(OldLink, Target)> needs { sql.Db } fai
     for l in sql"SELECT id, on_id, finished FROM links INDEXED BY links_job WHERE job_id = $job AND open = 0 AND state IS NULL".query_as<OldLink>()? {
         let .Some(t) = find_target(l.on_id)? else { continue }
         if !counts_as_ended(t.state, when_of(l)) && waiters_of(l.on_id)? >= MAX_AFTER {
-            fail Refusal.Conflict { message: "$MAX_AFTER jobs already wait for job ${l.on_id}" }
+            fail Refusal.Conflict { message: "$MAX_AFTER jobs already wait for a job in its after" }
         }
         out.push((l, t))
     }
@@ -249,26 +254,31 @@ priv fn relink(links: Vec<(OldLink, Target)>) -> bool needs { sql.Db } fails { s
     waits
 }
 
-@derive(sql.Row, Copy)
+@derive(sql.Row)
 priv struct AwaitedRow {
     priv id: i64,
     priv state: Option<i64>,
+    /// `.None` for a deleted job from before this was kept.
+    priv queue: Option<str>,
 }
 
 priv fn after_of(id: i64) -> sql.Query {
-    sql"SELECT links.on_id AS id, coalesce(links.state, jobs.state) AS state FROM links LEFT JOIN jobs ON jobs.id = links.on_id WHERE links.job_id = $id ORDER BY links.on_id"
+    sql"SELECT links.on_id AS id, coalesce(links.state, jobs.state) AS state, coalesce(links.queue, jobs.queue) AS queue FROM links LEFT JOIN jobs ON jobs.id = links.on_id WHERE links.job_id = $id ORDER BY links.on_id"
 }
 
-priv fn find_after(id: i64, count: i64) -> Vec<Awaited> needs { sql.Db } fails { sql.Error } {
-    awaited_of(after_of(id).query_as<AwaitedRow>()?, count)?
+priv fn find_after(s: Scope, id: i64, count: i64) -> Option<Vec<Awaited>> needs { sql.Db } fails { sql.Error } {
+    awaited_of(s, after_of(id).query_as<AwaitedRow>()?, count)?
 }
 
-priv fn awaited_of(rows: Vec<AwaitedRow>, count: i64) -> Vec<Awaited> fails { sql.Error } {
+/// Leaves out jobs of queues that the caller has no right to. `.None` if that leaves nothing, as if
+/// the job had never waited.
+priv fn awaited_of(scope: Scope, rows: Vec<AwaitedRow>, count: i64) -> Option<Vec<Awaited>> fails { sql.Error } {
     sane(rows.len().to_i64() == count)?
     let out: Vec<Awaited> = Vec.with_capacity(rows.len())
     for r in rows {
         let state: Option<State> = match r.state { .Some(s) => .Some(state_of(s)?), .None => .None }
+        if scope is .Only { .. } && !(r.queue is .Some(q) && scope.covers(q)) { continue }
         out.push(Awaited { id: r.id, state })
     }
-    out
+    if out.is_empty() { .None } else { .Some(out) }
 }

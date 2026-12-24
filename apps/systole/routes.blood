@@ -31,37 +31,65 @@ priv const RUN: u32 = 28
 priv const RUN_KEY: u32 = 29
 priv const CANCEL_KEY: u32 = 30
 priv const SETTLE: u32 = 31
+priv const TOKENS: u32 = 32
+priv const PUT_TOKEN: u32 = 33
+priv const DELETE_TOKEN: u32 = 34
+
+priv struct Route { method: http.Method, path: str, id: u32, need: Need }
+
+// tests/tokens.mjs reads this table, and fails for a route that it has no case for.
+priv const ROUTES: [Route; 34] = [
+    Route { method: .Get, path: "/", id: ROOT, need: .Public },
+    Route { method: .Get, path: "/healthz", id: HEALTH, need: .Public },
+    Route { method: .Get, path: "/readyz", id: READY, need: .Valid },
+    Route { method: .Get, path: "/metrics", id: METRICS, need: .Access(.Metrics) },
+    Route { method: .Get, path: "/v1/events", id: EVENTS, need: .Listen },
+    Route { method: .Post, path: "/v1/jobs", id: ENQUEUE, need: .Access(.Enqueue) },
+    Route { method: .Post, path: "/v1/jobs/batch", id: BATCH, need: .Access(.Enqueue) },
+    Route { method: .Get, path: "/v1/jobs", id: JOBS, need: .Access(.Read) },
+    Route { method: .Get, path: "/v1/jobs/{id}", id: JOB, need: .Access(.Read) },
+    Route { method: .Post, path: "/v1/jobs/{id}/cancel", id: CANCEL, need: .Access(.Manage) },
+    Route { method: .Post, path: "/v1/jobs/{id}/retry", id: RETRY, need: .Access(.Manage) },
+    Route { method: .Post, path: "/v1/jobs/{id}/run", id: RUN, need: .Access(.Manage) },
+    Route { method: .Post, path: "/v1/jobs/{id}/settle", id: SETTLE, need: .Access(.Manage) },
+    Route { method: .Post, path: "/v1/jobs/cancel", id: CANCEL_KEY, need: .Access(.Manage) },
+    Route { method: .Post, path: "/v1/jobs/run", id: RUN_KEY, need: .Access(.Manage) },
+    Route { method: .Post, path: "/v1/claim", id: CLAIM, need: .Access(.Work) },
+    Route { method: .Post, path: "/v1/jobs/{id}/complete", id: COMPLETE, need: .Access(.Work) },
+    Route { method: .Post, path: "/v1/complete", id: COMPLETE_MANY, need: .Access(.Work) },
+    Route { method: .Post, path: "/v1/jobs/{id}/fail", id: FAIL_JOB, need: .Access(.Work) },
+    Route { method: .Post, path: "/v1/jobs/{id}/heartbeat", id: HEARTBEAT, need: .Access(.Work) },
+    Route { method: .Put, path: "/v1/jobs/{id}/steps/{key}", id: SAVE_STEP, need: .Access(.Work) },
+    Route { method: .Post, path: "/v1/jobs/{id}/wait", id: WAIT, need: .Access(.Work) },
+    Route { method: .Post, path: "/v1/jobs/{id}/signals/{name}", id: SIGNAL, need: .Access(.Manage) },
+    Route { method: .Get, path: "/v1/queues", id: QUEUES, need: .Access(.Read) },
+    Route { method: .Get, path: "/v1/queues/{q}", id: QUEUE, need: .Access(.Read) },
+    Route { method: .Put, path: "/v1/queues/{q}", id: PATCH_QUEUE, need: .Access(.Manage) },
+    Route { method: .Get, path: "/v1/schedules", id: SCHEDULES, need: .Access(.Read) },
+    Route { method: .Put, path: "/v1/schedules/{name}", id: PUT_SCHEDULE, need: .Access(.Manage) },
+    Route { method: .Delete, path: "/v1/schedules/{name}", id: DELETE_SCHEDULE, need: .Access(.Manage) },
+    Route { method: .Post, path: "/v1/schedules/{name}/run", id: RUN_SCHEDULE, need: .Access(.Manage) },
+    Route { method: .Post, path: "/mcp", id: MCP, need: .Valid },
+    Route { method: .Get, path: "/v1/tokens", id: TOKENS, need: .Main },
+    Route { method: .Put, path: "/v1/tokens/{name}", id: PUT_TOKEN, need: .Main },
+    Route { method: .Delete, path: "/v1/tokens/{name}", id: DELETE_TOKEN, need: .Main },
+]
+
+priv fn need_of(route: u32) -> Need {
+    // It matched nothing and gets a 404.
+    if route == http.NO_ROUTE { return .Valid }
+    for i in 0..ROUTES.len { if ROUTES[i].id == route { return ROUTES[i].need } }
+    .Main
+}
+
+priv fn policy(r: Route) -> http.RoutePolicy {
+    if r.id == ROOT || r.id == HEALTH { return .{ body_plan: .Discard } }
+    if r.id == EVENTS { return .{ route_kind: .Sse, body_plan: .Discard } }
+    if r.id == BATCH || r.id == COMPLETE_MANY { return .{ max_body: .Some(BATCH_LIMIT + 1), body_plan: .Worker {} } }
+    if r.path.contains("{") { return .{ encoding: .Encoded, body_plan: .Worker {} } }
+    .{ body_plan: .Worker {} }
+}
 
 priv fn register(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    b.add_with_plan(.Get, "/", ROOT, .Discard)?
-    b.add_with_plan(.Get, "/healthz", HEALTH, .Discard)?
-    b.add_with_plan(.Get, "/readyz", READY, .Worker {})?
-    b.add_with_plan(.Get, "/metrics", METRICS, .Worker {})?
-    b.add(.Get, "/v1/events", EVENTS, http.RoutePolicy { route_kind: .Sse, body_plan: .Discard })?
-    b.add_with_plan(.Post, "/v1/jobs", ENQUEUE, .Worker {})?
-    b.add(.Post, "/v1/jobs/batch", BATCH, http.RoutePolicy { max_body: .Some(BATCH_LIMIT + 1), body_plan: .Worker {} })?
-    b.add_with_plan(.Get, "/v1/jobs", JOBS, .Worker {})?
-    b.add(.Get, "/v1/jobs/{id}", JOB, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add(.Post, "/v1/jobs/{id}/cancel", CANCEL, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add(.Post, "/v1/jobs/{id}/retry", RETRY, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add(.Post, "/v1/jobs/{id}/run", RUN, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add(.Post, "/v1/jobs/{id}/settle", SETTLE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add_with_plan(.Post, "/v1/jobs/cancel", CANCEL_KEY, .Worker {})?
-    b.add_with_plan(.Post, "/v1/jobs/run", RUN_KEY, .Worker {})?
-    b.add_with_plan(.Post, "/v1/claim", CLAIM, .Worker {})?
-    b.add(.Post, "/v1/jobs/{id}/complete", COMPLETE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add(.Post, "/v1/complete", COMPLETE_MANY, http.RoutePolicy { max_body: .Some(BATCH_LIMIT + 1), body_plan: .Worker {} })?
-    b.add(.Post, "/v1/jobs/{id}/fail", FAIL_JOB, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add(.Post, "/v1/jobs/{id}/heartbeat", HEARTBEAT, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add(.Put, "/v1/jobs/{id}/steps/{key}", SAVE_STEP, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add(.Post, "/v1/jobs/{id}/wait", WAIT, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add(.Post, "/v1/jobs/{id}/signals/{name}", SIGNAL, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add_with_plan(.Get, "/v1/queues", QUEUES, .Worker {})?
-    b.add(.Get, "/v1/queues/{q}", QUEUE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add(.Put, "/v1/queues/{q}", PATCH_QUEUE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add_with_plan(.Get, "/v1/schedules", SCHEDULES, .Worker {})?
-    b.add(.Put, "/v1/schedules/{name}", PUT_SCHEDULE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add(.Delete, "/v1/schedules/{name}", DELETE_SCHEDULE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add(.Post, "/v1/schedules/{name}/run", RUN_SCHEDULE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
-    b.add_with_plan(.Post, "/mcp", MCP, .Worker {})?
+    for i in 0..ROUTES.len { b.add(ROUTES[i].method,ROUTES[i].path,ROUTES[i].id,policy(ROUTES[i]))? }
 }

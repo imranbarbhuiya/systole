@@ -158,7 +158,7 @@ test "a job that is tried again waits again for what it never saw end" {
     }
 }
 
-test "retention fails what waits for a job that never completed, and says which" {
+test "retention fails what waits for a job that never completed, and says how that ended" {
     let day: i64 = 86_400_000
     provide { TestDb } {
         migrate()?
@@ -170,7 +170,7 @@ test "retention fails what waits for a job that never completed, and says which"
         assert tick(A0 + day - 1)?.jobs.is_empty()
         let _ = tick(A0 + day)?
         let d = detail(direct)?
-        assert d.job.state is .Failed && d.job.error == .Some("job 1, which this one waited for, was cancelled and has been deleted")
+        assert d.job.state is .Failed && d.job.error == .Some("a job that this one waited for was cancelled and has been deleted")
         assert d.after == .Some([Awaited { id: 1, state: .Some(.Cancelled) }, Awaited { id: 2, state: .Some(.Ready) }]) && d.attempts.is_empty()
         assert job(next)?.state is .Blocked && job(any)?.state is .Ready
         // The one that is still there can be waited for again.

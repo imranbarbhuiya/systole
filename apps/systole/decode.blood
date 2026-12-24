@@ -249,6 +249,26 @@ priv fn schedule(c: std.json.Cursor, name: str) -> systole.core.NewSchedule fail
     systole.core.NewSchedule { name: name.clone(), timing, job: new_job(c.field("job")?)?, paused }
 }
 
+/// Without its secret, which `decode_write` adds.
+priv fn token_wanted(c: std.json.Cursor, name: str) -> systole.core.NewToken fails { std.json.Bad } {
+    fields(c, ["queues","access","renew"])?
+    let rights = systole.core.Rights { queues: [], access: [] }
+    let list = c.field("access")?
+    while list.next_elem()? is .Some(v) {
+        let right = systole.core.right_of(v.as_str()?) ?? fail bad("access of enqueue, work, read, manage or metrics")
+        if rights.has(right) { fail bad("each access once") }
+        rights.access.push(right)
+    }
+    if c.get_field("queues")? is .Some(queues) {
+        while queues.next_elem()? is .Some(v) {
+            if rights.queues.len() >= 100 { fail bad("at most 100 queues") }
+            rights.queues.push(named(v.as_str()?)?)
+        }
+    }
+    let renew = if c.get_field("renew")? is .Some(b) { b.as_bool()? } else { false }
+    systole.core.NewToken { name: name.clone(), rights, secret: "", hash: "", renew }
+}
+
 priv fn operation(route: u32, arg: str, name: str, c: std.json.Cursor, tls: bool) -> systole.core.Op fails { std.json.Bad } {
     if route == ENQUEUE { return .Enqueue([new_job(c)?]) }
     if route == BATCH || route == COMPLETE_MANY { return batch(c, route == COMPLETE_MANY)? }
@@ -259,6 +279,10 @@ priv fn operation(route: u32, arg: str, name: str, c: std.json.Cursor, tls: bool
         fields(c, [])?
         if route == DELETE_SCHEDULE { return .DeleteSchedule(named(arg.clone())?) }
         return .RunSchedule(named(arg.clone())?)
+    }
+    if route == DELETE_TOKEN {
+        fields(c, [])?
+        return .DeleteToken(named(arg.clone())?)
     }
     if route == CANCEL_KEY || route == RUN_KEY {
         fields(c, ["queue","unique_key"])?

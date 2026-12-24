@@ -183,7 +183,7 @@ priv fn m_forget(mut m: Model, state: State, keep: i64, now: i64) {
             }
             if !unmet { continue }
             let how = if state is .Failed { "failed" } else { "was cancelled" }
-            m.jobs[i].d.job.error = .Some("job $id, which this one waited for, $how and has been deleted")
+            m.jobs[i].d.job.error = .Some("a job that this one waited for $how and has been deleted")
             m_end(mut m, i, .Failed, now)
         }
     }
@@ -548,6 +548,8 @@ priv fn m_apply(mut m: Model, op: Op, now: i64) -> Reply needs { sql.Db, std.tes
             let .Some(i) = m_schedule(m, name) else { return refused(.NotFound) }
             .Enqueued { jobs: [m_fire(mut m, i, now)] }
         },
+        // `rights_tests.blood` has these.
+        .PutToken { .. } | .DeleteToken { .. } => refused(.NotFound),
     }
 }
 

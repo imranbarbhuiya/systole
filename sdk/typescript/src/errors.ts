@@ -2,6 +2,7 @@
 export type ApiErrorCode =
   | "invalid"
   | "unauthorized"
+  | "forbidden"
   | "not_found"
   | "conflict"
   | "lease_lost"
@@ -18,6 +19,7 @@ export type ErrorCode = ApiErrorCode | "network" | "unexpected_response";
 const API_CODES: ReadonlySet<string> = new Set<ApiErrorCode>([
   "invalid",
   "unauthorized",
+  "forbidden",
   "not_found",
   "conflict",
   "lease_lost",

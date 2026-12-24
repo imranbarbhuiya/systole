@@ -361,7 +361,7 @@ function needToken() {
 	const input = h('input', { type: 'password', name: 'token', required: true, autocomplete: 'off', autofocus: true });
 	asking = dialog({
 		title: 'Token needed', ok: 'Continue',
-		body: [h('p', token ? 'The server refused that token. ' : '', 'Enter the value of SYSTOLE_TOKEN. It is kept for this tab only.'), field('Token', input)],
+		body: [h('p', token ? 'The server refused that token. ' : '', 'Enter the value of SYSTOLE_TOKEN or an app\'s token. It is kept for this tab only.'), field('Token', input)],
 		run: () => { keep(sessionStorage, 'systole.token', (token = input.value.trim())); },
 	}).then((v) => {
 		asking = null;
@@ -438,6 +438,8 @@ async function listen() {
 			if (used === token) await needToken().catch(() => {});
 			return declined ? undefined : listen();
 		}
+		// An app's token that may not read. Asking again changes nothing.
+		if (res.status === 403) return conn('locked');
 		if (!res.ok || !res.body) throw 0;
 		live.tries = 0;
 		live.heard = Date.now();
@@ -510,17 +512,18 @@ async function refresh() {
 	gap = Math.min(15000, Math.max(1500, 4 * (last - t0)));
 	if (dirty) poke();
 }
+const needsOther = (e) => e.code === 'unauthorized' || e.code === 'forbidden';
 function problem(e) {
 	return h('div.card.state', { role: 'alert' }, h('b', e.status === 404 ? 'Not found' : "This couldn't be loaded"), h('p', { dir: 'auto' }, e.message),
 		e.status === 404 && h('p', 'Finished jobs are deleted once their keeping time has passed.'),
-		h('div', e.code === 'unauthorized' ? btn('Enter token', enterToken, 'go', 'retry') : btn('Try again', () => poke(true), '', 'retry')));
+		h('div', needsOther(e) ? btn('Enter token', enterToken, 'go', 'retry') : btn('Try again', () => poke(true), '', 'retry')));
 }
 function notice(e, at) {
 	const el = $('#notice');
 	if (!e) return el?.remove();
 	const box = el || h('p.notice', { id: 'notice', role: 'status' });
 	const text = `Not updating: ${e.message} Showing what was loaded at ${tf.format(at)}.`;
-	if (box.firstChild?.textContent !== text) box.replaceChildren(h('span.grow', text), e.code === 'unauthorized' ? btn('Enter token', enterToken, 'sm') : btn('Try again', () => poke(true), 'sm'));
+	if (box.firstChild?.textContent !== text) box.replaceChildren(h('span.grow', text), needsOther(e) ? btn('Enter token', enterToken, 'sm') : btn('Try again', () => poke(true), 'sm'));
 	if (!el) $('#main').prepend(box);
 }
 const loading = () => h('p.state.wait', 'Loading…');
@@ -1153,6 +1156,6 @@ listen();
 </html>
 "##)
         .with_content_type("text/html; charset=utf-8")
-        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-sPUewOG+VUDO6Q4+GMweIsOc2fpbGgBSnyL88/8N1e0='; style-src 'sha256-CcfsE5PvchUZn9/lmQtQ9mkRTdoLyO2UUXVehKZAhmI='"#)
+        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-cX06/1ibhubqlT8fgvz8Scr18Rf7Bz55iiJxuMx1Onk='; style-src 'sha256-CcfsE5PvchUZn9/lmQtQ9mkRTdoLyO2UUXVehKZAhmI='"#)
         .with_header("X-Content-Type-Options", "nosniff")
 }

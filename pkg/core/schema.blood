@@ -134,13 +134,25 @@ priv const V3: str = """
     )
     """
 
-priv const LATEST: i64 = 3
+// A token is kept as its hash. `links.queue` is the queue of `on_id`, for when that job is gone.
+priv const V4: str = """
+    ALTER TABLE links ADD COLUMN queue TEXT;
+    CREATE TABLE tokens(
+      id INTEGER PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL,
+      queues TEXT NOT NULL, access TEXT NOT NULL, created_at INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX tokens_name ON tokens(name);
+    CREATE UNIQUE INDEX tokens_hash ON tokens(hash)
+    """
+
+priv const LATEST: i64 = 4
 
 priv fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "tables", up: V1 },
         sql.Migration { version: 2, name: "groups", up: V2 },
         sql.Migration { version: 3, name: "outcomes", up: V3 },
+        sql.Migration { version: 4, name: "tokens", up: V4 },
     ]
 }
 

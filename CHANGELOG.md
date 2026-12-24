@@ -8,8 +8,11 @@
 - **Replace a waiting job.** `on_duplicate: "replace"` puts new values into the job that has the `unique_key`, as long as no worker has had it. Jobs can also be found, cancelled and started by their key.
 - **Run a delayed job now**, also one that waits for its next retry.
 - **Run a job when others are done.** `after` names up to 1,000 jobs, and `then` adds one job after a whole batch.
+- **A token for each app**, for the queues you name and only to add, work, read or manage jobs or to read metrics. Jobs of other queues don't exist for it, in the API, the event stream, the dashboard or MCP. [How it works](docs/design.md#tokens-for-apps).
 - The dashboard shows held and blocked jobs and what a blocked job waits for. It can start a delayed job, and settle a held one.
 - The command line has `run` and `settle`, agents have `run_job` and `settle_job`, and metrics count held attempts and held and blocked jobs.
+- A job that failed because one it waited for was deleted no longer names that job in its error. Its `after` list still does.
+- A `refresh` event after a large batch goes only to the listeners of its queues. There is a new error code, `forbidden`.
 - Answers to an enqueue say whether a job was `replaced`. `counts` has `held` and `blocked`, and jobs have `on_lost` and `after`.
 - New queues and schedules can't have a backslash in their name: no path could reach them. Existing ones keep working.
 - **[Python client and worker](sdk/python/README.md)** for plain functions and asyncio. Install with `pip install systole-client`.

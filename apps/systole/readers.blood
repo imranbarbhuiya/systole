@@ -1,9 +1,9 @@
 namespace systole.app
 
-priv fn read_request(route: u32, move arg: str, move pairs: Vec<(str,str)>) -> Answer
+priv fn read_request(who: Who, route: u32, move arg: str, move pairs: Vec<(str,str)>) -> Answer
     needs { sql.Db, std.sys.Stdio, std.sys.Clock }
 {
-    read_api(route,arg,pairs) catch {
+    read_api(who,route,arg,pairs) catch {
         std.json.Bad { expected, .. } => invalid("Expected $expected"),
         err => {
             std.sys.Stdio.eprintln("Read failed ($err)")
@@ -12,13 +12,13 @@ priv fn read_request(route: u32, move arg: str, move pairs: Vec<(str,str)>) -> A
     }
 }
 
-priv fn query(ch: std.sync.Channel<Request>, handle: Control, route: u32, req: http.Request) -> Answer
+priv fn query(ch: std.sync.Channel<Request>, handle: Control, who: Who, route: u32, req: http.Request) -> Answer
     needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { std.json.Bad }
 {
     if route == READY && stopping(handle) { return overloaded() }
     if req.body_bytes().len() > limit(route) { return too_large() }
-    if route == MCP { return rpc(ch,req.body_bytes()) }
-    read_request(route,param(req,0)?,params(req)?)
+    if route == MCP { return rpc(ch,who,req.body_bytes()) }
+    read_request(who,route,param(req,0)?,params(req)?)
 }
 
 priv fn read_metrics(stats: std.sync.Mutex<Stats>, hub: std.sync.Mutex<std.Map<u64,Subscriber>>, about: Vitals) -> http.Response
@@ -33,19 +33,27 @@ priv fn read_metrics(stats: std.sync.Mutex<Stats>, hub: std.sync.Mutex<std.Map<u
     http.Response.text(200,text).with_content_type("text/plain; version=0.0.4; charset=utf-8")
 }
 
-priv fn reader(reads: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: Control,
+priv fn reader(reads: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: Control, door: Door,
                stats: std.sync.Mutex<Stats>, hub: std.sync.Mutex<std.Map<u64,Subscriber>>, about: Vitals)
     needs { sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
 {
     while true {
         let item = reads.recv() ?? break
         let Work { route, req, job } = move item
+        let who = match enter(door,route,req) {
+            .Ok(w) => w.clone(),
+            .Err(why) => {
+                let _ = job.complete(.Reply(response(why.clone())))
+                wake_server(handle)
+                continue
+            },
+        }
         if route == METRICS {
             let _ = job.complete(.Reply(read_metrics(stats,hub,about)))
             wake_server(handle)
             continue
         }
-        let a = query(ch,handle,route,req) catch {
+        let a = query(ch,handle,who,route,req) catch {
             std.json.Bad { expected, .. } => invalid("Expected $expected"),
         }
         let resp = if a.status == 202 { http.Response.empty(202) } else { response(move a) }

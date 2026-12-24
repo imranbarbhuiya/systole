@@ -10,11 +10,11 @@ priv layer FailCommit: sql.Db needs { sql.Db } {
 }
 
 priv fn pending(id: i64, answer: std.sync.Channel<systole.core.Reply>) -> Request {
-    Request { op: .Cancel(id), answer: .Waiter(answer.sink()) }
+    Request { by: .Main, op: .Cancel(id), answer: .Waiter(answer.sink()) }
 }
 
 priv fn enqueue_for_test(answer: std.sync.Channel<systole.core.Reply>) -> Request {
-    Request { op: .Enqueue([systole.core.NewJob { queue: "q" }]), answer: .Waiter(answer.sink()) }
+    Request { by: .Main, op: .Enqueue([systole.core.NewJob { queue: "q" }]), answer: .Waiter(answer.sink()) }
 }
 
 /// Jobs added to queue `q`, and commits timed.
@@ -44,6 +44,8 @@ test "a refusal leaves the other request committed and each gets its own answer"
     provide { std.sys.Host, sql.sqlite.Memory, SystemZones, IgnoreHints } {
         durable()?
         systole.core.migrate()?
+        let door = open_door("main")?
+        defer close_door(move door)
         let counts = std.sync.Mutex.new(stats()?)
         defer { let _ = counts.into_inner() }
         let wake = std.sync.Channel.new<bool>(1)
@@ -55,14 +57,14 @@ test "a refusal leaves the other request committed and each gets its own answer"
         let b = std.sync.Channel.new<systole.core.Reply>(1)
         defer b.release()
         add_pending(ch, pending(2, b))
-        assert commit_group(counts, wake, ch, enqueue_for_test(a), 123)?.is_none()
+        assert commit_group(counts, wake, ch, door, enqueue_for_test(a), 123)?.is_none()
         assert a.try_recv() is .Ok(.Enqueued)
         assert systole.core.find_job(1)?.is_some()
         assert wake.try_recv() is .Ok(false)
         assert b.try_recv() is .Ok(.Refused(.NotFound))
         assert counted(counts) == (1, 1)
         // A group of refusals writes nothing, so it is no commit to time.
-        assert commit_group(counts, wake, ch, pending(3, b), 124)?.is_none()
+        assert commit_group(counts, wake, ch, door, pending(3, b), 124)?.is_none()
         assert counted(counts) == (1, 1)
     }
 }
@@ -71,6 +73,8 @@ test "a failed commit withholds every reply and closes admission" {
     provide { std.sys.Host, sql.sqlite.Memory, SystemZones, IgnoreHints } {
         durable()?
         systole.core.migrate()?
+        let door = open_door("main")?
+        defer close_door(move door)
         let counts = std.sync.Mutex.new(stats()?)
         defer { let _ = counts.into_inner() }
         let wake = std.sync.Channel.new<bool>(1)
@@ -82,9 +86,9 @@ test "a failed commit withholds every reply and closes admission" {
         let b = std.sync.Channel.new<systole.core.Reply>(1)
         defer b.release()
         add_pending(ch, pending(2, b))
-        assert (try submit(ch, .Cancel(3))) is .Err(.Overloaded)
+        assert (try submit(ch, .Main, .Cancel(3))) is .Err(.Overloaded)
         provide { FailCommit } {
-            assert (try commit_group(counts, wake, ch, enqueue_for_test(a), 123)) is .Err(.Transaction)
+            assert (try commit_group(counts, wake, ch, door, enqueue_for_test(a), 123)) is .Err(.Transaction)
         }
         assert systole.core.find_job(1)?.is_none()
         assert counted(counts) == (0, 0)
@@ -93,6 +97,6 @@ test "a failed commit withholds every reply and closes admission" {
         assert b.try_recv() is .Err(.Closed)
         add_pending(ch, pending(4, a))
         stop_writer(ch)
-        assert (try submit(ch, .Cancel(5))) is .Err(.CommitUnknown)
+        assert (try submit(ch, .Main, .Cancel(5))) is .Err(.CommitUnknown)
     }
 }

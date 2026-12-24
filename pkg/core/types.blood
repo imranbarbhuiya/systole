@@ -285,6 +285,8 @@ pub enum Op {
     PutSchedule { schedule: NewSchedule },
     DeleteSchedule { name: str },
     RunSchedule { name: str },
+    PutToken { token: NewToken },
+    DeleteToken { name: str },
 }
 
 @derive(Eq, Show)
@@ -313,6 +315,8 @@ pub enum Refusal {
     LeaseLost,
     Conflict { message: str },
     Invalid { message: str },
+    /// The caller has no right to this.
+    Forbidden { message: str },
 }
 
 @derive(Copy, Eq, Show)
@@ -338,6 +342,8 @@ pub enum Reply {
     Extended { lease_until: i64, cancelled: bool },
     /// The saved result, which is the older one when the step was already saved.
     Step { result: str },
+    /// The token's secret, if it got a new one.
+    Token { secret: Option<str> },
     Done,
 }
 

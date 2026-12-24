@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main, jobs-v03]
+    branches: [main, jobs-v03, ops-v03]
   pull_request:
 permissions:
   contents: read
@@ -34,6 +34,7 @@ jobs:
       - run: node apps/systole/tests/failures.mjs ./systole
       - run: node apps/systole/tests/push.mjs ./systole
       - run: node apps/systole/tests/outcomes.mjs ./systole
+      - run: node apps/systole/tests/tokens.mjs ./systole
       - name: Upgrade the databases of earlier releases
         if: matrix.os == 'ubuntu-24.04'
         run: |

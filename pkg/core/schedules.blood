@@ -111,6 +111,8 @@ priv fn put_schedule(mut g: Group, s: NewSchedule) -> Reply needs { sql.Db, Zone
     let _ = check_job(s.job, g.now_ms)?
     let next_at = next_run(s.timing, g.now_ms, g.now_ms)?
     let old = find_schedule(s.name)?
+    // Names are the whole server's, so this one can't be had, but the other schedule stays hidden.
+    if old is .Some(r) && !g.scope.covers(r.queue) { fail Refusal.Conflict { message: "this name can't be used" } }
     if s.job.after is .Some(_) { fail invalid("a schedule's job can't have after") }
     if old is .None { check_new_name("schedule", s.name)? }
     // An older version may have saved such a queue. Saving that schedule again still works.
@@ -135,14 +137,22 @@ priv fn put_schedule(mut g: Group, s: NewSchedule) -> Reply needs { sql.Db, Zone
     .Done
 }
 
-priv fn delete_schedule(name: str) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
-    if sql"DELETE FROM schedules WHERE name = $name".exec()? == 0 { fail Refusal.NotFound }
+/// The schedule that an op names. One for another queue doesn't exist for its caller.
+priv fn reach_schedule(g: Group, name: str) -> ScheduleRow needs { sql.Db } fails { sql.Error, Refusal } {
+    let .Some(r) = find_schedule(name)? else { fail Refusal.NotFound }
+    if !g.scope.covers(r.queue) { fail Refusal.NotFound }
+    r
+}
+
+priv fn delete_schedule(g: Group, name: str) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    let r = reach_schedule(g, name)?
+    let _ = sql"DELETE FROM schedules WHERE id = ${r.id}".exec()?
     .Done
 }
 
 /// Runs a schedule once now, paused or not. Its own times stay as they were.
 priv fn run_schedule(mut g: Group, name: str) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
-    let .Some(r) = find_schedule(name)? else { fail Refusal.NotFound }
+    let r = reach_schedule(g, name)?
     .Enqueued { jobs: [fire(mut g, r, r.next_at)?] }
 }
 

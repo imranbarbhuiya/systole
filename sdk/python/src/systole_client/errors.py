@@ -3,6 +3,7 @@ from typing import Literal, Self
 ErrorCode = Literal[
     "invalid",
     "unauthorized",
+    "forbidden",
     "not_found",
     "conflict",
     "lease_lost",

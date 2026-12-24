@@ -30,6 +30,7 @@ _STATES = frozenset(get_args(JobState))
 _STATUS = {
     "invalid": 400,
     "unauthorized": 401,
+    "forbidden": 403,
     "not_found": 404,
     "conflict": 409,
     "lease_lost": 409,

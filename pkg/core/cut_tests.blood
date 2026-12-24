@@ -86,7 +86,7 @@ priv fn outcome_steps() -> Vec<Step> {
         // Finds nothing left to tell.
         Step { at: CUT + 3_004, tick: true, links: 2 },
         // Deletes the cancelled job, so the one that needs it completed fails.
-        Step { at: CUT + 86_500_000, tick: true },
+        Step { at: CUT + 86_500_000, tick: true, ops: [.PutToken { token: NewToken { name: "app", rights: Rights { queues: ["q"], access: [.Read] }, secret: "s", hash: "h" } }] },
     ]
 }
 
@@ -114,7 +114,7 @@ priv fn commit_step(s: Step) needs { sql.Db, Zones } fails { sql.Error } {
 /// Every row, or the schema and the populated tables for an upgrade.
 priv fn digest(upgrade: bool = false) -> str needs { sql.Db } fails { sql.Error } {
     let out: str = ""
-    let tables: Vec<str> = ["jobs", "group_jobs", "group_heads", "uniques", "queues", "schedules", "steps", "signals", "attempts", "links", "waiters", "endings", "sqlite_sequence", "schema_migrations"]
+    let tables: Vec<str> = ["jobs", "group_jobs", "group_heads", "uniques", "queues", "schedules", "steps", "signals", "attempts", "links", "waiters", "endings", "tokens", "sqlite_sequence", "schema_migrations"]
     if upgrade { tables = ["sqlite_schema", "schema_migrations", "queues", "jobs", "schedules"] }
     for table in tables {
         let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT * FROM $table ORDER BY 1, 2", [], 0)? else { fail .Usage }

@@ -1,0 +1,154 @@
+namespace systole.app
+
+// Who a request comes from, and whether its route is open to them. The main token opens every
+// route. An app's token opens those its rights name, and the writer and the readers then check
+// the queue and the job. Without a main token every local caller is let in as if they had it.
+
+/// What a route takes. `Main` is the default for a route that isn't in the table.
+@derive(Copy)
+priv enum Need {
+    /// Nothing.
+    Public,
+    /// Any valid token. What it may see or do there is checked further in.
+    Valid,
+    Main,
+    Access(systole.core.Right),
+    /// Workers listen for ready jobs, others for what changes.
+    Listen,
+}
+
+/// The rights of each app's token, by its hash. The writer replaces them after a commit that
+/// changed any, before it answers.
+priv struct Keys {
+    /// Goes up with every change.
+    version: u64,
+    rights: std.SecureMap<str,systole.core.Rights>,
+}
+
+priv struct Door {
+    token: str,
+    /// Set once the server listens.
+    port: std.sync.Atomic<u16>,
+    keys: std.sync.Mutex<Keys>,
+}
+
+priv struct Who {
+    by: systole.core.Caller,
+    scope: systole.core.Scope,
+}
+
+priv const TOKEN_PREFIX: str = "systole_"
+
+priv fn main_caller() -> Who { Who { by: .Main, scope: .All } }
+
+priv fn token_hash(secret: str) -> str { std.enc.hex_str(std.crypto.sha256(secret)) }
+
+priv fn new_secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    "$TOKEN_PREFIX${std.enc.hex_str(std.sys.Random.bytes(32)?)}"
+}
+
+priv fn open_door(token: str) -> Door needs { sql.Db, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+    let keys = Keys { version: 0, rights: std.SecureMap.new<str,systole.core.Rights>()? }
+    set_keys(mut keys,systole.core.list_tokens()?)
+    Door { token: token.clone(), port: std.sync.Atomic.new<u16>(0), keys: std.sync.Mutex.new(move keys) }
+}
+
+priv fn close_door(move door: Door) {
+    let Door { keys, .. } = move door
+    let _ = keys.into_inner()
+}
+
+priv fn set_keys(mut keys: Keys, tokens: Vec<systole.core.Token>) {
+    keys.version += 1
+    keys.rights.clear()
+    for t in tokens { keys.rights.insert(t.hash.clone(),t.rights.clone()) }
+}
+
+priv fn change_keys(door: Door, tokens: Vec<systole.core.Token>) {
+    std.sync.Mutex.with(door.keys, |mut k: Keys| { set_keys(mut k,tokens) })
+}
+
+priv fn keys_version(door: Door) -> u64 { std.sync.Mutex.with(door.keys, |mut k: Keys| -> u64 { k.version }) }
+
+priv fn rights_now(door: Door, hash: str) -> Option<systole.core.Rights> {
+    std.sync.Mutex.with(door.keys, |mut k: Keys| -> Option<systole.core.Rights> { k.rights.get_cloned_str(hash) })
+}
+
+/// Finding a token by its hash tells nobody how close a wrong one came.
+priv fn identify(door: Door, host: str, origin: Option<str>, auth: str) -> Option<Who> {
+    if authorized(door.token,door.port.load(.Acquire),host,origin,auth) { return .Some(main_caller()) }
+    if door.token.is_empty() || !auth.starts_with("Bearer $TOKEN_PREFIX") { return .None }
+    let hash = token_hash(auth["Bearer ".len()..])
+    let rights = rights_now(door,hash) ?? return .None
+    .Some(Who { by: .Token { hash }, scope: .Only { rights } })
+}
+
+priv fn unauthorized() -> Answer { error(401,"unauthorized","Invalid credentials or origin") }
+priv fn forbidden(message: str) -> Answer { error(403,"forbidden",message) }
+
+priv fn opens(who: Who, need: Need) -> bool {
+    match need {
+        .Public | .Valid => true,
+        .Main => who.by is .Main,
+        .Access(right) => who.scope.has(right),
+        .Listen => who.scope.has(.Work) || who.scope.has(.Read),
+    }
+}
+
+/// Lets a request in, or says why not. Readers ask again when they get to it, since the token may
+/// have changed while it waited.
+priv fn enter(door: Door, route: u32, req: http.Request) -> Result<Who,Answer> {
+    let need = need_of(route)
+    if need is .Public && !door.token.is_empty() { return .Ok(main_caller()) }
+    let who = identify(door,req.header("Host") ?? "",req.header("Origin"),req.header("Authorization") ?? "") ?? return .Err(unauthorized())
+    if need is .Main && door.token.is_empty() {
+        return .Err(error(409,"conflict","Start the server with SYSTOLE_TOKEN first. Without it, it lets in every local caller"))
+    }
+    if !opens(who,need) { return .Err(forbidden("This token has no right to this")) }
+    .Ok(who)
+}
+
+test "the main token opens everything and an app's token only what it names" {
+    provide { std.sys.Host } {
+        let rights = systole.core.Rights { queues: ["a"], access: [.Work] }
+        let keys = Keys { version: 0, rights: std.SecureMap.new<str,systole.core.Rights>()? }
+        let secret = new_secret()?
+        assert secret.len() == 72 && secret != new_secret()?
+        set_keys(mut keys,[systole.core.Token { name: "app", hash: token_hash(secret), rights: rights.clone(), created_at: 0 }])
+        let door = Door { token: "main", port: std.sync.Atomic.new<u16>(7717), keys: std.sync.Mutex.new(move keys) }
+        defer close_door(move door)
+        let m = identify(door,"any",.None,"Bearer main") ?? fail bad("the main token")
+        assert m.by is .Main && m.scope is .All
+        let app = identify(door,"any",.None,"Bearer $secret") ?? fail bad("the app's token")
+        assert app.scope == .Only { rights }
+        for wrong in ["", "Bearer ", "Bearer systole_", "Bearer ${secret}0", "bearer $secret", "Bearer ${token_hash(secret)}"] {
+            assert identify(door,"localhost:7717",.None,wrong) is .None
+        }
+        assert opens(app,.Access(.Work)) && opens(app,.Listen) && opens(app,.Valid)
+        assert !opens(app,.Access(.Read)) && !opens(app,.Main)
+        assert opens(m,.Main) && opens(m,.Access(.Manage))
+        change_keys(door,[])
+        assert identify(door,"any",.None,"Bearer $secret") is .None && keys_version(door) == 2
+    }
+}
+
+test "without a main token no other token counts" {
+    provide { std.sys.Host } {
+        let keys = Keys { version: 0, rights: std.SecureMap.new<str,systole.core.Rights>()? }
+        let secret = new_secret()?
+        set_keys(mut keys,[systole.core.Token { name: "app", hash: token_hash(secret), rights: .{ queues: ["a"], access: [.Work] }, created_at: 0 }])
+        let door = Door { token: "", port: std.sync.Atomic.new<u16>(7717), keys: std.sync.Mutex.new(move keys) }
+        defer close_door(move door)
+        assert identify(door,"localhost:7717",.None,"Bearer $secret") is .Some(m) && m.by is .Main
+        assert identify(door,"evil:7717",.None,"Bearer $secret") is .None
+    }
+}
+
+test "a route that isn't in the table is the main token's" {
+    assert need_of(9_999) is .Main && need_of(http.NO_ROUTE) is .Valid
+    let seen: Vec<u32> = []
+    for i in 0..ROUTES.len {
+        assert ROUTES[i].id != http.NO_ROUTE && !seen.contains(ROUTES[i].id)
+        seen.push(ROUTES[i].id)
+    }
+}

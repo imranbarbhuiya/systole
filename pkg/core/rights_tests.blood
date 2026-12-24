@@ -1,0 +1,320 @@
+namespace systole.core
+
+// Tokens of apps. Queue "a" and those that begin with "a-" are the app's own, "b" is somebody else's.
+
+const R: i64 = 110_000_000
+const ALL_RIGHTS: [Right; 5] = [.Enqueue, .Work, .Read, .Manage, .Metrics]
+
+priv fn token(access: Vec<Right>, queues: Vec<str> = ["a", "a-*"]) -> NewToken {
+    NewToken { name: "app", rights: Rights { queues: queues.clone(), access: access.clone() }, secret: "s", hash: "h" }
+}
+
+/// One op, asked for with the token.
+priv fn ask(now: i64, move op: Op, hash: str = "h") -> Reply needs { sql.Db, Zones } fails { sql.Error } {
+    let g = Group.new(now)
+    let reply = g.apply_for(.Token { hash: hash.clone() }, move op)?
+    let _ = Group.finish(move g)?
+    reply
+}
+
+priv fn grant(access: Vec<Right>) needs { sql.Db, Zones } fails { sql.Error } {
+    let _ = run(R, .PutToken { token: token(access) })?
+}
+
+priv fn is_forbidden(r: Reply) -> bool { r is .Refused(why) && why is .Forbidden(_) }
+
+/// The text of a refusal that has one.
+priv fn says(r: Reply) -> Option<str> {
+    let .Refused { why } = r else { return .None }
+    match why {
+        .Invalid { message } | .Conflict { message } | .Forbidden { message } => .Some(message.clone()),
+        _ => .None,
+    }
+}
+
+/// The same reply without its text, which names what the caller asked for.
+priv fn gist(r: Reply) -> str {
+    match r {
+        .Refused { why } => match why { .Invalid(_) => "invalid", .Conflict(_) => "conflict", .Forbidden(_) => "forbidden", other => "$other" },
+        other => "$other",
+    }
+}
+
+/// Every op that names a job by its id.
+priv fn ops_on(id: i64, claim_no: i64) -> Vec<Op> {
+    let lease = Lease { id, claim_no }
+    [
+        .Complete { items: [Completion { lease }] },
+        .Fail { lease, error: "x", retry: .Policy },
+        .Heartbeat { lease, lease_ms: 5_000, progress: .Some(5) },
+        .SaveStep { lease, key: "one", result: "2" },
+        .Wait { lease, signal: .Some("go"), timeout_ms: 5_000 },
+        .SendSignal { id, name: "go", payload: "1" },
+        .Cancel { id },
+        .Retry { id },
+        .Run { id },
+        .Settle { id, result: .None },
+        .Enqueue { jobs: [NewJob { queue: "a", after: .Some(After { jobs: [id], when: .Finished }) }] },
+    ]
+}
+
+/// A job of queue "b" in every state, and what goes with it.
+priv fn fill_foreign() -> Vec<i64> needs { sql.Db, Zones } fails { sql.Error } {
+    let ids: Vec<i64> = []
+    for _i in 0..7 { ids.push(put(R, NewJob { queue: "b" })?) }
+    let c = take_all(R, "b", 7)?
+    // 1 active, 2 waiting, 3 completed, 4 failed, 5 cancelled, 6 held, 7 ready again.
+    let _ = run(R, .SaveStep { lease: c[0].lease, key: "one", result: "1" })?
+    let _ = run(R, .Wait { lease: c[1].lease, signal: .Some("go"), timeout_ms: 900_000 })?
+    let _ = finish_one(R, c[2].lease)?
+    let _ = run(R, .Fail { lease: c[3].lease, error: "x", retry: .Never })?
+    let _ = run(R, .Cancel { id: ids[4] })?
+    let _ = run(R, .Fail { lease: c[5].lease, error: "x", retry: .Hold })?
+    let _ = run(R, .Fail { lease: c[6].lease, error: "x", retry: .After { delay_ms: 0 } })?
+    ids.push(put(R, NewJob { queue: "b", start: .After { delay_ms: 9_000_000 }, unique: .Some(Unique { key: "k" }) })?)
+    ids.push(put(R, NewJob { queue: "b", after: .Some(After { jobs: [ids[0]] }) })?)
+    ids
+}
+
+test "to a token, a job of another queue is one that doesn't exist" {
+    provide { TestDb } {
+        migrate()?
+        let ids = fill_foreign()?
+        grant(ALL_RIGHTS.to_vec())?
+        let states = [job(id)?.state for id in ids]
+        assert states == [.Active, .Waiting, .Completed, .Failed, .Cancelled, .Held, .Ready, .Scheduled, .Blocked]
+        let before = digest()?
+        for id in ids {
+            for claim_no in [1i64, 9] {
+                let foreign = ops_on(id, claim_no)
+                let absent = ops_on(777, claim_no)
+                for i in 0..foreign.len() {
+                    let got = ask(R, foreign[i].clone())?
+                    assert gist(got) == gist(ask(R, absent[i].clone())?)
+                    if says(got) is .Some(text) { assert text == "after names job $id, which doesn't exist" }
+                    assert digest()? == before
+                }
+            }
+            assert find_job(id, .Only { rights: token(ALL_RIGHTS.to_vec()).rights })? is .None
+        }
+        // The same ops do work for whoever may ask.
+        assert run(R, .Cancel { id: ids[0] })? == Reply.Moved { state: .Cancelled }
+    }
+}
+
+test "a batch of completions settles each item by itself" {
+    provide { TestDb } {
+        migrate()?
+        let _ = fill_foreign()?
+        grant([.Work])?
+        let mine = put(R, NewJob { queue: "a-1" })?
+        let .Claimed { jobs } = ask(R, .Claim { queues: ["a-1"], limit: 9, worker: "w", lease_ms: 5_000 })? else { fail sql.Error.Usage }
+        assert [c.lease.id for c in jobs] == [mine]
+        let foreign = Completion { lease: Lease { id: 1, claim_no: 1 } }
+        assert ask(R, .Complete { items: [foreign, Completion { lease: jobs[0].lease }] })? == Reply.Completed { refusals: [.Some(.NotFound), .None] }
+        assert job(1)?.state is .Active && job(mine)?.state is .Completed
+    }
+}
+
+/// Every op that names a queue, with the right it takes.
+priv fn ops_in(queue: str) -> Vec<(Op, Right)> {
+    let j = NewJob { queue: queue.clone() }
+    let own = NewJob { queue: "a" }
+    let every: Timing = .Every { ms: 5_000 }
+    [
+        (.Enqueue { jobs: [own.clone(), j.clone()] }, .Enqueue),
+        (.EnqueueThen { jobs: [own.clone()], then: j.clone(), when: .Completed }, .Enqueue),
+        (.EnqueueThen { jobs: [j.clone()], then: own.clone(), when: .Completed }, .Enqueue),
+        (.Claim { queues: ["a", queue.clone()], limit: 1, worker: "w", lease_ms: 5_000 }, .Work),
+        (.CancelKey { queue: queue.clone(), key: "k" }, .Manage),
+        (.RunKey { queue: queue.clone(), key: "k" }, .Manage),
+        (.PatchQueue { name: queue.clone(), patch: QueuePatch { paused: .Set(true) } }, .Manage),
+        (.PutSchedule { schedule: NewSchedule { name: "new", timing: every, job: j } }, .Manage),
+    ]
+}
+
+test "naming a queue without a right to it is forbidden, whether it exists or not" {
+    provide { TestDb } {
+        migrate()?
+        let _ = fill_foreign()?
+        grant(ALL_RIGHTS.to_vec())?
+        let before = digest()?
+        for queue in ["b", "nowhere", "A", "ab", "a\\b"] {
+            for pair in ops_in(queue) {
+                let got = ask(R, pair.0.clone())?
+                assert is_forbidden(got) && says(got) is .Some(text) && text.ends_with("access to queue $queue")
+            }
+        }
+        assert digest()? == before
+        for pair in ops_in("a-x") { assert !is_forbidden(ask(R, pair.0.clone())?) }
+    }
+}
+
+test "each kind of access allows its own ops and no others" {
+    for right in ALL_RIGHTS {
+        provide { TestDb } {
+            migrate()?
+            grant([right])?
+            let mine = put(R, NewJob { queue: "a" })?
+            for pair in ops_in("a") {
+                let then = pair.0 is .EnqueueThen { .. }
+                assert is_forbidden(ask(R, pair.0.clone())?) == (then || pair.1 != right)
+            }
+            let ops = ops_on(mine, 9)
+            for i in 0..ops.len() {
+                let wants: Right = if i < 5 { .Work } else if i < 10 { .Manage } else { .Enqueue }
+                // To wait for a job takes a right to read it.
+                assert is_forbidden(ask(R, ops[i].clone())?) == (wants != right || i == 10)
+            }
+            for op in [Op.DeleteSchedule { name: "none" }, .RunSchedule { name: "none" }] {
+                assert (ask(R, op.clone())? == refused(.NotFound)) == (right is .Manage)
+            }
+        }
+    }
+}
+
+test "what only the main token may do" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(R, .PutToken { token: token(ALL_RIGHTS.to_vec(), ["*"]) })?
+        let before = digest()?
+        let push = Push { url: "http://127.0.0.1:9/", secret: "whsec_YWJj" }
+        assert is_forbidden(ask(R, .PutToken { token: token([.Read]) })?)
+        assert is_forbidden(ask(R, .PutToken { token: NewToken { name: "other", ..token([.Read]) } })?)
+        assert is_forbidden(ask(R, .DeleteToken { name: "app" })?)
+        assert is_forbidden(ask(R, .DeleteToken { name: "none" })?)
+        assert is_forbidden(ask(R, .PatchQueue { name: "a", patch: QueuePatch { push: .Set { to: .Some(push) } } })?)
+        assert is_forbidden(ask(R, .PatchQueue { name: "a", patch: QueuePatch { push: .Set { to: .None } } })?)
+        assert digest()? == before
+        assert ask(R, .PatchQueue { name: "a", patch: QueuePatch { paused: .Set(true) } })? is .Done
+    }
+}
+
+test "a schedule belongs to the queue of its job" {
+    provide { TestDb } {
+        migrate()?
+        grant(ALL_RIGHTS.to_vec())?
+        let every: Timing = .Every { ms: 5_000 }
+        let theirs = NewSchedule { name: "theirs", timing: every.clone(), job: NewJob { queue: "b" } }
+        let _ = run(R, .PutSchedule { schedule: theirs.clone() })?
+        let before = digest()?
+        assert ask(R, .RunSchedule { name: "theirs" })? == refused(.NotFound)
+        assert ask(R, .DeleteSchedule { name: "theirs" })? == refused(.NotFound)
+        assert ask(R, .PutSchedule { schedule: NewSchedule { job: NewJob { queue: "a" }, ..theirs } })? == refused(.Conflict { message: "this name can't be used" })
+        assert digest()? == before
+        let mine = NewSchedule { name: "mine", timing: every, job: NewJob { queue: "a" } }
+        assert ask(R, .PutSchedule { schedule: mine.clone() })? is .Done
+        assert is_forbidden(ask(R, .PutSchedule { schedule: NewSchedule { job: NewJob { queue: "b" }, ..mine } })?)
+        assert ask(R, .RunSchedule { name: "mine" })? is .Enqueued(_)
+        assert ask(R, .DeleteSchedule { name: "mine" })? is .Done
+    }
+}
+
+test "what a job waited for is shown without the jobs of other queues" {
+    provide { TestDb } {
+        migrate()?
+        grant([.Work, .Read])?
+        let theirs = put(R, NewJob { queue: "b" })?
+        let mine = put(R, NewJob { queue: "a-1" })?
+        let both = put(R, NewJob { queue: "a", after: .Some(After { jobs: [theirs, mine], when: .Finished }) })?
+        let hidden = put(R, NewJob { queue: "a", after: .Some(After { jobs: [theirs], when: .Finished }) })?
+        let scope: Scope = .Only { rights: token([.Work, .Read]).rights }
+        assert find_job(both, scope)? is .Some(d) && d.after == .Some([Awaited { id: mine, state: .Some(.Ready) }])
+        assert find_job(hidden, scope)? is .Some(h) && h.after is .None
+        assert detail(hidden)?.after is .Some(_)
+        for id in [theirs, mine] { let _ = run(R, .Cancel { id })? }
+        // Also once retention has deleted those jobs.
+        let later = R + 86_400_000
+        let _ = tick(later)?
+        assert find_job(theirs)? is .None
+        assert find_job(both, scope)? is .Some(d2) && d2.after == .Some([Awaited { id: mine, state: .Some(.Cancelled) }])
+        let .Claimed { jobs } = ask(later, .Claim { queues: ["a"], limit: 9, worker: "w", lease_ms: 5_000 })? else { fail sql.Error.Usage }
+        assert [c.after.clone() for c in jobs] == [.Some([Awaited { id: mine, state: .Some(.Cancelled) }]), .None]
+    }
+}
+
+test "why a job failed doesn't name the job of another queue" {
+    provide { TestDb } {
+        migrate()?
+        let theirs = put(R, NewJob { queue: "b" })?
+        let mine = put(R, NewJob { queue: "a", after: .Some(After { jobs: [theirs] }) })?
+        let _ = run(R, .Cancel { id: theirs })?
+        let _ = tick(R + 86_400_000)?
+        let error = job(mine)?.error ?? fail sql.Error.Usage
+        assert job(mine)?.state is .Failed && !error.contains("$theirs")
+    }
+}
+
+test "lists leave out other queues, whatever the filter" {
+    provide { TestDb } {
+        migrate()?
+        let keyed: Option<Unique> = .Some(Unique { key: "k" })
+        for queue in ["a", "b", "a-é", "ab", "a-", "B", "a"] {
+            let _ = put(R, NewJob { queue: queue.clone(), name: "n", group: .Some("g"), unique: if queue == "b" { keyed.clone() } else { .None } })?
+        }
+        let all = list_jobs(.{})?
+        let scope: Scope = .Only { rights: token([.Read]).rights }
+        assert ids(JobFilter { scope: scope.clone() })? == [7, 5, 3, 1]
+        assert ids(JobFilter { scope: scope.clone(), limit: 2, before: .Some(6) })? == [5, 3]
+        assert ids(JobFilter { scope: scope.clone(), name: .Some("n"), state: .Some(.Ready) })? == [7, 5, 3, 1]
+        assert ids(JobFilter { scope: scope.clone(), queue: .Some("a") })? == [7, 1]
+        assert ids(JobFilter { scope: scope.clone(), queue: .Some("b") })?.is_empty()
+        assert ids(JobFilter { scope: scope.clone(), queue: .Some("b"), group: .Some("g") })?.is_empty()
+        assert ids(JobFilter { scope: scope.clone(), queue: .Some("b"), unique_key: .Some("k") })?.is_empty()
+        assert ids(JobFilter { queue: .Some("b"), unique_key: .Some("k") })? == [2]
+        // The query and `covers` must agree on every name.
+        for queue in ["a", "é*", "a-é*", "*", "a*", "a-", "%", "_*", "A*"] {
+            let only: Scope = .Only { rights: Rights { queues: ["B", queue.clone()], access: [.Read] } }
+            assert ids(JobFilter { scope: only.clone() })? == [j.id for j in all if only.covers(j.queue)]
+        }
+        let none: Scope = .Only { rights: Rights { queues: [], access: [.Metrics] } }
+        assert ids(JobFilter { scope: none })?.is_empty()
+    }
+}
+
+test "a token keeps its secret until it is renewed, and changes count at once" {
+    provide { TestDb } {
+        migrate()?
+        assert run(R, .PutToken { token: token([.Enqueue]) })? == Reply.Token { secret: .Some("s") }
+        assert run(R, .PutToken { token: NewToken { secret: "x", hash: "y", ..token([.Work]) } })? == Reply.Token { secret: .None }
+        let kept = list_tokens()?
+        assert kept == [Token { name: "app", hash: "h", rights: token([.Work]).rights, created_at: R }]
+        // In one transaction, so what comes first counts first.
+        let enqueue: Op = .Enqueue { jobs: [NewJob { queue: "a" }] }
+        let claim: Op = .Claim { queues: ["a"], limit: 1, worker: "w", lease_ms: 5_000 }
+        let app: Caller = .Token { hash: "h" }
+        let g = Group.new(R)
+        assert g.apply_for(app, claim.clone())? is .Claimed(_)
+        assert is_forbidden(g.apply_for(app, enqueue.clone())?)
+        let _ = g.apply(.PutToken { token: token([.Enqueue]) })?
+        assert is_forbidden(g.apply_for(app, claim.clone())?)
+        assert g.apply_for(app, enqueue.clone())? is .Enqueued(_)
+        assert g.apply(.PutToken { token: NewToken { secret: "s2", hash: "h2", renew: true, ..token([.Enqueue]) } })? == Reply.Token { secret: .Some("s2") }
+        assert is_forbidden(g.apply_for(app, enqueue.clone())?)
+        assert g.apply_for(.Token { hash: "h2" }, enqueue.clone())? is .Enqueued(_)
+        assert g.apply(.DeleteToken { name: "app" })? is .Done
+        assert is_forbidden(g.apply_for(.Token { hash: "h2" }, enqueue.clone())?)
+        // Whoever comes next is nobody's token.
+        assert g.apply(enqueue.clone())? is .Enqueued(_)
+        let _ = Group.finish(move g)?
+        assert run(R, .DeleteToken { name: "app" })? == refused(.NotFound)
+        assert list_tokens()?.is_empty()
+    }
+}
+
+test "what a token can't be" {
+    provide { TestDb } {
+        migrate()?
+        for queue in ["a*b", "**", "*a", "", "a\nb"] { assert is_invalid(run(R, .PutToken { token: token([.Read], ["a", queue.clone()]) })?) }
+        assert is_invalid(run(R, .PutToken { token: token([.Read], []) })?)
+        assert is_invalid(run(R, .PutToken { token: token([]) })?)
+        assert is_invalid(run(R, .PutToken { token: token([.Read], ["q$i" for i in 0..101]) })?)
+        for name in ["", "a\\b", "a\nb"] { assert is_invalid(run(R, .PutToken { token: NewToken { name: name.clone(), ..token([.Read]) } })?) }
+        assert list_tokens()?.is_empty()
+        assert run(R, .PutToken { token: token([.Metrics], []) })? is .Token(_)
+        assert list_tokens()?[0].rights == Rights { queues: [], access: [.Metrics] }
+        for i in 1..1_000 { let _ = run(R, .PutToken { token: NewToken { name: "t$i", hash: "h$i", ..token([.Read]) } })? }
+        assert is_conflict(run(R, .PutToken { token: NewToken { name: "more", hash: "more", ..token([.Read]) } })?)
+        assert run(R, .PutToken { token: token([.Read]) })? is .Token(_)
+    }
+}

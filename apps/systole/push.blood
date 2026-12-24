@@ -102,7 +102,7 @@ priv fn deliver(mark: std.sync.Atomic<u64>, stats: std.sync.Mutex<Stats>, handle
     }
     // The scheduler returns interrupted leases through the writer. An answer still counts.
     if !answered && (stopping(handle) || std.tasks.scope_cancelled()) { return }
-    if (try submit(ch,move op)).is_err() { return }
+    if (try submit(ch,.Main,move op)).is_err() { return }
     delivered(stats,result)
 }
 
@@ -173,7 +173,7 @@ priv fn schedule_push(mut active: Vec<InFlight>, marks: Vec<std.sync.Atomic<u64>
             if free == 0 { continue }
             let limit = std.num.min(free, MAX_DELIVERIES - active.len()).to_i64()
             let op = systole.core.Op.Claim { queues: [q.name.clone()], limit, worker: "systole-push", lease_ms: PUSH_LEASE_MS }
-            let reply = submit(ch,move op) ?? continue
+            let reply = submit(ch,.Main,move op) ?? continue
             let .Claimed(jobs) = move reply else { continue }
             while !jobs.is_empty() {
                 let job = jobs.pop() ?? break
@@ -232,7 +232,7 @@ priv fn push_loop(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ch
             let op: systole.core.Op = if !unsent && slot.hold {
                 .Fail { lease: slot.lease, error: "Webhook delivery failed: the server stopped before the answer came", retry: .Hold }
             } else { .Wait { lease: slot.lease, signal: .None, timeout_ms: 1 } }
-            match ch.send(Request { op, answer: .Waiter(result.sink()) }) {
+            match ch.send(Request { by: .Main, op, answer: .Waiter(result.sink()) }) {
                 .Ok(_) => { let _ = result.recv() ?? break },
                 .Err(err) => match move err {
                     .Full(x) => reject(move x),

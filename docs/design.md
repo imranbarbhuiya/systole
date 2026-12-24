@@ -131,7 +131,7 @@ Migration 2 adds nullable group names to jobs and schedules, and the cap and a g
 
 Migration 3 adds these tables, `on_lost`, and counters for held and blocked jobs. Jobs without `after` that nobody waits for never touch the tables.
 
-- `links` has a row for each job that another one names in `after`: `open` until it counts, then `state` says how it ended. `links_job(job_id, open)` tells whether a job still waits, `links_on(on_id, open, finished)` finds who waits for a job. They go with the waiting job.
+- `links` has a row for each job that another one names in `after`: `open` until it counts, then `state` says how it ended. `links_job(job_id, open)` tells whether a job still waits, `links_on(on_id, open, finished)` finds who waits for a job. `queue` is the queue of the other job, so that [a token](#tokens-for-apps) which may not see it can be told apart even after that job was deleted (migration 4). They go with the waiting job.
 - `waiters` counts the open links to a job, for the limit.
 - `endings` is the list of what still has to be told. Each has the highest link id of its time, so a job that ends, is retried and is then waited for again doesn't release the later ones. It is empty except between the transactions of a long wake-up.
 
@@ -157,7 +157,7 @@ The writer also wakes for the nearest of: next due job, next expiring lease, nex
 
 ## HTTP API
 
-JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. Codes: `invalid` 400, `unauthorized` 401, `not_found` 404, `conflict` 409, `lease_lost` 409, `too_large` 413, `overloaded` 503, `commit_unknown` 503. Ids are strings. Unknown query parameters are invalid, including on writes. JSON strings must contain paired UTF-16 surrogate escapes or none, including in nested payloads and object keys.
+JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. Codes: `invalid` 400, `unauthorized` 401, `forbidden` 403, `not_found` 404, `conflict` 409, `lease_lost` 409, `too_large` 413, `overloaded` 503, `commit_unknown` 503. Ids are strings. Unknown query parameters are invalid, including on writes. JSON strings must contain paired UTF-16 surrogate escapes or none, including in nested payloads and object keys.
 
 The server allows up to 2,048 connections and reserves one eighth for ordinary requests. At startup it tries to raise the open file limit to leave 64 descriptors free and logs smaller caps if the OS requires them. The first request header must arrive within four seconds. After each reply, a connection can stay idle for 65 seconds. Under pressure the server closes the longest-idle connections first. A request has two minutes from accept or the previous reply, with at most 15 seconds between reads after the first byte. A full stream or worker lane returns JSON `503 overloaded`. A refused stream connection closes with the response. Closing the longest-idle connection can cut off a pipelined request, so don't pipeline. Slow uploads keep their memory until they finish or time out, so a proxy in front should limit how many a client can open. For rejected uploads, the server drains incoming bytes for up to two seconds so clients can read the error.
 
@@ -186,6 +186,7 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `GET /healthz`, `/readyz`, `/metrics` | [Metrics](metrics.md) in Prometheus text |
 | `GET /` | Dashboard, embedded in the program |
 | `POST /mcp` | MCP server for agents |
+| `GET /v1/tokens`, `PUT/DELETE /v1/tokens/{name}` | [Tokens for apps](#tokens-for-apps). `PUT` takes `{"queues":["mail","billing-*"],"access":["enqueue","read"],"renew"?: bool}` |
 
 Enqueue body:
 
@@ -234,6 +235,8 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 | Complete, fail, wait, signal, cancel, retry, run, settle | `{"state"}`, the job's state now |
 | Queues | One is the bare object. `{"queues":[{"name","paused","max_active","max_active_per_group","rate_limit","push":{"url"},"counts":{"ready","active","waiting","completed","failed","cancelled","held","blocked"},"oldest_ready_at"}]}` |
 | Schedules | `{"schedules":[{"name","cron","every_ms","timezone","job","paused","next_at","last_at","last_job"}]}` |
+| Token | `{"token"}`, the text of a new token or `null`. This is the only time it is shown |
+| Tokens | `{"tokens":[{"name","queues","access","created_at"}]}` |
 | Everything else | `{"ok":true}` |
 
 `oldest_ready_at` says since when the oldest job that could run has been able to: the later of its `run_at` and `created_at`. It is `null` without such a job, and ignores pauses and limits, so a job held back by a full group counts.
@@ -242,13 +245,42 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 
 **Idle workers don't poll.** A worker opens one event stream and claims on `ready` or `refresh`, plus once every 15 s in case an event was lost. Cancellation hints trigger a lease check. The database is the truth.
 
-The reactor sends at most one buffer per subscriber per commit, with at most one ready hint per queue. More than 64 job changes in a commit produce one `refresh` event for `jobs=true` subscribers. Workers still get filtered hints. More than 64 cancellations or 64 ready queues trigger a refresh for all subscribers. The same applies to an individual stream if its events would exceed 8 KiB. The writer queues at most eight commits of hints and requests a refresh on overflow. The server requests 8 KiB socket send buffers for streams and disconnects a reader on a blocked or partial send. It keeps no backlog for that reader.
+The reactor sends at most one buffer per subscriber per commit, with at most one ready hint per queue. More than 64 job changes in a commit produce one `refresh` event for the `jobs=true` subscribers of a queue among them. Workers still get filtered hints. More than 64 cancellations or 64 ready queues trigger a refresh for all subscribers. The same applies to an individual stream if its events would exceed 8 KiB. The writer queues at most eight commits of hints and requests a refresh on overflow. The server requests 8 KiB socket send buffers for streams and disconnects a reader on a blocked or partial send. It keeps no backlog for that reader.
 
 A queue gets a `ready` event whenever a claim that would have found nothing may now find a job: a job arrives or comes back, a delayed job comes due, the jobs that one waited for are done, a slot under `max_active` or `max_active_per_group` frees, the rate limit allows another claim, or the queue is resumed. A claim that stops at its `limit` or at 16 MiB names each of its queues that still has a job to give, so a worker that got less than it asked for claims again at once. The stream sends a comment every 15 s, so clients can tell a quiet server from a dead connection.
 
 **Cancelling a running job** ends its lease for everything except `heartbeat`, which answers `"cancelled": true` until the job is claimed again, retried or deleted. `complete` and `fail` answer `lease_lost`.
 
 **Limits.** `max_active` caps running jobs per queue (0 is no cap). `rate_limit` is GCRA over claims. All limits are enforced inside the claim transaction.
+
+### Tokens for apps
+
+`SYSTOLE_TOKEN` is the main token and may do everything. With it, an operator makes a token for each app, which reaches only the queues it names, and only for the kinds of access it names:
+
+| Access | Allows |
+|---|---|
+| `enqueue` | Add jobs, also in place of one with the same unique key |
+| `work` | Claim jobs, and everything a lease allows. Listen for ready and cancelled jobs |
+| `read` | Jobs, queues, schedules and all events |
+| `manage` | Cancel, retry, run, settle and signal jobs, schedules, and the settings of a queue except `push` |
+| `metrics` | `/metrics`, which covers all queues |
+
+A token has 1 to 100 queues, each a name or the beginning of names with a `*` at its end, so a queue whose own name has a `*` can only be reached through a beginning. One with nothing but `metrics` needs no queue. There can be 1,000 tokens. Only the main token may set `push`, because that makes the server call an address, and manage tokens.
+
+Everything of another queue looks as if it didn't exist:
+
+- A job by its id is `not_found`, like an id that never was, whatever the request. So is a schedule, which belongs to the queue of its job.
+- Lists, counts and events leave it out. A claim, a job and a list of what a job waited for don't mention the others, and a job that waited only for those says `null`. Why a job failed doesn't name another job.
+- Naming a queue without a right to it is `forbidden`, whether that queue exists or not. That goes for every queue in a request, and then none of it happens. Only the results in `/v1/complete` stand alone.
+- `after` takes jobs of queues the token may read, and any other id "doesn't exist". `then` takes the right to read the queues of its batch.
+
+Three things are the whole server's and can be noticed: job ids count up over all queues, a schedule can't have the name of another queue's schedule and gets a neutral `conflict`, and a `refresh` after an overflow of events goes to every listener.
+
+The text of a token is `systole_` and 32 random bytes in hex. The file has only its SHA-256, and requests are looked up by that hash, so the time an answer takes says nothing about how close a guess was. `PUT` for an existing name changes what its token may do and keeps the text; `renew` makes a new text, and the old one stops working.
+
+The server checks each request twice. At the head it asks memory whether the token opens the route at all, from the table in `routes.blood`, where a route that isn't listed takes the main token. The writer then looks the token up again in the transaction of the op and settles its rights before the first write, so an op that comes after a change in the queue of writes already meets the new rights. The memory changes after that commit and before its answer: once `PUT` or `DELETE` has answered, every new request meets the change, and open event streams of that token are closed.
+
+Without `SYSTOLE_TOKEN` the server lets every local caller in, so a token would only seem to limit one. `/v1/tokens` is a `conflict` then, and tokens made earlier are ignored.
 
 ## Workflows
 
@@ -297,7 +329,7 @@ Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp
 
 ## MCP
 
-`POST /mcp` (streamable HTTP, JSON replies, no sessions) and `systole mcp` (stdio, talks to a running server). Tools: `list_queues`, `list_jobs`, `get_job`, `enqueue_job`, `retry_job`, `cancel_job`, `run_job`, `settle_job`, `pause_queue`, `resume_queue`, `send_signal`, `list_schedules`, `run_schedule`. Read tools carry `readOnlyHint`, `cancel_job` `destructiveHint`. Same auth as the API. JSON-RPC errors echo a readable string or number request id, otherwise the id is null.
+`POST /mcp` (streamable HTTP, JSON replies, no sessions) and `systole mcp` (stdio, talks to a running server). Tools: `list_queues`, `list_jobs`, `get_job`, `enqueue_job`, `retry_job`, `cancel_job`, `run_job`, `settle_job`, `pause_queue`, `resume_queue`, `send_signal`, `list_schedules`, `run_schedule`. Read tools carry `readOnlyHint`, `cancel_job` `destructiveHint`. Same auth as the API, and a token for an app sees only the tools it may use. JSON-RPC errors echo a readable string or number request id, otherwise the id is null.
 
 ## Command line
 
@@ -307,15 +339,16 @@ systole enqueue <queue> [json] [--group G] [--name N] [--delay 5m] [--key K] [--
                         [--on-lost retry|hold] [--after ID,ID] [--when completed|finished]
 systole queues | jobs [--queue Q] [--group G] [--key K] [--state S] | job <id>
 systole run <id> | retry <id> | cancel <id> | settle <id> [json]
+systole token add <name> --access A,A [--queue Q]... [--renew] | token list | token remove <name>
 systole mcp | version
 ```
 
-The token comes only from `SYSTOLE_TOKEN`, never a flag, because process lists show flags. Clients read the server from `SYSTOLE_URL`. `SIGTERM` stops claims, finishes the current group, answers what is waiting and exits 0.
+`token add` for an existing name changes its rights. The caller's own token comes only from `SYSTOLE_TOKEN`, never a flag, because process lists show flags. Clients read the server from `SYSTOLE_URL`. `SIGTERM` stops claims, finishes the current group, answers what is waiting and exits 0.
 
 ## Security
 
 - Listens on `127.0.0.1:7717`. It refuses to listen anywhere else without `SYSTOLE_TOKEN`.
-- With a token set, everything except `/healthz` and the dashboard's own page needs `Authorization: Bearer`. That page holds no data. It asks for the token and keeps it in session storage. Compare tokens in constant time.
+- With a token set, everything except `/healthz` and the dashboard's own page needs `Authorization: Bearer` with the main token or [an app's](#tokens-for-apps). That page holds no data. It asks for the token and keeps it in session storage. Compare the main token in constant time.
 - Without a token, the server checks `Host` and `Origin` so a web page can't reach it through the browser.
 - No TLS: Blood's is unaudited. Put Caddy or nginx in front.
 - Payloads are data. The dashboard renders them as text, and MCP tools label them as untrusted.
@@ -327,6 +360,7 @@ The token comes only from `SYSTOLE_TOKEN`, never a flag, because process lists s
 - Model test: random ops against a simple in-memory model, schedules and clocks that go back included, with every job, counter, unique key, schedule and event compared after each group.
 - Power cut at every disk write (`std.sim.sim_fs_cut_sweep`): after reopening, the file holds every confirmed group whole, and at most the next one, compared row by row. It covers every op, ticks, retention, a checkpoint, wake-ups spread over transactions, and separate sweeps for the upgrades from migrations 1 and 2 and the first grouped enqueue, with the server's own settings. `PRAGMA integrity_check` is `ok`.
 - `kill -9` of the real server under load: every `201` is still there.
+- Tokens: every op that names a job, with a job of another queue in every state, answers as for an id that never was and writes nothing. Every route is tried with a token for another queue, from the route table itself, so a route without a case fails.
 - Metrics: the model test also checks every group's counts and each queue's oldest ready job. Rolled-back groups count nothing.
 - Two workers, one job: only one current lease.
 - `node apps/systole/tests/outcomes.mjs ./systole`: held jobs, unique keys, `after` and `then` over HTTP, webhooks that are out while the server stops, and `kill -9` between the transactions of a wake-up.

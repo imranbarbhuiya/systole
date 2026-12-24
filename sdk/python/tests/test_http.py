@@ -139,7 +139,7 @@ class Fake(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(saved), 5)
 
     async def test_refusal_after_lost_reply(self) -> None:
-        codes = {"401": "unauthorized", "409": "conflict", "404": "not_found", "400": "invalid"}
+        codes = {"401": "unauthorized", "403": "forbidden", "409": "conflict", "404": "not_found", "400": "invalid"}
 
         async def reply(req: web.Request) -> web.Response:
             if self.calls[req.path] == 1:

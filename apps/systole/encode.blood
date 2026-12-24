@@ -22,6 +22,7 @@ priv fn refused(why: systole.core.Refusal) -> Answer {
         .LeaseLost => error(409, "lease_lost", "Lease expired or replaced"),
         .Conflict(m) => error(409, "conflict", m),
         .Invalid(m) => invalid(m),
+        .Forbidden(m) => forbidden(m),
     }
 }
 
@@ -122,8 +123,22 @@ priv fn answer(reply: systole.core.Reply, route: u32) -> Answer {
         .Moved(state) => Answer { body: "{\"state\":\"${state_name(state)}\"}" },
         .Extended { lease_until, cancelled } => Answer { body: "{\"lease_until\":$lease_until,\"cancelled\":$cancelled}" },
         .Step(result) => Answer { body: "{\"result\":$result}" },
+        // The only time that anybody sees it.
+        .Token(secret) => Answer { body: "{\"token\":${json(secret)}}" },
         .Done => Answer {},
     }
+}
+
+priv fn tokens_json(tokens: Vec<systole.core.Token>) -> str {
+    let out = "{\"tokens\":["
+    for i in 0..tokens.len() {
+        separator(mut out,i)
+        let t = tokens[i]
+        let access = [systole.core.right_name(r) for r in t.rights.access]
+        out.push("{\"name\":${json(t.name)},\"queues\":${json(t.rights.queues)},\"access\":${json(access)},\"created_at\":${t.created_at}}")
+    }
+    out.push("]}")
+    out
 }
 
 priv fn backoff_json(b: systole.core.Backoff) -> str {

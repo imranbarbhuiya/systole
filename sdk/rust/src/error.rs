@@ -185,6 +185,8 @@ pub enum Code {
     Invalid,
     /// The token is missing or wrong.
     Unauthorized,
+    /// The token has no right to this.
+    Forbidden,
     /// There is no such job, queue or schedule.
     NotFound,
     /// The job's state does not allow this.
@@ -211,6 +213,7 @@ impl Code {
         match self {
             Code::Invalid => "invalid",
             Code::Unauthorized => "unauthorized",
+            Code::Forbidden => "forbidden",
             Code::NotFound => "not_found",
             Code::Conflict => "conflict",
             Code::LeaseLost => "lease_lost",
@@ -225,6 +228,7 @@ impl Code {
         match code {
             "invalid" => Code::Invalid,
             "unauthorized" => Code::Unauthorized,
+            "forbidden" => Code::Forbidden,
             "not_found" => Code::NotFound,
             "conflict" => Code::Conflict,
             "lease_lost" => Code::LeaseLost,

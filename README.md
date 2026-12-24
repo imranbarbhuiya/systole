@@ -111,15 +111,15 @@ Medians of five runs on one GitHub Linux machine, with 16 clients or workers:
 | | Enqueue/s | Complete/s | Pickup p50 | Server memory, peak | Download | Confirmed jobs lost after `kill -9` |
 |---|---:|---:|---:|---:|---:|---:|
 | Systole 0.2.0 | 7,907 | 3,532 | 2.7 ms | 94 MiB | 4.1 MiB | 0 |
-| BullMQ, Redis flushing every write | 10,304 † | 7,163 † | 1.6 ms | 136 MiB | 56 MiB | 0 |
-| BullMQ, Redis defaults | 22,501 | **13,494** | 0.7 ms | 93 MiB | 56 MiB | all |
-| Faktory | **26,754** | 8,480 | **0.5 ms** | **60 MiB** | 13 MiB | all |
-| beanstalkd, flushing every write | 5,511 | 4,794 | 0.6 ms † | 83 MiB † | **0.1 MiB** | 0 |
+| BullMQ, Redis flushing every write | 🛡️ **10,304** | 🛡️ **7,163** | 1.6 ms | 136 MiB | 56 MiB | 0 |
+| BullMQ, Redis defaults | 22,501 | 🏆 **13,494** | 0.7 ms | 93 MiB | 56 MiB | all |
+| Faktory | 🏆 **26,754** | 8,480 | 🏆 **0.5 ms** | 🏆 **60 MiB** | 13 MiB | all |
+| beanstalkd, flushing every write | 5,511 | 4,794 | 🛡️ **0.6 ms** | 🛡️ **83 MiB** | 🏆 **0.1 MiB** | 0 |
 | River | 5,424 | 5,452 | 1.9 ms | 719 MiB | 162 MiB | 0 |
 | Graphile Worker | 2,431 | 3,629 | 1.9 ms | 335 MiB | 162 MiB | 0 |
 | pg-boss | 1,903 | 3,593 | 3.6 ms | 468 MiB | 162 MiB | 0 |
 
-**Bold** is the best. If that one lost jobs, † is the best that lost none.
+🏆 is the best. If that one lost jobs, 🛡️ is the best that lost none.
 
 "All" means about 1,100 jobs in each run, added seconds before the kill: those setups save to disk only now and then. Memory and download are the server with its store, so Postgres or Redis for most. Systole completes jobs slowest here with 1 or 16 workers (354/s with one). With 64 it reaches 7,253/s, ahead of beanstalkd and Graphile Worker. [Every number, with ranges](bench/results/v0.2.0.md), and [how to run it yourself](bench/README.md).
 

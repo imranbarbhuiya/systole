@@ -1,6 +1,7 @@
 namespace systole.app
 
-priv const BODY_LIMIT: u64 = systole.core.MAX_TEXT_BYTES
+/// A payload, result or signal of the full size, and room for what stands around it.
+priv const BODY_LIMIT: u64 = systole.core.MAX_TEXT_BYTES + 65_536
 priv const BATCH_LIMIT: u64 = 16_777_216
 
 priv fn limit(route: u32) -> u64 {
@@ -102,6 +103,7 @@ priv fn read_api(who: Who, route: u32, arg: str, pairs: Vec<(str,str)>) -> Answe
         return Answer { body: schedules_json([s.clone() for s in all if who.scope.covers(s.job.queue)]) }
     }
     if route == TOKENS { return Answer { body: tokens_json(systole.core.list_tokens()?) } }
+    if route == ALERTS { return Answer { body: alerts_json(systole.core.list_alerts()?) } }
     if route == READY {
         let _ = sql.scalar<i64>("SELECT 1", [])?
         return Answer {}
@@ -121,7 +123,7 @@ priv fn write_api(ch: std.sync.Channel<Request>, by: systole.core.Caller, route:
 
 priv fn decode_write(route: u32, req: http.Request, tls: bool) -> systole.core.Op needs { std.sys.Random } fails { std.json.Bad } {
     let bytes = req.body_bytes()
-    let empty = route == CANCEL || route == RETRY || route == RUN || route == SETTLE || route == DELETE_SCHEDULE || route == RUN_SCHEDULE || route == DELETE_TOKEN
+    let empty = route == CANCEL || route == RETRY || route == RUN || route == SETTLE || route == REDACT || route == DELETE_SCHEDULE || route == RUN_SCHEDULE || route == DELETE_TOKEN || route == DELETE_ALERT
     let c = if empty && bytes.is_empty() { std.json.Cursor.new("{}") } else { document(bytes)? }
     if route != PUT_TOKEN { return operation(route,param(req,0)?,param(req,1)?,c,tls)? }
     let token = token_wanted(c,named(param(req,0)?)?)?
@@ -131,7 +133,12 @@ priv fn decode_write(route: u32, req: http.Request, tls: bool) -> systole.core.O
     .PutToken(token)
 }
 
-priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: Control, door: Door, tls: bool) needs { std.sys.Random } {
+priv fn tested_alert(req: http.Request) -> str fails { std.json.Bad } {
+    if !req.body_bytes().is_empty() { fields(document(req.body_bytes())?,[])? }
+    named(param(req,0)?)?
+}
+
+priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: Control, door: Door, bell: Bell, tls: bool) needs { std.sys.Random } {
     while true {
         let item = writes.recv() ?? break
         let Work { route, req, job } = move item
@@ -147,6 +154,11 @@ priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, h
             let _ = job.complete(.Reply(response(overloaded())))
         } else if req.body_bytes().len() > limit(route) {
             let _ = job.complete(.Reply(response(too_large())))
+        } else if route == TEST_ALERT {
+            match (try tested_alert(req)) {
+                .Ok(name) => { ask_test(bell,handle,name.clone(),move job); continue },
+                .Err(std.json.Bad { expected, .. }) => { let _ = job.complete(.Reply(response(invalid("Expected $expected")))) },
+            }
         } else {
             match move (try decode_write(route,req,tls)) {
                 .Err(std.json.Bad { expected, .. }) => {

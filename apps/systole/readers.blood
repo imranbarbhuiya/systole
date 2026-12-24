@@ -33,6 +33,15 @@ priv fn read_metrics(stats: std.sync.Mutex<Stats>, hub: std.sync.Mutex<std.Map<u
     http.Response.text(200,text).with_content_type("text/plain; version=0.0.4; charset=utf-8")
 }
 
+/// Serves the common lane or the one for lists. One kind of fork for both, because of the limit in `serve`.
+priv fn lane_reader(common: bool, reads: std.sync.Channel<Work>, lists: std.sync.Channel<Work>, ch: std.sync.Channel<Request>,
+                    handle: Control, door: Door, stats: std.sync.Mutex<Stats>, hub: std.sync.Mutex<std.Map<u64,Subscriber>>,
+                    about: Vitals, backup: Backup, turns: std.sync.Channel<http.OffloadJob<http.Outcome>>)
+    needs { sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+{
+    if common { reader(reads,ch,handle,door,stats,hub,about,backup,turns) } else { reader(lists,ch,handle,door,stats,hub,about,backup,turns) }
+}
+
 priv fn reader(reads: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: Control, door: Door,
                stats: std.sync.Mutex<Stats>, hub: std.sync.Mutex<std.Map<u64,Subscriber>>, about: Vitals,
                backup: Backup, turns: std.sync.Channel<http.OffloadJob<http.Outcome>>)

@@ -31,8 +31,20 @@ priv struct Config {
 
 priv struct Stop { message: str }
 
+/// Everything that calls other servers: webhooks and alerts.
+priv fn send_out(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, bell: Bell, ch: std.sync.Channel<Request>, handle: Control, tls: bool,
+                 scheduler_done: std.sync.WaitFlag)
+    needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Stdio }
+{
+    scope {
+        let alerts = fork { alert_loop(bell,stats,handle,ch,tls) }
+        push_loop(stats,wake,ch,handle,tls,scheduler_done)
+        alerts.join_ok()
+    }
+}
+
 priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<std.Map<u64,Subscriber>>,
-              peers: std.sync.Mutex<std.Map<i32,Peer>>, stats: std.sync.Mutex<Stats>, about: Vitals, backup: Backup)
+              peers: std.sync.Mutex<std.Map<i32,Peer>>, stats: std.sync.Mutex<Stats>, about: Vitals, backup: Backup, bell: Bell)
     needs { std.sys.Host, std.tasks.Tasks, Disk, sql.Db, sql.sqlite.Sqlite, std.os.Libc, systole.core.Zones }
     fails { Stop, std.sys.IoError }
 {
@@ -40,7 +52,7 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
     let signals = std.sys.Signals.open([.Int,.Term])?
     defer { signals.close() ?? () }
     if config.workers == 0 || config.workers > http.WorkerPool.max_workers() ||
-        config.workers + 8 + MAX_DELIVERIES > std.tasks.Tasks.carrier_limit() {
+        config.workers + 8 + MAX_DELIVERIES + ALERTERS > std.tasks.Tasks.carrier_limit() {
         fail Stop { message: "Invalid worker count for this host" }
     }
     let mutations = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: CONNECTIONS + 512 })
@@ -84,22 +96,21 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
     std.sys.Stdio.eprintln("Listening on http://$host:$port")
     let ok = scope {
         let writer_task = fork {
-            provide { Outgoing(handle,notices) } { writer(stats,wake,ch,door,config.keep,handle) }
+            provide { Outgoing(handle,notices) } { writer(stats,wake,bell,ch,door,config.keep,handle) }
         }
+        // Blood 0.0.20 refuses to build a function whose forks capture much more than these do.
         let readers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
-        for _ in 0..2 {
-            let task = fork { reader(reads,ch,handle,door,stats,hub,about,backup,turns) }
+        for lane in 0u64..3 {
+            let task = fork { lane_reader(lane < 2,reads,lists,ch,handle,door,stats,hub,about,backup,turns) }
             readers.push_linear(move task)
         }
-        let lister = fork { reader(lists,ch,handle,door,stats,hub,about,backup,turns) }
-        readers.push_linear(move lister)
         let workers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         for _ in 0u64..config.workers {
-            let task = fork { decoder(writes,ch,handle,door,config.tls) }
+            let task = fork { decoder(writes,ch,handle,door,bell,config.tls) }
             workers.push_linear(move task)
         }
         let delivery = fork {
-            push_loop(stats,wake,ch,handle,config.tls,scheduler_done)
+            send_out(stats,wake,bell,ch,handle,config.tls,scheduler_done)
             delivery_done.notify_all()
         }
         let backups = fork {
@@ -159,7 +170,9 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
         writes.close()
         for task in move workers { task.join_ok() }
         wake.close()
+        bell.ring.close()
         let _ = scheduler_done.wait_cancel(.None)
+        let _ = bell.quiet.wait_cancel(.None)
         reads.close()
         lists.close()
         for task in move readers { task.join_ok() }
@@ -222,9 +235,11 @@ priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks,
             defer { let _ = counts.into_inner() }
             let backup = new_backup()
             defer close_backup(move backup)
+            let bell = new_bell()
+            defer close_bell(move bell)
             let door = open_door(token)?
             defer close_door(move door)
-            serve(config,door,connections,hub,peers,counts,Vitals { path: path.clone(), started_ms: now_ms() },backup)?
+            serve(config,door,connections,hub,peers,counts,Vitals { path: path.clone(), started_ms: now_ms() },backup,bell)?
         }
         checkpoint()?
     }

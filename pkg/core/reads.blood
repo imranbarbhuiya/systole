@@ -24,6 +24,7 @@ priv struct JobRow {
     priv group_name: Option<str>,
     priv name: str,
     priv state: i64,
+    priv redacted: bool,
     priv wake_at: Option<i64>,
     priv priority: i64,
     priv run_at: i64,
@@ -42,6 +43,7 @@ priv struct JobRow {
     priv created_at: i64,
     priv started_at: Option<i64>,
     priv progress: i64,
+    priv traceparent: Option<str>,
     priv error: Option<str>,
     /// The start of `error`, when only that was read.
     priv error_head: Option<Vec<u8>>,
@@ -49,9 +51,9 @@ priv struct JobRow {
     priv payload: str,
 }
 
-priv const JOB: str = "id, queue, group_name, name, state, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, on_lost, after_count, unique_key, schedule, created_at, started_at, progress"
+priv const JOB: str = "id, queue, group_name, name, $JOB_STATE, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, on_lost, after_count, unique_key, schedule, created_at, started_at, progress, traceparent"
 /// The same in a join with `group_jobs` or `uniques`, which have some of the names too.
-priv const MEMBER: str = "jobs.id AS id, jobs.queue AS queue, jobs.group_name AS group_name, name, state, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, on_lost, after_count, unique_key, schedule, created_at, started_at, progress"
+priv const MEMBER: str = "jobs.id AS id, jobs.queue AS queue, jobs.group_name AS group_name, name, $JOB_STATE, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, on_lost, after_count, unique_key, schedule, created_at, started_at, progress, traceparent"
 
 priv fn job_of(move r: JobRow) -> Job fails { sql.Error } {
     let finished_at: Option<i64> = if is_finished(r.state) { r.wake_at } else { .None }
@@ -79,6 +81,8 @@ priv fn job_of(move r: JobRow) -> Job fails { sql.Error } {
         error: if r.error_head is .Some(b) { .Some(first_chars(b, LIST_ERROR_CHARS)) } else { r.error },
         result: r.result,
         payload: r.payload,
+        redacted: r.redacted,
+        traceparent: r.traceparent,
     }
 }
 
@@ -152,9 +156,9 @@ pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Err
             .Ready => [READY, GROUPED, SCHEDULED],
             .Active => [ACTIVE],
             .Waiting => [WAITING],
-            .Completed => [COMPLETED],
-            .Failed => [FAILED],
-            .Cancelled => [CANCELLED],
+            .Completed => [COMPLETED, COMPLETED + REDACTED],
+            .Failed => [FAILED, FAILED + REDACTED],
+            .Cancelled => [CANCELLED, CANCELLED + REDACTED],
             .Scheduled => [SCHEDULED],
             .Held => [HELD],
             .Blocked => [BLOCKED],
@@ -335,6 +339,9 @@ priv struct QueueRow {
     priv rate_per_ms: i64,
     priv push_url: Option<str>,
     priv push_secret: Option<str>,
+    priv keep_done_ms: Option<i64>,
+    priv keep_failed_ms: Option<i64>,
+    priv redact_after_ms: Option<i64>,
     priv ready: i64,
     priv active: i64,
     priv waiting: i64,
@@ -346,10 +353,11 @@ priv struct QueueRow {
     priv blocked: i64,
 }
 
-priv const QUEUE: str = "name, paused, max_active, max_active_per_group, grouped, rate_limit, rate_per_ms, push_url, push_secret, ready, active, waiting, completed, failed, cancelled, scheduled, held, blocked"
+priv const QUEUE: str = "name, paused, max_active, max_active_per_group, grouped, rate_limit, rate_per_ms, push_url, push_secret, keep_done_ms, keep_failed_ms, redact_after_ms, ready, active, waiting, completed, failed, cancelled, scheduled, held, blocked"
 
 priv fn queue_of(r: QueueRow) -> Queue fails { sql.Error } {
     check_queue(r.max_active, r.max_active_per_group, r.rate_limit, r.rate_per_ms, [r.ready, r.active, r.waiting, r.completed, r.failed, r.cancelled, r.scheduled, r.grouped, r.held, r.blocked])?
+    check_times(r.keep_done_ms, r.keep_failed_ms, r.redact_after_ms)?
     let push: Option<Push> = .None
     if r.push_url is .Some(url) && r.push_secret is .Some(secret) { push = .Some(Push { url: url.clone(), secret: secret.clone() }) }
     Queue {
@@ -359,6 +367,9 @@ priv fn queue_of(r: QueueRow) -> Queue fails { sql.Error } {
         max_active_per_group: r.max_active_per_group,
         rate: rate_of(r.rate_limit, r.rate_per_ms),
         push,
+        keep_done_ms: r.keep_done_ms,
+        keep_failed_ms: r.keep_failed_ms,
+        redact_after_ms: r.redact_after_ms,
         counts: Counts {
             ready: r.ready + r.grouped + r.scheduled,
             scheduled: r.scheduled,

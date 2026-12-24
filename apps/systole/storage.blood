@@ -27,7 +27,7 @@ priv fn inspect_schema(path: str) needs { std.sys.Fs } fails { Stop } {
     defer db.close()
     let objects = db.query("SELECT type,name FROM sqlite_schema") ?? fail foreign
     if objects.is_empty() { return }
-    let tables: Vec<str> = ["schema_migrations","sqlite_sequence","jobs","uniques","queues","schedules","steps","signals","attempts","group_jobs","group_heads","links","waiters","endings","tokens"]
+    let tables: Vec<str> = ["schema_migrations","sqlite_sequence","jobs","uniques","queues","schedules","steps","signals","attempts","group_jobs","group_heads","links","waiters","endings","tokens","alerts","alert_counts","alert_jobs"]
     let indexes: Vec<str> = ["jobs_ready","jobs_wake","uniques_key","uniques_expiry","queues_name","queues_wake","queues_push","schedules_name","schedules_due","group_order","group_list","group_key","group_ready","links_job","links_on","tokens_name","tokens_hash"]
     for row in objects.rows {
         if row.vals.len() != 2 { fail foreign }

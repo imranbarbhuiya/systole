@@ -54,6 +54,7 @@ priv fn ops_on(id: i64, claim_no: i64) -> Vec<Op> {
         .Retry { id },
         .Run { id },
         .Settle { id, result: .None },
+        .Redact { id },
         .Enqueue { jobs: [NewJob { queue: "a", after: .Some(After { jobs: [id], when: .Finished }) }] },
     ]
 }
@@ -163,9 +164,9 @@ test "each kind of access allows its own ops and no others" {
             }
             let ops = ops_on(mine, 9)
             for i in 0..ops.len() {
-                let wants: Right = if i < 5 { .Work } else if i < 10 { .Manage } else { .Enqueue }
+                let wants: Right = if i < 5 { .Work } else if i < 11 { .Manage } else { .Enqueue }
                 // To wait for a job takes a right to read it.
-                assert is_forbidden(ask(R, ops[i].clone())?) == (wants != right || i == 10)
+                assert is_forbidden(ask(R, ops[i].clone())?) == (wants != right || i == 11)
             }
             assert (ask(R, .DeleteSchedule { name: "none" })? == refused(.NotFound)) == (right is .Manage)
             assert is_forbidden(ask(R, .RunSchedule { name: "none" })?)
@@ -181,6 +182,9 @@ test "what only the main token may do" {
         let push = Push { url: "http://127.0.0.1:9/", secret: "whsec_YWJj" }
         assert is_forbidden(ask(R, .PutToken { token: token([.Read]) })?)
         assert is_forbidden(ask(R, .PutToken { token: NewToken { name: "other", ..token([.Read]) } })?)
+        for op in [Op.PutAlert { alert: hook() }, .DeleteAlert { name: "ops" }, .TakeAlert, .AlertSent { id: 1, batch: 1, error: .None }] {
+            assert is_forbidden(ask(R, op.clone())?)
+        }
         assert is_forbidden(ask(R, .DeleteToken { name: "app" })?)
         assert is_forbidden(ask(R, .DeleteToken { name: "none" })?)
         assert is_forbidden(ask(R, .PatchQueue { name: "a", patch: QueuePatch { push: .Set { to: .Some(push) } } })?)

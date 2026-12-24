@@ -141,7 +141,7 @@ test "numbers at the ends of i64 never trap" {
                 assert run(now, .Cancel { id: n })? == refused(.NotFound)
             }
             let g = Group.new(now)
-            let _ = g.tick(Retention { done_ms: std.i64.MIN, failed_ms: std.i64.MAX })?
+            let _ = g.tick(Retention { done_ms: std.i64.MIN, failed_ms: std.i64.MAX }, mut Sweep {})?
             let _ = Group.finish(move g)?
             let _ = next_wake()?
         }

@@ -1,0 +1,110 @@
+namespace systole.core
+
+// Every queue may keep its finished jobs for a time of its own and redact them after another. Their
+// rank is the time they finished, so `jobs_ready` has those of each queue and state oldest first,
+// whatever the settings are now.
+
+/// How many queues a tick looks at.
+priv const SWEEP_QUEUES: i64 = 64
+/// How often all this starts over, when nothing was left over.
+priv const SWEEP_MS: i64 = 1_000
+
+/// Where the last tick stopped.
+pub struct Sweep {
+    /// The last queue it looked at. Empty before the first.
+    priv after: str = "",
+    /// Whether a queue of this round has more to do.
+    priv left: bool = false,
+    priv next_at: i64 = 0,
+}
+
+pub fn Sweep.new() -> Sweep { Sweep {} }
+
+@derive(sql.Row)
+priv struct Keeper {
+    priv name: str,
+    priv completed: i64,
+    priv failed: i64,
+    priv cancelled: i64,
+    priv keep_done_ms: Option<i64>,
+    priv keep_failed_ms: Option<i64>,
+    priv redact_after_ms: Option<i64>,
+}
+
+@derive(sql.Row)
+priv struct OldRow {
+    priv id: i64,
+    priv wake_at: Option<i64>,
+    priv group_name: Option<str>,
+    priv claim_no: i64,
+    priv parts: i64,
+    priv after_count: i64,
+    priv awaited: bool,
+}
+
+priv fn check_times(keep_done: Option<i64>, keep_failed: Option<i64>, redact: Option<i64>) fails { sql.Error } {
+    for ms in [keep_done, keep_failed, redact] { sane(within(ms ?? 0, 0, MAX_DELAY_MS))? }
+}
+
+/// Deletes and redacts old jobs, queue by queue, at most 512 in all. Returns whether to go on at once.
+priv fn sweep(mut g: Group, keep: Retention, mut s: Sweep) -> bool needs { sql.Db } fails { sql.Error } {
+    // After the clock went back, the next round would be far away.
+    if g.now_ms < s.next_at && s.next_at - g.now_ms <= SWEEP_MS { return false }
+    let queues = sql"SELECT name, completed, failed, cancelled, keep_done_ms, keep_failed_ms, redact_after_ms FROM queues WHERE name > ${s.after} ORDER BY name LIMIT $SWEEP_QUEUES".query_as<Keeper>()?
+    let room = TICK_ROWS
+    for q in queues {
+        if room <= 0 { return true }
+        s.after = q.name.clone()
+        check_times(q.keep_done_ms, q.keep_failed_ms, q.redact_after_ms)?
+        for pair in [(COMPLETED, q.completed), (CANCELLED, q.cancelled), (FAILED, q.failed)] {
+            let state = pair.0
+            if pair.1 == 0 { continue }
+            let own = if state == FAILED { q.keep_failed_ms } else { q.keep_done_ms }
+            let ms = own ?? (if state == FAILED { keep.failed_ms } else { keep.done_ms })
+            for stored in [state, state + REDACTED] { s.left = sweep_state(mut g, q.name, stored, ms, false, mut room)? || s.left }
+            if q.redact_after_ms is .Some(after) { s.left = sweep_state(mut g, q.name, state, after, true, mut room)? || s.left }
+        }
+    }
+    if queues.len().to_i64() == SWEEP_QUEUES { return s.left }
+    let again = s.left
+    s.after = ""
+    s.left = false
+    s.next_at = if again { g.now_ms } else { g.now_ms + SWEEP_MS }
+    again
+}
+
+/// Handles the jobs of one queue and stored state that finished at least `ms` ago. Returns whether
+/// more of them are left.
+priv fn sweep_state(mut g: Group, queue: str, stored: i64, ms: i64, only_redact: bool, mut room: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let before = g.now_ms - std.num.clamp(ms, 0, MAX_TIME_MS)
+    let want = std.num.min(room, CHUNK)
+    if want <= 0 { return true }
+    let old = sql"SELECT id, wake_at, group_name, claim_no, parts, after_count, awaited FROM jobs WHERE queue = $queue AND state = $stored AND rank <= $before ORDER BY rank LIMIT $want".query_as<OldRow>()?
+    let due = false
+    for r in old {
+        let .Some(finished) = r.wake_at else { fail .Decode }
+        if finished > before {
+            // Its rank is still its id, from before migration 5.
+            let _ = sql"UPDATE jobs SET rank = $finished WHERE id = ${r.id}".exec()?
+            continue
+        }
+        due = true
+        if only_redact { redact_row(r.id, stored)? } else { delete_job(mut g, queue, r, stored)? }
+    }
+    room -= old.len().to_i64()
+    // The ones from before migration 5 can wait for the next round, since they can be many.
+    due && old.len().to_i64() == want
+}
+
+priv fn delete_job(mut g: Group, queue: str, r: OldRow, stored: i64) needs { sql.Db } fails { sql.Error } {
+    let state = if stored >= REDACTED { stored - REDACTED } else { stored }
+    if r.group_name.is_some() { let _ = sql"DELETE FROM group_jobs WHERE job_id = ${r.id}".exec()? }
+    if r.parts > 0 { drop_parts(r.id)? }
+    if r.claim_no > 0 { let _ = sql"DELETE FROM attempts WHERE job_id = ${r.id}".exec()? }
+    if r.after_count > 0 { let _ = sql"DELETE FROM links WHERE job_id = ${r.id}".exec()? }
+    let _ = sql"DELETE FROM jobs WHERE id = ${r.id}".exec()?
+    let lane = open_lane(mut g, queue)?
+    count_move(mut g, lane, .Some(state), .None)
+    // Now it can't complete any more. One that did has told everybody.
+    if r.awaited && state != COMPLETED { ended(mut g, r.id, state, true)? }
+}

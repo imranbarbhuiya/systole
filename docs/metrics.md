@@ -40,6 +40,7 @@ A queue's counters appear with its first job after a start. The first 1,000 queu
 |---|---|---|
 | `systole_commit_seconds` | histogram | Time to commit a group of writes and flush it to disk |
 | `systole_webhook_deliveries_total{result}` | counter | Webhook requests. `ok`, `http_error` (any status but 2xx), `timeout`, `dns`, `refused_address`, `connect`, `tls`, `bad_reply` or `other` |
+| `systole_alert_deliveries_total{result}` | counter | [Alert](design.md#alerts-for-people) messages, without tests, with the same results |
 | `systole_backups_total{result}` | counter | [Backups](backups.md). `ok` was handed to the network to its end, which doesn't prove that the client saved it, `failed` was not made, and `interrupted` means that the client left or the server stopped |
 | `systole_event_streams` | gauge | Open event streams |
 | `systole_database_size_bytes` | gauge | Size of the database file |

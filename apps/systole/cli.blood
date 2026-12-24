@@ -3,7 +3,7 @@ namespace systole.app
 priv const VERSION: str = "0.2.0"
 
 priv fn usage() -> Stop {
-    Stop { message: "Usage: systole serve | enqueue <queue> [json] [--group G] [--name N] [--key K] [--on-duplicate keep|replace] [--delay 5m] [--on-lost retry|hold] [--after ID,ID] [--when completed|finished] | queues | jobs [--queue Q] [--group G] [--key K] [--state S] | job <id> | run <id> | retry <id> | cancel <id> | settle <id> [json] | token add <name> --access A,A [--queue Q]... [--renew] | token list | token remove <name> | backup <file> [--force] | mcp | version" }
+    Stop { message: "Usage: systole serve | enqueue <queue> [json] [--group G] [--name N] [--key K] [--on-duplicate keep|replace] [--delay 5m] [--on-lost retry|hold] [--after ID,ID] [--when completed|finished] | queues | jobs [--queue Q] [--group G] [--key K] [--state S] | job <id> | run <id> | retry <id> | cancel <id> | settle <id> [json] | redact <id> | token add <name> --access A,A [--queue Q]... [--renew] | token list | token remove <name> | backup <file> [--force] | mcp | version" }
 }
 
 priv fn duration(s: str) -> i64 fails { Stop } {
@@ -168,7 +168,7 @@ priv fn client_request(args: Vec<str>, base: str) -> http.ClientRequest fails { 
     }
     if args.len() != 2 { fail usage() }
     if cmd == "job" { return http.ClientRequest.get("$base/v1/jobs/$arg") }
-    if cmd == "retry" || cmd == "cancel" || cmd == "run" || cmd == "settle" { return http.ClientRequest.post("$base/v1/jobs/$arg/$cmd").with_json_body("{}") }
+    if cmd == "retry" || cmd == "cancel" || cmd == "run" || cmd == "settle" || cmd == "redact" { return http.ClientRequest.post("$base/v1/jobs/$arg/$cmd").with_json_body("{}") }
     fail usage()
 }
 

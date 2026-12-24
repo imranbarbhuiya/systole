@@ -11,7 +11,7 @@ pub enum Right {
     Work,
     /// Jobs, queues, schedules and events.
     Read,
-    /// Cancel, retry, run, settle and signal jobs, queue settings and schedules. A schedule that
+    /// Cancel, retry, run, settle, redact and signal jobs, queue settings and schedules. A schedule that
     /// adds jobs takes `Enqueue` too.
     Manage,
     /// The metrics, which cover all queues.
@@ -29,12 +29,7 @@ pub struct Rights {
 pub fn Rights.has(r: Rights, right: Right) -> bool { r.access.contains(right) }
 
 /// Whether it has any business with this queue.
-pub fn Rights.covers(r: Rights, queue: str) -> bool {
-    for p in r.queues {
-        if p == queue || (p.ends_with("*") && queue.starts_with(p[0..p.len() - 1])) { return true }
-    }
-    false
-}
+pub fn Rights.covers(r: Rights, queue: str) -> bool { matches_any(r.queues, queue) }
 
 /// What a caller can reach.
 @derive(Eq, Show)
@@ -121,10 +116,7 @@ priv fn check_rights(r: Rights) fails { Refusal } {
     let only_metrics = r.access.len() == 1 && r.has(.Metrics)
     if r.queues.is_empty() && !only_metrics { fail invalid("a token must name at least one queue") }
     if r.queues.len() > MAX_TOKEN_QUEUES { fail invalid("a token must name at most 100 queues") }
-    for q in r.queues {
-        check_name("queue", q)?
-        if q.split("*").len() > 2 || (q.contains("*") && !q.ends_with("*")) { fail invalid("a token's queue can have a * only at its end") }
-    }
+    for q in r.queues { check_pattern("a token", q)? }
 }
 
 /// Every token, by name.
@@ -172,7 +164,7 @@ priv fn permit(s: Scope, op: Op) fails { Refusal } {
         },
         .Claim { queues, .. } => { for q in queues { need_on(s, .Work, q)? } },
         .Complete { .. } | .Fail { .. } | .Heartbeat { .. } | .SaveStep { .. } | .Wait { .. } => need(s, .Work)?,
-        .SendSignal { .. } | .Cancel { .. } | .Retry { .. } | .Run { .. } | .Settle { .. } => need(s, .Manage)?,
+        .SendSignal { .. } | .Cancel { .. } | .Retry { .. } | .Run { .. } | .Settle { .. } | .Redact { .. } => need(s, .Manage)?,
         .CancelKey { queue, .. } | .RunKey { queue, .. } => need_on(s, .Manage, queue)?,
         .PatchQueue { name, patch } => {
             need_on(s, .Manage, name)?
@@ -188,7 +180,7 @@ priv fn permit(s: Scope, op: Op) fails { Refusal } {
             need(s, .Enqueue)?
         },
         .DeleteSchedule { .. } => need(s, .Manage)?,
-        .PutToken { .. } | .DeleteToken { .. } => fail forbidden("only the main token may do this"),
+        .PutToken { .. } | .DeleteToken { .. } | .PutAlert { .. } | .DeleteAlert { .. } | .TakeAlert | .AlertSent { .. } => fail forbidden("only the main token may do this"),
     }
 }
 

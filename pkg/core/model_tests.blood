@@ -12,6 +12,8 @@ priv struct MJob {
     priv wait_for: Option<str>,
     priv key_for: Option<i64>,
     priv links: Vec<MLink> = [],
+    /// It ended, and whether that hides it at once is still to be looked at.
+    priv fresh: bool = false,
 }
 
 /// A job that this one waits for.
@@ -33,6 +35,9 @@ priv struct MQueue {
     /// Tokens as nanoseconds of refill, at `filled_at`.
     priv level: i64,
     priv filled_at: i64,
+    priv keep_done: Option<i64> = .None,
+    priv keep_failed: Option<i64> = .None,
+    priv redact: Option<i64> = .None,
 }
 
 priv struct MKey { priv queue: str, priv key: str, priv id: i64, priv expires: Option<i64> }
@@ -160,13 +165,52 @@ priv fn m_waits(links: Vec<MLink>) -> bool {
     false
 }
 
+/// Everything private goes. How the job ended, its names and its keys stay.
+priv fn m_redact(mut m: Model, i: u64) {
+    m.jobs[i].d.job.redacted = true
+    m.jobs[i].d.job.payload = "null"
+    m.jobs[i].d.job.result = .None
+    m.jobs[i].d.job.error = .None
+    m.jobs[i].d.steps = []
+    m.jobs[i].d.signals = []
+    for a in mut m.jobs[i].d.attempts { a.error = "" }
+}
+
+/// Redacts what has just ended in a queue that does so at once.
+priv fn m_hide(mut m: Model) {
+    for i in 0..m.jobs.len() {
+        if !m.jobs[i].fresh { continue }
+        m.jobs[i].fresh = false
+        if m_queue(m, m.jobs[i].d.job.queue) is .Some(at) && m.queues[at].redact == .Some(0) { m_redact(mut m, i) }
+    }
+}
+
+/// Deletes and redacts what is past its time, queue by queue.
+priv fn m_sweep(mut m: Model, now: i64) {
+    let names = [q.name.clone() for q in m.queues]
+    names.sort()
+    for name in names {
+        let .Some(at) = m_queue(m, name) else { continue }
+        let done = m.queues[at].keep_done ?? 86_400_000
+        let failed = m.queues[at].keep_failed ?? 604_800_000
+        for pair in [(State.Completed, done), (.Cancelled, done), (.Failed, failed)] {
+            m_forget(mut m, name, pair.0, false, pair.1, now)
+            m_forget(mut m, name, pair.0, true, pair.1, now)
+            let .Some(after) = m.queues[at].redact else { continue }
+            for i in 0..m.jobs.len() {
+                if m.jobs[i].d.job.queue == name && m.jobs[i].d.job.state == pair.0 && !m.jobs[i].d.job.redacted && m.jobs[i].until + after <= now { m_redact(mut m, i) }
+            }
+        }
+    }
+}
+
 /// Deletes what is past its time, in the order the server does. A job that waits for one that
 /// never completed fails.
-priv fn m_forget(mut m: Model, state: State, keep: i64, now: i64) {
+priv fn m_forget(mut m: Model, queue: str, state: State, redacted: bool, keep: i64, now: i64) {
     while true {
         let next: Option<u64> = .None
         for i in 0..m.jobs.len() {
-            if m.jobs[i].d.job.state != state || m.jobs[i].until + keep > now { continue }
+            if m.jobs[i].d.job.queue != queue || m.jobs[i].d.job.redacted != redacted || m.jobs[i].d.job.state != state || m.jobs[i].until + keep > now { continue }
             if next is .Some(b) && m.jobs[b].until <= m.jobs[i].until { continue }
             next = .Some(i)
         }
@@ -186,6 +230,7 @@ priv fn m_forget(mut m: Model, state: State, keep: i64, now: i64) {
             m.jobs[i].d.job.error = .Some("a job that this one waited for $how and has been deleted")
             m_end(mut m, i, .Failed, now)
         }
+        m_hide(mut m)
     }
 }
 
@@ -229,6 +274,7 @@ priv fn m_end(mut m: Model, i: u64, to: State, now: i64) {
     m.jobs[i].d.job.finished_at = .Some(now)
     m.jobs[i].d.job.lease_until = 0
     m.jobs[i].until = now
+    m.jobs[i].fresh = true
     m.jobs[i].wait_for = .None
     m.keys.retain { k => k.id != id || k.expires is .Some(_) }
     m_tell(mut m, id, to, now)
@@ -289,7 +335,7 @@ priv fn m_insert(mut m: Model, j: NewJob, schedule: Option<str>, now: i64) -> En
     }
     let row = Job {
         id, queue: j.queue.clone(), group: j.group.clone(), name: j.name.clone(), state: if m_waits(links) { .Blocked } else if run_at > now { .Scheduled } else { .Ready }, priority: j.priority, run_at, attempt: 0, max_attempts: j.max_attempts,
-        claim_no: 0, lease_until: 0, worker: "", backoff: j.backoff, on_lost: j.on_lost, unique_key: key.clone(), schedule: schedule.clone(), created_at: now, started_at: .None,
+        traceparent: j.traceparent.clone(), claim_no: 0, lease_until: 0, worker: "", backoff: j.backoff, on_lost: j.on_lost, unique_key: key.clone(), schedule: schedule.clone(), created_at: now, started_at: .None,
         finished_at: .None, progress: 0, error: .None, result: .None, payload: j.payload.clone(),
     }
     m.jobs.push(MJob { d: JobDetail { job: row, attempts: [], steps: [], signals: [] }, until: 0, had_worker: false, wait_for: .None, key_for, links })
@@ -303,7 +349,7 @@ priv fn m_replace(mut m: Model, id: i64, j: NewJob, u: Unique, now: i64) -> bool
     let run_at = match j.start { .Now => now, .After { delay_ms } => now + delay_ms, .At { unix_ms } => unix_ms }
     m.jobs[i].d.job = Job {
         group: j.group.clone(), name: j.name.clone(), payload: j.payload.clone(), priority: j.priority, run_at, state: if run_at > now { .Scheduled } else { .Ready },
-        max_attempts: j.max_attempts, backoff: j.backoff, on_lost: j.on_lost, ..old
+        max_attempts: j.max_attempts, backoff: j.backoff, on_lost: j.on_lost, traceparent: j.traceparent.clone(), ..old
     }
     m.jobs[i].key_for = u.for_ms
     let expires: Option<i64> = match u.for_ms { .Some(ms) => .Some(now + ms), .None => .None }
@@ -354,7 +400,7 @@ priv fn m_claim(mut m: Model, queues: Vec<str>, limit: i64, worker: str, lease_m
             let d = m.jobs[i].d.clone()
             out.push(Claimed {
                 lease: Lease { id: d.job.id, claim_no: d.job.claim_no }, queue: q.clone(), group: d.job.group.clone(), name: d.job.name.clone(), payload: d.job.payload.clone(),
-                attempt: d.job.attempt, max_attempts: d.job.max_attempts, lease_until: now + lease_ms, on_lost: d.job.on_lost, steps: d.steps.clone(), signals: d.signals.clone(), after: m_after(m, i),
+                attempt: d.job.attempt, max_attempts: d.job.max_attempts, lease_until: now + lease_ms, on_lost: d.job.on_lost, traceparent: d.job.traceparent.clone(), steps: d.steps.clone(), signals: d.signals.clone(), after: m_after(m, i),
             })
         }
     }
@@ -481,6 +527,12 @@ priv fn m_apply(mut m: Model, op: Op, now: i64) -> Reply needs { sql.Db, std.tes
             m.jobs[i].d.job.result = result.clone()
             .Moved { state: .Completed }
         },
+        .Redact { id } => {
+            let .Some(i) = m_find(m, id) else { return refused(.NotFound) }
+            if m.jobs[i].d.job.finished_at is .None { return refused(.Conflict { message: "" }) }
+            m_redact(mut m, i)
+            .Moved { state: m.jobs[i].d.job.state }
+        },
         .Cancel { id } => {
             let .Some(i) = m_find(m, id) else { return refused(.NotFound) }
             if m.jobs[i].d.job.finished_at is .Some(_) { return refused(.Conflict { message: "" }) }
@@ -490,7 +542,7 @@ priv fn m_apply(mut m: Model, op: Op, now: i64) -> Reply needs { sql.Db, std.tes
         .Retry { id } => {
             let .Some(i) = m_find(m, id) else { return refused(.NotFound) }
             let j = m.jobs[i].d.job.clone()
-            if j.finished_at is .None && !(j.state is .Held) { return refused(.Conflict { message: "" }) }
+            if j.redacted || (j.finished_at is .None && !(j.state is .Held)) { return refused(.Conflict { message: "" }) }
             if !(j.state is .Held) && j.unique_key is .Some(key) && m.jobs[i].key_for is .None {
                 if m_key(m, j.queue, key, now) is .Some(_) { return refused(.Conflict { message: "" }) }
                 m_hold(mut m, j.queue, key, id, .None)
@@ -522,6 +574,9 @@ priv fn m_apply(mut m: Model, op: Op, now: i64) -> Reply needs { sql.Db, std.tes
             if patch.paused is .Set(to) { m.queues[i].paused = to }
             if patch.max_active_per_group is .Set(to) { m.queues[i].per_group = to }
             if patch.max_active is .Set(to) { m.queues[i].max_active = to }
+            if patch.keep_done_ms is .Set(to) { m.queues[i].keep_done = to }
+            if patch.keep_failed_ms is .Set(to) { m.queues[i].keep_failed = to }
+            if patch.redact_after_ms is .Set(to) { m.queues[i].redact = to }
             if patch.rate is .Set(to) && to != m.queues[i].rate {
                 m.queues[i].rate = to
                 // Full for as long as anyone can tell, even if the clock goes back.
@@ -553,8 +608,8 @@ priv fn m_apply(mut m: Model, op: Op, now: i64) -> Reply needs { sql.Db, std.tes
             let .Some(i) = m_schedule(m, name) else { return refused(.NotFound) }
             .Enqueued { jobs: [m_fire(mut m, i, now)] }
         },
-        // `rights_tests.blood` has these.
-        .PutToken { .. } | .DeleteToken { .. } => refused(.NotFound),
+        // `rights_tests.blood` and `alerts_tests.blood` have these.
+        .PutToken { .. } | .DeleteToken { .. } | .PutAlert { .. } | .DeleteAlert { .. } | .TakeAlert | .AlertSent { .. } => refused(.NotFound),
     }
 }
 
@@ -596,9 +651,8 @@ priv fn m_tick(mut m: Model, now: i64) needs { sql.Db, std.test.Asserts } fails 
     }
     m_wake_all(mut m, now)
     m_fire_due(mut m, now)
-    m_forget(mut m, .Completed, 86_400_000, now)
-    m_forget(mut m, .Cancelled, 86_400_000, now)
-    m_forget(mut m, .Failed, 604_800_000, now)
+    m_hide(mut m)
+    m_sweep(mut m, now)
     m.keys.retain { k => match k.expires { .Some(at) => at > now, .None => true } }
 }
 
@@ -660,6 +714,7 @@ priv fn check_all(m: Model) needs { sql.Db, std.test.Asserts } fails { sql.Error
             completed: m_count(m, q.name, .Completed), failed: m_count(m, q.name, .Failed), cancelled: m_count(m, q.name, .Cancelled), held: m_count(m, q.name, .Held), blocked: m_count(m, q.name, .Blocked),
         }
         assert got.counts == c && got.paused == q.paused && got.max_active == q.max_active && got.max_active_per_group == q.per_group && got.rate == q.rate
+        assert got.keep_done_ms == q.keep_done && got.keep_failed_ms == q.keep_failed && got.redact_after_ms == q.redact
     }
     let grouped: i64 = 0
     for row in m.jobs {
@@ -737,7 +792,7 @@ priv fn pick_job(mut d: Dice, now: i64) -> NewJob {
     let replace = unique is .Some(_) && roll(mut d, 2) == 0
     NewJob {
         queue: pick_queue(mut d), group: match roll(mut d, 3) { 0 => .None, 1 => .Some("A"), _ => .Some("B") }, name: "n", payload: "[${roll(mut d, 100)}]", priority: roll(mut d, 3).to_i64() - 1, start,
-        max_attempts: 1 + roll(mut d, 4).to_i64(), backoff: Backoff { kind, base_ms: 100, max_ms: 350 }, unique, replace, on_lost: if roll(mut d, 3) == 0 { .Hold } else { .Retry },
+        max_attempts: 1 + roll(mut d, 4).to_i64(), backoff: Backoff { kind, base_ms: 100, max_ms: 350 }, unique, replace, traceparent: if roll(mut d, 2) == 0 { .Some(TRACE) } else { .None }, on_lost: if roll(mut d, 3) == 0 { .Hold } else { .Retry },
     }
 }
 
@@ -763,7 +818,10 @@ priv fn pick_batch(mut d: Dice, m: Model, now: i64) -> Op {
 }
 
 priv fn pick_patch(mut d: Dice) -> QueuePatch {
-    match roll(mut d, 5) {
+    match roll(mut d, 8) {
+        5 => QueuePatch { keep_done_ms: .Set { to: pick_time(mut d) } },
+        6 => QueuePatch { keep_failed_ms: .Set { to: pick_time(mut d) } },
+        7 => QueuePatch { redact_after_ms: .Set { to: if roll(mut d, 3) == 0 { .Some(0) } else { pick_time(mut d) } } },
         2 | 3 => QueuePatch { max_active_per_group: .Set { to: roll(mut d, 3).to_i64() } },
         0 => QueuePatch { paused: .Set { to: roll(mut d, 4) == 0 } },
         1 => QueuePatch { max_active: .Set { to: roll(mut d, 4).to_i64() } },
@@ -774,8 +832,12 @@ priv fn pick_patch(mut d: Dice) -> QueuePatch {
     }
 }
 
+/// Never at once, so that a job which ends during a tick is there after it.
+priv fn pick_time(mut d: Dice) -> Option<i64> { if roll(mut d, 3) == 0 { .None } else { .Some(1_000 + roll(mut d, 4_000).to_i64()) } }
+
 priv fn pick_op(mut d: Dice, m: Model, now: i64) -> Op {
-    match roll(mut d, 36) {
+    match roll(mut d, 38) {
+        36 | 37 => .Redact { id: pick_id(mut d, m) },
         0 | 1 | 2 | 3 | 4 => pick_batch(mut d, m, now),
         30 | 31 => .Run { id: pick_id(mut d, m) },
         32 | 33 => .Settle { id: pick_id(mut d, m), result: if roll(mut d, 2) == 0 { .None } else { .Some("8") } },
@@ -792,7 +854,7 @@ priv fn pick_op(mut d: Dice, m: Model, now: i64) -> Op {
         23 => .Retry { id: pick_id(mut d, m) },
         26 | 27 => {
             let start: Start = if roll(mut d, 3) == 0 { .After { delay_ms: 1 + roll(mut d, 2_000).to_i64() } } else { .Now }
-            let job = NewJob { start, ..pick_job(mut d, now) }
+            let job = NewJob { start, traceparent: .None, ..pick_job(mut d, now) }
             .PutSchedule { schedule: NewSchedule { name: pick_signal(mut d), timing: .Every { ms: 1_000 * (1 + roll(mut d, 3).to_i64()) }, job, paused: roll(mut d, 4) == 0 } }
         },
         28 => .RunSchedule { name: pick_signal(mut d) },
@@ -820,7 +882,7 @@ test "random ops agree with the model" (seed: u64) {
             let changes = provide { sql.InTx(tx) } {
                 let g = Group.new(now)
                 if roll(mut dice, 3) == 0 && !back {
-                    assert !g.tick(.{})?
+                    assert !g.tick(.{}, mut Sweep {})?
                     m_tick(mut m, now)?
                 }
                 // A claim on every queue is what notices that the clock went back.
@@ -831,6 +893,7 @@ test "random ops agree with the model" (seed: u64) {
                     let got = g.apply(next.clone())?
                     if next is .Claim { queues, limit, .. } && got is .Claimed(jobs) && jobs.len().to_i64() == limit { for q in queues { left.push(q.clone()) } }
                     let want = m_apply(mut m, next, now)?
+                    m_hide(mut m)
                     assert same_reply(got, want)
                 }
                 check_work(states, g)

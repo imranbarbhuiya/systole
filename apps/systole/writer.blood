@@ -112,7 +112,7 @@ priv fn state_name(state: systole.core.State) -> str {
 }
 
 // Keep every return channel outside the transaction so a failure can wake the whole group.
-priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, door: Door, move first: Request, now: i64) -> Option<i64>
+priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ring: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, door: Door, move first: Request, now: i64) -> Option<i64>
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
     let answers = Vec.new_linear<Destination>()
@@ -133,6 +133,7 @@ priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>,
     let replies: Vec<systole.core.Reply> = []
     let changed = false
     let retoken = false
+    let rings = false
     let tokens: Vec<systole.core.Token> = []
     let wrote = false
     let work: Vec<systole.core.Tally> = []
@@ -146,8 +147,9 @@ priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>,
                 let (by, op) = ops.pop() ?? break
                 if op is .PatchQueue { changed = true }
                 if op is .PutToken | .DeleteToken { retoken = true }
+                if op is .PutAlert { rings = true }
                 let reply = group.apply_for(by,move op)?
-                if reply is .Moved | .Extended | .Step | .Token | .Done { wrote = true }
+                if reply is .Moved | .Extended | .Step | .Token | .Alert(.Some(_)) | .Done { wrote = true }
                 replies.push(move reply)
             }
             if group.moved_jobs() { wrote = true }
@@ -155,6 +157,7 @@ priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>,
             // See the final queue counters in this snapshot. Running these
             // queries after commit would open a new read transaction per query.
             let behind = group.is_behind()
+            if group.alerted() { rings = true }
             let events = group.finish()?
             if retoken { tokens = systole.core.list_tokens()? }
             let next: Option<i64> = if behind { .Some(now) } else { systole.core.next_wake()? }
@@ -180,23 +183,26 @@ priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>,
         i += 1
     }
     let (events, next) = result?
+    if rings { let _ = ring.try_send(true) }
     if changed || !events.ready.is_empty() { let _ = wake.try_send(changed) }
     Hints.offer(move events)
     next
 }
 
-priv fn tick(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, now: i64, keep: systole.core.Retention) -> i64
+priv fn tick(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ring: std.sync.Channel<bool>, now: i64, keep: systole.core.Retention, mut sweep: systole.core.Sweep) -> i64
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
     let wrote = false
+    let rings = false
     let work: Vec<systole.core.Tally> = []
     let applied: u64 = 0
     let (again, events, next) = sql.tx_write { tx =>
         provide { sql.InTx(tx.id()) } {
             check_flush()?
             let group = systole.core.Group.new(now)
-            let more = group.tick(keep)?
+            let more = group.tick(keep,mut sweep)?
             wrote = group.moved_jobs()
+            rings = group.alerted()
             work = group.work()
             let events = group.finish()?
             let next = systole.core.next_wake()?
@@ -207,26 +213,28 @@ priv fn tick(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, now: i6
     let commit_ns = std.sys.Clock.now().saturating_sub(applied)
     committed(stats,work,if wrote { .Some(commit_ns) } else { .None })
     if !events.ready.is_empty() { let _ = wake.try_send(false) }
+    if rings { let _ = ring.try_send(true) }
     Hints.offer(move events)
     if again { return now }
     let latest = now.checked_add(1000) ?? std.i64.MAX
     std.num.min(latest, next ?? latest)
 }
 
-priv fn write_loop(stats: std.sync.Mutex<Stats>, hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, door: Door, keep: systole.core.Retention)
+priv fn write_loop(stats: std.sync.Mutex<Stats>, hints: std.sync.Channel<bool>, ring: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, door: Door, keep: systole.core.Retention)
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
     let deadline = now_ms()
+    let sweep = systole.core.Sweep.new()
     // A close rejects new submissions. Drain operations admitted before it.
     while true {
         let now = now_ms()
         if now >= deadline {
-            deadline = tick(stats, hints, now, keep)?
+            deadline = tick(stats, hints, ring, now, keep, mut sweep)?
         }
         let delay = std.num.clamp(deadline.checked_sub(now_ms()) ?? 0, 0, 1000)
         match move ch.recv_timeout(delay.to_u64() * 1_000_000) {
             .Ok(first) => {
-                let next = commit_group(stats, hints, ch, door, move first, now_ms())?
+                let next = commit_group(stats, hints, ring, ch, door, move first, now_ms())?
                 deadline = std.num.min(deadline, next ?? deadline)
             },
             .Err(.Timeout) => deadline = now_ms(),
@@ -235,10 +243,10 @@ priv fn write_loop(stats: std.sync.Mutex<Stats>, hints: std.sync.Channel<bool>, 
     }
 }
 
-priv fn writer(stats: std.sync.Mutex<Stats>, hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, door: Door, keep: systole.core.Retention, handle: Control) -> bool
+priv fn writer(stats: std.sync.Mutex<Stats>, hints: std.sync.Channel<bool>, bell: Bell, ch: std.sync.Channel<Request>, door: Door, keep: systole.core.Retention, handle: Control) -> bool
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock, std.sys.Stdio }
 {
-    match (try write_loop(stats, hints, ch, door, keep)) {
+    match (try write_loop(stats, hints, bell.ring, ch, door, keep)) {
         .Ok(_) => true,
         .Err(e) => {
             stop_writer(ch)

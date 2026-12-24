@@ -55,7 +55,9 @@ async function security(dir) {
   for (const body of ["", "{}", "{", "{}{}", '{"queue":"q","x":0}', '{"queue":"q","queue":"r"}', { queue: "q", priority: 101 }]) {
     await post("/v1/jobs", body, 400, "invalid");
   }
-  await post("/v1/jobs", { queue: "q", payload: "a".repeat(1048576) }, 413, "too_large");
+  // Two bytes too many with the quotes, and then a body that is too large for anything.
+  await post("/v1/jobs", { queue: "q", payload: "a".repeat(1048575) }, 400, "invalid");
+  await post("/v1/jobs", { queue: "q", payload: "a".repeat(1048576 + 65536) }, 413, "too_large");
   for (const route of ["/v1/jobs/batch", "/v1/complete"]) {
     await post(route, undefined, 413, "too_large", { "Content-Length": "16777217", Expect: "100-continue" });
   }

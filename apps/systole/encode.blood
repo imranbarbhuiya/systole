@@ -69,7 +69,7 @@ priv fn claimed(jobs: Vec<systole.core.Claimed>) -> str {
         let j = jobs[i]
         let id = j.lease.id
         out.push("{\"id\":\"$id\",\"lease\":\"$id.${j.lease.claim_no}\",\"queue\":${json(j.queue)},\"group\":${json(j.group)},\"name\":${json(j.name)},")
-        out.push("\"attempt\":${j.attempt},\"max_attempts\":${j.max_attempts},\"lease_until\":${j.lease_until},\"on_lost\":\"${on_lost_name(j.on_lost)}\",\"payload\":")
+        out.push("\"attempt\":${j.attempt},\"max_attempts\":${j.max_attempts},\"lease_until\":${j.lease_until},\"on_lost\":\"${on_lost_name(j.on_lost)}\",\"traceparent\":${json(j.traceparent)},\"payload\":")
         out.push(j.payload)
         workflow(mut out,j.steps,j.signals)
         out.push(",\"after\":${awaited(j.after)}")
@@ -125,7 +125,8 @@ priv fn answer(reply: systole.core.Reply, route: u32) -> Answer {
         .Step(result) => Answer { body: "{\"result\":$result}" },
         // The only time that anybody sees it.
         .Token(secret) => Answer { body: "{\"token\":${json(secret)}}" },
-        .Done => Answer {},
+        // Nobody can ask for one over HTTP.
+        .Alert(_) | .Done => Answer {},
     }
 }
 
@@ -136,6 +137,25 @@ priv fn tokens_json(tokens: Vec<systole.core.Token>) -> str {
         let t = tokens[i]
         let access = [systole.core.right_name(r) for r in t.rights.access]
         out.push("{\"name\":${json(t.name)},\"queues\":${json(t.rights.queues)},\"access\":${json(access)},\"created_at\":${t.created_at}}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Of the URL only the host is shown, because whoever knows a Slack or Discord URL can write there.
+priv fn alerts_json(alerts: Vec<systole.core.Alert>) -> str {
+    let out = "{\"alerts\":["
+    for i in 0..alerts.len() {
+        separator(mut out,i)
+        let a = alerts[i]
+        let host = if (try http.parse_url(a.alert.url)) is .Ok(u) { u.host.clone() } else { "" }
+        let format = match a.alert.format { .Systole => "systole", .Slack => "slack", .Discord => "discord" }
+        let on: Vec<str> = []
+        if a.alert.failed { on.push("failed") }
+        if a.alert.held { on.push("held") }
+        let queues = if a.alert.queues.is_empty() { "null" } else { json(a.alert.queues) }
+        out.push("{\"name\":${json(a.alert.name)},\"host\":${json(host)},\"format\":\"$format\",\"queues\":$queues,\"on\":${json(on)},")
+        out.push("\"every_ms\":${a.alert.every_ms},\"created_at\":${a.created_at},\"waiting\":${a.waiting},\"last_sent_at\":${json(a.last_sent_at)},\"error\":${json(a.error)}}")
     }
     out.push("]}")
     out
@@ -155,7 +175,7 @@ priv fn job_fields(mut out: str, j: systole.core.Job) {
     let lease = if j.state is .Active { json(j.lease_until) } else { "null" }
     out.push("\"worker\":$worker,\"lease_until\":$lease,\"backoff\":${backoff_json(j.backoff)},\"on_lost\":\"${on_lost_name(j.on_lost)}\",")
     out.push("\"unique_key\":${json(j.unique_key)},\"schedule\":${json(j.schedule)},\"created_at\":${j.created_at},")
-    out.push("\"started_at\":${json(j.started_at)},\"finished_at\":${json(j.finished_at)},\"progress\":${j.progress},\"error\":${json(j.error)}")
+    out.push("\"started_at\":${json(j.started_at)},\"finished_at\":${json(j.finished_at)},\"progress\":${j.progress},\"traceparent\":${json(j.traceparent)},\"redacted\":${j.redacted},\"error\":${json(j.error)}")
 }
 
 priv fn job_json(detail: systole.core.JobDetail) -> str {
@@ -199,6 +219,7 @@ priv fn queue_json(q: systole.core.Queue, oldest: Option<i64>) -> str {
     let rate = if q.rate is .Some(r) { "{\"limit\":${r.limit},\"per_ms\":${r.per_ms}}" } else { "null" }
     let push = if q.push is .Some(p) { "{\"url\":${json(p.url)}}" } else { "null" }
     let out = "{\"name\":${json(q.name)},\"paused\":${q.paused},\"max_active\":${q.max_active},\"max_active_per_group\":${q.max_active_per_group},\"rate_limit\":$rate,\"push\":$push,"
+    out.push("\"keep_done_ms\":${json(q.keep_done_ms)},\"keep_failed_ms\":${json(q.keep_failed_ms)},\"redact_after_ms\":${json(q.redact_after_ms)},")
     out.push("\"counts\":{\"ready\":${c.ready},\"active\":${c.active},\"waiting\":${c.waiting},\"completed\":${c.completed},\"failed\":${c.failed},\"cancelled\":${c.cancelled},\"held\":${c.held},\"blocked\":${c.blocked}},\"oldest_ready_at\":${json(oldest)}}")
     out
 }

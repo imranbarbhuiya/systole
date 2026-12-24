@@ -1,0 +1,255 @@
+namespace systole.core
+
+// Redacting, and how long each queue keeps its finished jobs.
+
+const P0: i64 = 120_000_000
+/// In every text that a user could have written.
+const SECRET: str = "hush"
+
+/// Four jobs of queue "q" with something private everywhere: 1 completed, 2 failed, 3 cancelled
+/// with steps, 4 held.
+priv fn fill_private(now: i64) needs { sql.Db, Zones } fails { sql.Error } {
+    let _ = run(now, .Enqueue { jobs: [NewJob { queue: "q", name: "n$i", group: .Some("g"), payload: "\"$SECRET\"" } for i in 1..5] })?
+    for c in take_all(now, "q", 4)? {
+        let _ = run(now, .SaveStep { lease: c.lease, key: "one", result: "\"$SECRET\"" })?
+        let _ = run(now, .SendSignal { id: c.lease.id, name: "go", payload: "\"$SECRET\"" })?
+        let end: Op = match c.lease.id {
+            1 => .Complete { items: [Completion { lease: c.lease, result: .Some("\"$SECRET\"") }] },
+            2 => .Fail { lease: c.lease, error: SECRET, retry: .Never },
+            3 => .Cancel { id: 3 },
+            _ => .Fail { lease: c.lease, error: SECRET, retry: .Hold },
+        }
+        let _ = run(now, move end)?
+    }
+}
+
+priv fn holds_secret() -> bool needs { sql.Db } fails { sql.Error } { digest()?.contains(SECRET) }
+
+priv fn is_bare(d: JobDetail) -> bool {
+    for a in d.attempts { if a.error != "" { return false } }
+    d.job.redacted && d.job.payload == "null" && d.job.result is .None && d.job.error is .None && d.steps.is_empty() && d.signals.is_empty()
+}
+
+test "a redacted job keeps how it ended and nothing private" {
+    provide { TestDb } {
+        migrate()?
+        fill_private(P0)?
+        let before = [detail(id)? for id in [1i64, 2, 3]]
+        for id in [1i64, 2, 3] {
+            assert !detail(id)?.job.redacted
+            assert run(P0 + 5, .Redact { id })? == Reply.Moved { state: before[id.to_u64() - 1].job.state }
+            let now = detail(id)?
+            assert is_bare(now)
+            let want = Job { payload: "null", result: .None, error: .None, redacted: true, ..before[id.to_u64() - 1].job.clone() }
+            assert now.job == want
+            assert now.attempts.len() == before[id.to_u64() - 1].attempts.len()
+            // Once more changes nothing.
+            let rows = digest()?
+            assert run(P0 + 6, .Redact { id })? is .Moved(_) && digest()? == rows
+            assert is_conflict(run(P0 + 6, .Retry { id })?) && digest()? == rows
+        }
+        assert ids(JobFilter { state: .Some(.Completed) })? == [1] && ids(JobFilter { queue: .Some("q"), state: .Some(.Failed) })? == [2]
+        assert ids(JobFilter { queue: .Some("q"), group: .Some("g"), state: .Some(.Cancelled) })? == [3]
+        assert find_queue("q")? is .Some(q) && q.counts == Counts { completed: 1, failed: 1, cancelled: 1, held: 1 }
+        assert is_conflict(run(P0 + 7, .Redact { id: 4 })?)
+        let _ = run(P0 + 7, .Cancel { id: 4 })?
+        let _ = run(P0 + 7, .Redact { id: 4 })?
+        assert !holds_secret()?
+        // Its worker still hears of the cancel.
+        assert run(P0 + 8, .Heartbeat { lease: Lease { id: 3, claim_no: 1 }, lease_ms: 5_000, progress: .None })? is .Extended { cancelled, .. } && cancelled
+    }
+}
+
+test "only a finished job can be redacted" {
+    provide { TestDb } {
+        migrate()?
+        let jobs = fill_foreign()?
+        let before = digest()?
+        for id in jobs {
+            let done = job(id)?.finished_at is .Some(_)
+            if done { continue }
+            assert is_conflict(run(R, .Redact { id })?) && digest()? == before
+        }
+        assert run(R, .Redact { id: 999 })? == refused(.NotFound)
+    }
+}
+
+test "a queue that redacts at once never commits a finished job with anything private" {
+    provide { TestDb } {
+        migrate()?
+        let _ = patch(P0, "q", QueuePatch { redact_after_ms: .Set { to: .Some(0) } })?
+        fill_private(P0)?
+        for id in [1i64, 2, 3] { assert is_bare(detail(id)?) }
+        assert detail(4)?.steps.len() == 1 && detail(4)?.job.error == .Some(SECRET)
+        let _ = run(P0, .Settle { id: 4, result: .Some("\"$SECRET\"") })?
+        assert is_bare(detail(4)?) && !holds_secret()?
+        // Also when a lease runs out, and once the setting is gone the next job is whole again.
+        let id = put(P0, NewJob { queue: "q", max_attempts: 1, payload: "\"$SECRET\"" })?
+        let _ = take(P0, "q")?
+        let _ = tick(P0 + 30_000)?
+        assert job(id)?.state is .Failed && is_bare(detail(id)?)
+        let _ = patch(P0 + 30_000, "q", QueuePatch { redact_after_ms: .Set { to: .None } })?
+        let next = put(P0 + 30_000, NewJob { queue: "q", payload: "7" })?
+        let _ = finish_one(P0 + 30_000, take(P0 + 30_000, "q")?.lease)?
+        assert job(next)?.payload == "7" && !job(next)?.redacted
+        // In one transaction with the change, too.
+        let g = Group.new(P0 + 30_000)
+        let _ = g.apply(.PatchQueue { name: "q", patch: QueuePatch { redact_after_ms: .Set { to: .Some(0) } } })?
+        let _ = g.apply(.Enqueue { jobs: [NewJob { queue: "q", payload: "8" }] })?
+        let _ = g.apply(.Cancel { id: next + 1 })?
+        let _ = Group.finish(move g)?
+        assert job(next + 1)?.redacted && !job(next)?.redacted
+    }
+}
+
+test "jobs are redacted when their queue's time is up, also those that finished before it was set" {
+    provide { TestDb } {
+        migrate()?
+        fill_private(P0)?
+        let _ = tick(P0 + 10_000)?
+        assert !job(1)?.redacted
+        let _ = patch(P0 + 10_000, "q", QueuePatch { redact_after_ms: .Set { to: .Some(20_000) } })?
+        let _ = tick(P0 + 19_999)?
+        assert !job(1)?.redacted && !job(2)?.redacted && !job(3)?.redacted
+        let _ = tick(P0 + 20_000)?
+        for id in [1i64, 2, 3] { assert is_bare(detail(id)?) }
+        assert !job(4)?.redacted
+        // Redacted jobs are deleted like the others.
+        let _ = tick(P0 + 86_400_000)?
+        assert find_job(1)? is .None && find_job(3)? is .None && is_bare(detail(2)?)
+        let _ = tick(P0 + 604_800_000)?
+        assert find_job(2)? is .None && find_queue("q")? is .Some(q) && q.counts == Counts { held: 1 }
+    }
+}
+
+test "a queue keeps its jobs for its own time, whatever others do" {
+    provide { TestDb } {
+        migrate()?
+        // More of the queue that keeps them longest than one tick reads, and older.
+        for name in ["long", "own", "server"] {
+            let n: u64 = if name == "long" { 600 } else { 2 }
+            let _ = run(P0, .Enqueue { jobs: [NewJob { queue: name.clone() } for _i in 0..n] })?
+            let jobs = take_all(P0, name, 600)?
+            let _ = run(P0, .Complete { items: [Completion { lease: c.lease } for c in jobs] })?
+            let _ = put(P0, NewJob { queue: name.clone() })?
+            let _ = run(P0, .Fail { lease: take(P0, name)?.lease, error: "x", retry: .Never })?
+        }
+        let _ = patch(P0, "long", QueuePatch { keep_done_ms: .Set { to: .Some(MAX_DELAY_MS) }, keep_failed_ms: .Set { to: .Some(5_000) } })?
+        let _ = patch(P0, "own", QueuePatch { keep_done_ms: .Set { to: .Some(5_000) }, keep_failed_ms: .Set { to: .Some(700_000_000) } })?
+        let _ = tick(P0 + 4_999)?
+        assert left("own")? == (2, 1) && left("long")? == (600, 1)
+        let _ = tick(P0 + 5_000)?
+        assert left("own")? == (0, 1) && left("long")? == (600, 0) && left("server")? == (2, 1)
+        let _ = tick(P0 + 86_400_000)?
+        assert left("server")? == (0, 1) && left("long")? == (600, 0)
+        let _ = tick(P0 + 604_800_000)?
+        assert left("server")? == (0, 0) && left("own")? == (0, 1)
+        // Without a time of its own, the server's counts again. It takes more than one tick.
+        let _ = patch(P0 + 604_800_000, "long", QueuePatch { keep_done_ms: .Set { to: .None } })?
+        let s = Sweep {}
+        assert sweep_once(P0 + 604_800_000, mut s)? && left("long")?.0 == 344
+        while sweep_once(P0 + 604_800_000, mut s)? {}
+        assert left("long")? == (0, 0)
+    }
+}
+
+/// How many completed and failed jobs the queue has, by its counters and by its rows.
+priv fn left(queue: str) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    let .Some(q) = find_queue(queue)? else { fail .NotFound }
+    let rows = sql"SELECT count(*) FROM jobs WHERE queue = $queue".scalar<i64>()?
+    if rows != q.counts.completed + q.counts.failed { fail .Usage }
+    (q.counts.completed, q.counts.failed)
+}
+
+priv fn sweep_once(now: i64, mut s: Sweep) -> bool needs { sql.Db, Zones } fails { sql.Error } {
+    let g = Group.new(now)
+    let more = g.tick(.{}, mut s)?
+    let _ = Group.finish(move g)?
+    more
+}
+
+test "ticks take turns with many queues, and a busy one doesn't hold up the others" {
+    provide { TestDb } {
+        migrate()?
+        let jobs: Vec<NewJob> = [NewJob { queue: "a" } for _i in 0..700]
+        for i in 0..200 { jobs.push(NewJob { queue: "q$i" }) }
+        let _ = run(P0, .Enqueue { jobs })?
+        for id in 1i64..901 { let _ = run(P0, .Cancel { id })? }
+        let at = P0 + 86_400_000
+        let s = Sweep {}
+        // 256 of "a" and as many others as fit in the first tick.
+        assert sweep_once(at, mut s)? && find_queue("a")? is .Some(q) && q.counts.cancelled == 444
+        let ticks: u64 = 1
+        while sql"SELECT count(*) FROM jobs".scalar<i64>()? > 0 {
+            ticks += 1
+            assert ticks < 20
+            let _ = sweep_once(at + ticks.to_i64() * 1_000, mut s)?
+        }
+        // A clock that went back doesn't stop it.
+        let _ = put(P0, NewJob { queue: "a" })?
+        let _ = run(P0, .Cancel { id: 901 })?
+        s.next_at = at + 900_000_000
+        for i in 0i64..9 { let _ = sweep_once(at + i * 1_000, mut s)? }
+        assert find_job(901)? is .None
+    }
+}
+
+test "jobs that finished before migration 5 are deleted and redacted in time" {
+    provide { TestDb } {
+        let _ = sql.migrate(migrations()[0..4])?
+        let _ = sql"INSERT INTO queues(name, paused, max_active, rate_limit, rate_per_ms, rate_tat, ready, active, waiting, completed, failed, cancelled, scheduled) VALUES('q', 0, 0, 0, 0, 0, 0, 0, 0, 300, 0, 0, 0)".exec()?
+        for id in 1i64..301 {
+            // Later ones finished earlier.
+            let at = P0 + 301 - id
+            let _ = sql"INSERT INTO jobs(id, queue, name, state, rank, wake_at, priority, run_at, attempt, max_attempts, claim_no, worker, backoff, backoff_base_ms, backoff_max_ms, parts, part_bytes, created_at, progress, payload) VALUES($id, 'q', 'n', 3, $id, $at, 0, 1, 1, 5, 1, 'w', 1, 1000, 60000, 0, 0, 1, 0, '1')".exec()?
+        }
+        migrate()?
+        let at = P0 + 86_400_000 + 100
+        for i in 0i64..3 { let _ = tick(at + i)? }
+        assert left("q")?.0 == 198 && find_job(200)? is .None && find_job(198)? is .Some(_)
+        let _ = patch(at, "q", QueuePatch { redact_after_ms: .Set { to: .Some(86_400_000) } })?
+        let _ = patch(at, "q", QueuePatch { keep_done_ms: .Set { to: .Some(86_500_000) } })?
+        let _ = tick(at + 50)?
+        assert !job(100)?.redacted && job(152)?.redacted && !job(150)?.redacted
+        let _ = tick(P0 + 86_500_000 + 301)?
+        assert left("q")?.0 == 0
+    }
+}
+
+test "a job that waits still sees how a redacted one ended, and its key keeps its window" {
+    provide { TestDb } {
+        migrate()?
+        let _ = patch(P0, "q", QueuePatch { redact_after_ms: .Set { to: .Some(0) } })?
+        let first = put(P0, NewJob { queue: "q", unique: .Some(Unique { key: "k", for_ms: .Some(60_000) }) })?
+        let next = put(P0, NewJob { queue: "w", after: .Some(After { jobs: [first] }) })?
+        let _ = finish_one(P0, take(P0, "q")?.lease)?
+        assert job(first)?.redacted && job(next)?.state is .Ready
+        let late = put(P0, NewJob { queue: "w", after: .Some(After { jobs: [first] }) })?
+        assert job(late)?.state is .Ready
+        assert detail(late)?.after == .Some([Awaited { id: first, state: .Some(.Completed) }])
+        assert take_all(P0, "w", 9)?[1].after == .Some([Awaited { id: first, state: .Some(.Completed) }])
+        assert put(P0 + 5, NewJob { queue: "q", unique: .Some(Unique { key: "k" }) })? == first
+        // One that failed is waited for on, and shown as it is.
+        let bad = put(P0, NewJob { queue: "q", max_attempts: 1 })?
+        let stuck = put(P0, NewJob { queue: "w", after: .Some(After { jobs: [bad] }) })?
+        let _ = run(P0, .Fail { lease: take(P0, "q")?.lease, error: "x", retry: .Never })?
+        assert job(stuck)?.state is .Blocked && detail(stuck)?.after == .Some([Awaited { id: bad, state: .Some(.Failed), waiting: true }])
+        let _ = tick(P0 + 604_800_000)?
+        assert job(stuck)?.state is .Failed
+    }
+}
+
+test "what a queue's times may be" {
+    provide { TestDb } {
+        migrate()?
+        for ms in [-1i64, MAX_DELAY_MS + 1, std.i64.MIN, std.i64.MAX] {
+            assert is_invalid(run(P0, .PatchQueue { name: "q", patch: QueuePatch { keep_done_ms: .Set { to: .Some(ms) } } })?)
+            assert is_invalid(run(P0, .PatchQueue { name: "q", patch: QueuePatch { keep_failed_ms: .Set { to: .Some(ms) } } })?)
+            assert is_invalid(run(P0, .PatchQueue { name: "q", patch: QueuePatch { redact_after_ms: .Set { to: .Some(ms) } } })?)
+        }
+        assert list_queues()?.is_empty()
+        let _ = patch(P0, "q", QueuePatch { keep_done_ms: .Set { to: .Some(1) }, keep_failed_ms: .Set { to: .Some(2) }, redact_after_ms: .Set { to: .Some(MAX_DELAY_MS) } })?
+        let _ = patch(P0, "q", QueuePatch { keep_failed_ms: .Set { to: .None }, paused: .Set { to: true } })?
+        assert find_queue("q")? is .Some(q) && q.keep_done_ms == .Some(1) && q.keep_failed_ms is .None && q.redact_after_ms == .Some(MAX_DELAY_MS)
+    }
+}

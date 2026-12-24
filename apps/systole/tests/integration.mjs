@@ -102,7 +102,7 @@ export async function clients(dir) {
       return JSON.parse(r.body);
     };
     assert.ok((await rpc(packet("initialize", { protocolVersion: "2025-11-25" }))).result.capabilities.tools);
-    assert.equal((await rpc(packet("tools/list"))).result.tools.length, 13);
+    assert.equal((await rpc(packet("tools/list"))).result.tools.length, 14);
     assert.equal((await rpc(packet("unknown"))).error.code, -32601);
     assert.equal((await rpc("{")).error.code, -32700);
     const initialized = { jsonrpc: "2.0", method: "notifications/initialized" };
@@ -110,7 +110,7 @@ export async function clients(dir) {
     const stdio = [packet("ping"), initialized, packet("tools/list")].map(x => JSON.stringify(x)).join("\n");
     const lines = cli(["mcp"], stdio + "\n").split("\n").map(x => JSON.parse(x));
     assert.equal(lines.length, 2);
-    assert.equal(lines[1].result.tools.length, 13);
+    assert.equal(lines[1].result.tools.length, 14);
     const call = async (name, args = {}, error = false) => {
       const r = await rpc(packet("tools/call", { name, arguments: args }));
       assert.equal(r.result?.isError, error, name + JSON.stringify(r));

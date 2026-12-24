@@ -11,6 +11,11 @@
 - **A token for each app**, for the queues you name and only to add, work, read or manage jobs or to read metrics. Jobs of other queues don't exist for it, in the API, the event stream, the dashboard or MCP. [How it works](docs/design.md#tokens-for-apps).
 - **Backups of a running server**: `systole backup copy.db`, also over the network. The copy is checked before it is sent. [Nightly backups and restoring](docs/backups.md).
 - Listing the jobs of one queue is much faster when there are many jobs.
+- **Alerts** in Slack, in Discord or at your own URL when jobs fail for good or are held: the first at once, then at most one message a minute with counts and the first ten jobs. They survive restarts and are sent again until they arrive. [How they work](docs/design.md#alerts-for-people).
+- **Redact finished jobs**: remove payload, result, errors, steps and signals, by hand or by itself with a queue's `redact_after_ms`. The job stays in lists and counts. `keep_done_ms` and `keep_failed_ms` set how long a queue keeps its jobs. [What remains in the file and in backups](docs/backups.md#what-stays-after-deleting).
+- **`traceparent`** on a job, checked and passed on with claims and webhooks, so that clients can join their traces.
+- A payload, result, step or signal of exactly 1 MiB now fits: the request around it has 64 KiB more.
+- The Docker image has root certificates, for `--allow-unaudited-tls`.
 - The dashboard shows held and blocked jobs and what a blocked job waits for. It can start a delayed job, and settle a held one.
 - The command line has `run` and `settle`, agents have `run_job` and `settle_job`, and metrics count held attempts and held and blocked jobs.
 - A job that failed because one it waited for was deleted no longer names that job in its error. Its `after` list still does.

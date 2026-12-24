@@ -119,7 +119,7 @@ priv fn after(c: std.json.Cursor) -> systole.core.After fails { std.json.Bad } {
 }
 
 priv fn new_job(c: std.json.Cursor) -> systole.core.NewJob fails { std.json.Bad } {
-    fields(c, ["queue","group","name","payload","priority","delay_ms","run_at","max_attempts","backoff","unique_key","unique_for_ms","on_duplicate","on_lost","after"])?
+    fields(c, ["queue","group","name","payload","priority","delay_ms","run_at","max_attempts","backoff","unique_key","unique_for_ms","on_duplicate","on_lost","after","traceparent"])?
     let job = systole.core.NewJob { queue: named(c.field("queue")?.as_str()?)? }
     if c.get_field("group")? is .Some(n) { job.group = .Some(named(n.as_str()?)?) }
     if c.get_field("name")? is .Some(n) { job.name = named(n.as_str()?)? }
@@ -141,6 +141,7 @@ priv fn new_job(c: std.json.Cursor) -> systole.core.NewJob fails { std.json.Bad 
         if job.unique is .None { fail bad("unique_key with on_duplicate") }
     }
     if c.get_field("on_lost")? is .Some(v) { job.on_lost = on_lost(v.as_str()?)? }
+    if c.get_field("traceparent")? is .Some(v) { job.traceparent = .Some(v.as_str()?) }
     if c.get_field("after")? is .Some(v) { job.after = .Some(after(v)?) }
     job
 }
@@ -212,12 +213,20 @@ priv fn settlement(c: std.json.Cursor, id: i64, known: [str]) -> systole.core.Op
     .Settle { id, result: if c.get_field("result")? is .Some(v) { .Some(raw(v)?) } else { .None } }
 }
 
+priv fn time_or_null(c: std.json.Cursor, k: str) -> systole.core.Change<Option<i64>> fails { std.json.Bad } {
+    let v = c.get_field(k)? ?? return .Keep
+    if v.kind()? is .Null { .Set(.None) } else { .Set(.Some(v.as_i64()?)) }
+}
+
 priv fn queue_patch(c: std.json.Cursor, tls: bool) -> systole.core.QueuePatch fails { std.json.Bad } {
-    fields(c, ["paused","max_active","max_active_per_group","rate_limit","push"])?
+    fields(c, ["paused","max_active","max_active_per_group","rate_limit","push","keep_done_ms","keep_failed_ms","redact_after_ms"])?
     let patch = systole.core.QueuePatch {}
     if c.get_field("paused")? is .Some(p) { patch.paused = .Set(p.as_bool()?) }
     if opt_num(c,"max_active_per_group")? is .Some(n) { patch.max_active_per_group = .Set(n) }
     if opt_num(c,"max_active")? is .Some(n) { patch.max_active = .Set(n) }
+    patch.keep_done_ms = time_or_null(c,"keep_done_ms")?
+    patch.keep_failed_ms = time_or_null(c,"keep_failed_ms")?
+    patch.redact_after_ms = time_or_null(c,"redact_after_ms")?
     if c.get_field("rate_limit")? is .Some(r) {
         if r.kind()? is .Null { patch.rate = .Set(.None) } else {
             fields(r, ["limit","per_ms"])?
@@ -269,6 +278,37 @@ priv fn token_wanted(c: std.json.Cursor, name: str) -> systole.core.NewToken fai
     systole.core.NewToken { name: name.clone(), rights, secret: "", hash: "", renew }
 }
 
+priv fn new_alert(c: std.json.Cursor, name: str, tls: bool) -> systole.core.NewAlert fails { std.json.Bad } {
+    fields(c, ["url","secret","format","queues","on","every_ms"])?
+    let a = systole.core.NewAlert { name: name.clone(), url: c.field("url")?.as_str()? }
+    check_address("alert url", a.url, tls)?
+    if c.get_field("format")? is .Some(f) {
+        a.format = match f.as_str()? { "systole" => .Systole, "slack" => .Slack, "discord" => .Discord, _ => fail bad("format systole, slack or discord") }
+    }
+    if c.get_field("secret")? is .Some(s) {
+        let secret = s.as_str()?
+        let _ = secret_key(secret) ?? fail bad("an alert secret of whsec_ and base64")
+        a.secret = .Some(secret)
+    }
+    if c.get_field("queues")? is .Some(queues) && !(queues.kind()? is .Null) {
+        while queues.next_elem()? is .Some(v) {
+            if a.queues.len() >= 100 { fail bad("at most 100 queues") }
+            a.queues.push(named(v.as_str()?)?)
+        }
+        // It would mean every queue, which nobody expects.
+        if a.queues.is_empty() { fail bad("at least one queue, or no queues at all for every queue") }
+    }
+    if c.get_field("on")? is .Some(list) {
+        a.failed = false
+        a.held = false
+        while list.next_elem()? is .Some(v) {
+            match v.as_str()? { "failed" => a.failed = true, "held" => a.held = true, _ => fail bad("on of failed or held") }
+        }
+    }
+    a.every_ms = number(c, "every_ms", a.every_ms)?
+    a
+}
+
 priv fn operation(route: u32, arg: str, name: str, c: std.json.Cursor, tls: bool) -> systole.core.Op fails { std.json.Bad } {
     if route == ENQUEUE { return .Enqueue([new_job(c)?]) }
     if route == BATCH || route == COMPLETE_MANY { return batch(c, route == COMPLETE_MANY)? }
@@ -279,6 +319,11 @@ priv fn operation(route: u32, arg: str, name: str, c: std.json.Cursor, tls: bool
         fields(c, [])?
         if route == DELETE_SCHEDULE { return .DeleteSchedule(named(arg.clone())?) }
         return .RunSchedule(named(arg.clone())?)
+    }
+    if route == PUT_ALERT { return .PutAlert(new_alert(c,named(arg.clone())?,tls)?) }
+    if route == DELETE_ALERT {
+        fields(c, [])?
+        return .DeleteAlert(named(arg.clone())?)
     }
     if route == DELETE_TOKEN {
         fields(c, [])?
@@ -294,10 +339,11 @@ priv fn operation(route: u32, arg: str, name: str, c: std.json.Cursor, tls: bool
     let id = positive(arg)?
     if route == SIGNAL { return .SendSignal { id, name: named(name.clone())?, payload: raw(c)? } }
     if route == SETTLE { return settlement(c, id, ["result"])? }
-    if route == CANCEL || route == RETRY || route == RUN {
+    if route == CANCEL || route == RETRY || route == RUN || route == REDACT {
         fields(c, [])?
         if route == CANCEL { return .Cancel(id) }
         if route == RUN { return .Run(id) }
+        if route == REDACT { return .Redact(id) }
         return .Retry(id)
     }
     if route == COMPLETE {

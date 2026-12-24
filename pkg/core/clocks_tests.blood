@@ -34,7 +34,7 @@ test "with more than 512 expired leases, the rest can still answer" {
         let _ = add(C, 513)?
         let xs = take_all(C, "q", 513)?
         let g = Group.new(C + 30_000)
-        assert g.tick(.{})?
+        assert g.tick(.{}, mut Sweep {})?
         let _ = Group.finish(move g)?
         assert next_wake()? == .Some(C + 30_000)
         assert finish_one(C + 30_001, xs[512].lease)? is .None

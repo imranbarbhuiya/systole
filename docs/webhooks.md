@@ -48,6 +48,18 @@ With Docker, let Caddy share Systole's network, and the same file works:
 docker run -d --network container:systole -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2
 ```
 
+## Alerts to Slack and Discord
+
+[Alerts](design.md#alerts-for-people) tell a channel about jobs that failed for good or are held (from 0.3.0, not released yet). Slack and Discord take only `https`, so add a block like the one above with its own port, `hooks.slack.com` or `discord.com` as the host, and the path of your webhook URL in the alert:
+
+```sh
+curl -X PUT http://127.0.0.1:7717/v1/alerts/ops -H 'content-type: application/json' \
+  -d '{"url":"http://127.0.0.1:9001/services/T000/B000/XXXX","format":"slack","queues":["orders"]}'
+curl -X POST http://127.0.0.1:7717/v1/alerts/ops/test
+```
+
+Leave `log` out of that block: whoever knows the path can write to your channel. The second command sends a test message and says what went wrong, with the errors below. `GET /v1/alerts` shows what each alert still has to tell and why its last delivery failed.
+
 ## When a delivery fails
 
 The job's `error`, and each entry in its `attempts`, say why. They never contain the URL, the secret or anything the receiver sent.
@@ -84,6 +96,6 @@ Through a proxy, `HTTP 502` or `504` comes from the proxy, which may have passed
 
 ## With `--allow-unaudited-tls`
 
-For tests, or if you accept the risk, `systole serve --allow-unaudited-tls` sends to `https` URLs itself. It speaks TLS 1.3 only, while many receivers still have 1.2 only. It trusts the roots of the operating system, and there is no setting for others. On Linux those are in `/etc/ssl/certs/ca-certificates.crt`. The Docker image has no such file, so every delivery there fails with `this machine has no trusted root certificates`.
+For tests, or if you accept the risk, `systole serve --allow-unaudited-tls` sends to `https` URLs itself. It speaks TLS 1.3 only, while many receivers still have 1.2 only. It trusts the roots of the operating system, and there is no setting for others. On Linux those are in `/etc/ssl/certs/ca-certificates.crt`. The Docker image has that file from 0.3.0 on (not released yet). Without it every delivery fails with `this machine has no trusted root certificates`.
 
 More errors are possible then, such as `TLS certificate rejected: expired`, `issued for another host`, `no path to a trusted root`, or `the receiver does not support TLS 1.3`. `apps/systole/tests/tls.mjs` shows which certificates it refuses.

@@ -23,11 +23,11 @@ assert.equal(table.length, declared, "this test can't read the whole route table
 const takes = {
   nothing: ["ROOT", "HEALTH"],
   "any token": ["READY", "MCP"],
-  "the main token": ["TOKENS", "PUT_TOKEN", "DELETE_TOKEN", "BACKUP"],
+  "the main token": ["TOKENS", "PUT_TOKEN", "DELETE_TOKEN", "BACKUP", "ALERTS", "PUT_ALERT", "DELETE_ALERT", "TEST_ALERT"],
   enqueue: ["ENQUEUE", "BATCH"],
   work: ["EVENTS", "CLAIM", "COMPLETE", "COMPLETE_MANY", "FAIL_JOB", "HEARTBEAT", "SAVE_STEP", "WAIT"],
   read: ["EVENTS", "JOBS", "JOB", "QUEUES", "QUEUE", "SCHEDULES"],
-  manage: ["CANCEL", "RETRY", "RUN", "SETTLE", "CANCEL_KEY", "RUN_KEY", "SIGNAL", "PATCH_QUEUE", "PUT_SCHEDULE", "DELETE_SCHEDULE"],
+  manage: ["CANCEL", "RETRY", "RUN", "SETTLE", "REDACT", "CANCEL_KEY", "RUN_KEY", "SIGNAL", "PATCH_QUEUE", "PUT_SCHEDULE", "DELETE_SCHEDULE"],
   "manage and enqueue": ["RUN_SCHEDULE"],
   metrics: ["METRICS"],
 };
@@ -164,6 +164,7 @@ try {
     RETRY: () => hidden("POST", id => `/v1/jobs/${id}/retry`),
     RUN: () => hidden("POST", id => `/v1/jobs/${id}/run`),
     SETTLE: () => hidden("POST", id => `/v1/jobs/${id}/settle`),
+    REDACT: () => hidden("POST", id => `/v1/jobs/${id}/redact`),
     CANCEL_KEY: () => unnamed("POST", () => "/v1/jobs/cancel", queue => ({ queue, unique_key: "key-ready" })),
     RUN_KEY: () => unnamed("POST", () => "/v1/jobs/run", queue => ({ queue, unique_key: "key-scheduled" })),
     CLAIM: () => unnamed("POST", () => "/v1/claim", queue => ({ queues: ["mine", queue] })),
@@ -211,7 +212,7 @@ try {
         assert.equal(result.isError, true, name);
         return result.content[0].text;
       };
-      for (const name of ["get_job", "retry_job", "cancel_job", "run_job", "settle_job"]) {
+      for (const name of ["get_job", "retry_job", "cancel_job", "run_job", "settle_job", "redact_job"]) {
         for (const id of [...Object.values(ids), missing]) assert.match(await failing(name, { id }), /not_found/);
       }
       for (const id of [ids.active, missing]) assert.match(await failing("send_signal", { id, name: "go", payload: 1 }), /not_found/);
@@ -224,7 +225,7 @@ try {
       }
       // Nothing is left out here.
       const { result: { tools } } = await ok(other, "POST", "/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
-      assert.equal(tools.length, 13);
+      assert.equal(tools.length, 14);
     },
     TOKENS: () => forbidden("GET", "/v1/tokens"),
     PUT_TOKEN: async () => {
@@ -234,6 +235,10 @@ try {
       for (const name of ["other", "nobody"]) await forbidden("DELETE", "/v1/tokens/" + name);
     },
     BACKUP: () => forbidden("GET", "/v1/backup"),
+    ALERTS: () => forbidden("GET", "/v1/alerts"),
+    PUT_ALERT: () => forbidden("PUT", "/v1/alerts/new", { url: "http://127.0.0.1:9/", format: "slack" }),
+    DELETE_ALERT: () => forbidden("DELETE", "/v1/alerts/new"),
+    TEST_ALERT: () => forbidden("POST", "/v1/alerts/new/test"),
   };
 
   const narrow = {};

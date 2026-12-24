@@ -29,6 +29,7 @@ priv struct Stats {
     commit_ns: u64 = 0,
     delivered: [u64; 9] = [0; 9],
     backups: [u64; 3] = [0; 3],
+    alerts: [u64; 9] = [0; 9],
 }
 
 priv fn stats() -> Stats needs { std.sys.Random } fails { std.sys.IoError } {
@@ -87,6 +88,13 @@ priv fn delivered(shared: std.sync.Mutex<Stats>, r: Delivered) {
     std.sync.Mutex.with(shared, |mut s: Stats| {
         let i = result_index(r)
         s.delivered[i] = s.delivered[i].saturating_add(1)
+    })
+}
+
+priv fn alerted(shared: std.sync.Mutex<Stats>, r: Delivered) {
+    std.sync.Mutex.with(shared, |mut s: Stats| {
+        let i = result_index(r)
+        s.alerts[i] = s.alerts[i].saturating_add(1)
     })
 }
 
@@ -209,14 +217,14 @@ priv fn metrics(shared: std.sync.Mutex<Stats>, hub: std.sync.Mutex<std.Map<u64,S
 {
     let out = ""
     queue_metrics(mut out,now_ms())?
-    let (names,work,commits,commit_ns,results,backups) = std.sync.Mutex.with(shared, |mut s: Stats| -> (Vec<str>,Vec<systole.core.Work>,[u64; 13],u64,[u64; 9],[u64; 3]) {
+    let (names,work,commits,commit_ns,results,backups,alerts) = std.sync.Mutex.with(shared, |mut s: Stats| -> (Vec<str>,Vec<systole.core.Work>,[u64; 13],u64,[u64; 9],[u64; 3],[u64; 9]) {
         let names = s.queues.keys()
         let work = s.queues.values()
         if s.rest != (systole.core.Work {}) {
             names.push("")
             work.push(s.rest)
         }
-        (move names,move work,s.commits,s.commit_ns,s.delivered,s.backups)
+        (move names,move work,s.commits,s.commit_ns,s.delivered,s.backups,s.alerts)
     })
     work_metrics(mut out,names,work)
     family(mut out,"systole_commit_seconds","histogram","Time SQLite took to commit and flush a group of writes.")
@@ -224,6 +232,8 @@ priv fn metrics(shared: std.sync.Mutex<Stats>, hub: std.sync.Mutex<std.Map<u64,S
     histogram(mut out,"systole_commit_seconds","",bounds,commits,decimal(commit_ns,9))
     family(mut out,"systole_webhook_deliveries_total","counter","Push queue requests by result.")
     for i in 0..RESULTS.len { out.push("systole_webhook_deliveries_total{result=\"${RESULTS[i]}\"} ${results[i]}\n") }
+    family(mut out,"systole_alert_deliveries_total","counter","Alert messages sent by result, without tests.")
+    for i in 0..RESULTS.len { out.push("systole_alert_deliveries_total{result=\"${RESULTS[i]}\"} ${alerts[i]}\n") }
     family(mut out,"systole_backups_total","counter","Backups of the whole database by result.")
     for pair in [("ok",0u64),("failed",1u64),("interrupted",2u64)] {
         out.push("systole_backups_total{result=\"${pair.0}\"} ${backups[pair.1]}\n")

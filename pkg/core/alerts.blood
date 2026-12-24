@@ -1,0 +1,392 @@
+namespace systole.core
+
+// Alerts tell a person about jobs that failed for good or are held. What an alert still has to say
+// is in the file, written with the failure itself: `alert_counts` has how many jobs of each queue,
+// and `alert_jobs` the first ten. Both belong to a numbered message. While one is being sent, what
+// happens meanwhile goes into the next.
+//
+// The server takes a message that is due, sends it and says how that went. If it can't say, because
+// it died, the message comes due again, so a receiver can get it twice, with the same id.
+
+priv const MAX_ALERTS: i64 = 20
+priv const MAX_ALERT_QUEUES: u64 = 100
+/// How many jobs a message names.
+priv const ALERT_JOBS: i64 = 10
+/// How many queues a message counts one by one.
+priv const ALERT_COUNTS: i64 = 100
+priv const ALERT_ERROR_CHARS: i64 = 200
+/// A message whose fate nobody reported is sent again after this.
+priv const ALERT_SEND_MS: i64 = 60_000
+priv const ALERT_RETRY_MS: i64 = 10_000
+priv const ALERT_RETRY_MAX_MS: i64 = 3_600_000
+
+@derive(Copy, Eq, Show)
+pub enum AlertFormat {
+    Systole,
+    Slack,
+    Discord,
+}
+
+@derive(Eq, Show)
+pub struct NewAlert {
+    pub name: str,
+    pub url: str,
+    /// Signs a message in Systole's own format, which needs it.
+    pub secret: Option<str> = .None,
+    pub format: AlertFormat = .Systole,
+    /// Names, or beginnings of names that end in `*`. Empty for every queue.
+    pub queues: Vec<str> = [],
+    pub failed: bool = true,
+    pub held: bool = true,
+    /// The least time between two messages.
+    pub every_ms: i64 = 60_000,
+}
+
+@derive(Eq, Show)
+pub struct Alert {
+    pub alert: NewAlert,
+    pub created_at: i64,
+    /// How many jobs are still to be told of.
+    pub waiting: i64,
+    pub last_sent_at: Option<i64>,
+    /// Why the last delivery failed, unless one has worked since.
+    pub error: Option<str>,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct AlertCount {
+    pub queue: str,
+    pub failed: i64,
+    pub held: i64,
+}
+
+@derive(Eq, Show)
+pub struct AlertJob {
+    pub id: i64,
+    pub queue: str,
+    pub name: str,
+    pub state: State,
+    /// The start of its first line. `.None` if the queue redacts its jobs.
+    pub error: Option<str>,
+}
+
+/// One message to send now.
+@derive(Eq, Show)
+pub struct AlertMessage {
+    pub alert: NewAlert,
+    /// The same each time it is sent.
+    pub id: str,
+    /// For `Op.AlertSent`.
+    pub alert_id: i64,
+    pub batch: i64,
+    pub failed: i64,
+    pub held: i64,
+    /// The first hundred queues by name.
+    pub counts: Vec<AlertCount>,
+    /// The first ten jobs.
+    pub jobs: Vec<AlertJob>,
+}
+
+/// An alert that listens for something, and what this transaction has for it.
+priv struct Watch {
+    priv id: i64,
+    priv queues: Vec<str>,
+    priv failed: bool,
+    priv held: bool,
+    priv batch: i64,
+    priv pending: i64,
+    priv every_ms: i64,
+    priv quiet_until: i64,
+    priv counts: Vec<Tallied> = [],
+    priv jobs: Vec<Named> = [],
+    priv added: i64 = 0,
+}
+
+priv struct Tallied { priv queue: str, priv failed: i64, priv held: i64 }
+
+priv struct Named { priv id: i64, priv claim_no: i64, priv queue: str, priv state: i64 }
+
+@derive(sql.Row)
+priv struct WatchRow {
+    priv id: i64,
+    priv queues: str,
+    priv on_failed: bool,
+    priv on_held: bool,
+    priv every_ms: i64,
+    priv batch: i64,
+    priv pending: i64,
+    priv quiet_until: i64,
+}
+
+/// Notes a job that failed for good or is held. The first one of a transaction reads the alerts.
+priv fn watch(mut g: Group, h: Stored, to: i64) needs { sql.Db } fails { sql.Error } {
+    if !g.watching {
+        let rows = sql"SELECT id, queues, on_failed, on_held, every_ms, batch, pending, quiet_until FROM alerts ORDER BY id".query_as<WatchRow>()?
+        for r in rows {
+            sane(within(r.pending, 0, std.i64.MAX / 2) && within(r.batch, 1, std.i64.MAX / 2) && within(r.every_ms, 0, MAX_DELAY_MS) && within(r.quiet_until, 0, MAX_STORED_MS))?
+            g.watches.push(Watch { id: r.id, queues: queues_of(r.queues), failed: r.on_failed, held: r.on_held, batch: r.batch, pending: r.pending, every_ms: r.every_ms, quiet_until: r.quiet_until })
+        }
+        g.watching = true
+    }
+    for w in mut g.watches {
+        if !(if to == HELD { w.held } else { w.failed }) || !(w.queues.is_empty() || matches_any(w.queues, h.queue)) { continue }
+        let at: u64 = 0
+        while at < w.counts.len() && w.counts[at].queue != h.queue { at += 1 }
+        if at == w.counts.len() { w.counts.push(Tallied { queue: h.queue.clone(), failed: 0, held: 0 }) }
+        if to == HELD { w.counts[at].held += 1 } else { w.counts[at].failed += 1 }
+        if w.pending + w.added < ALERT_JOBS { w.jobs.push(Named { id: h.id, claim_no: h.claim_no, queue: h.queue.clone(), state: to }) }
+        w.added += 1
+    }
+}
+
+/// Whether the group has something new to tell anybody. Ask before `finish`.
+pub fn Group.alerted(g: Group) -> bool {
+    for w in g.watches { if w.added > 0 { return true } }
+    g.rang
+}
+
+/// Writes what `watch` noted, so that a thousand failures in a transaction cost a few rows.
+priv fn store_watches(mut g: Group) needs { sql.Db } fails { sql.Error } {
+    for w in g.watches {
+        if w.added == 0 { continue }
+        for c in w.counts {
+            let _ = sql"INSERT INTO alert_counts(alert_id, batch, queue, failed, held) VALUES(${w.id}, ${w.batch}, ${c.queue}, ${c.failed}, ${c.held}) ON CONFLICT(alert_id, batch, queue) DO UPDATE SET failed = failed + excluded.failed, held = held + excluded.held".exec()?
+        }
+        for i in 0..w.jobs.len() {
+            let j = w.jobs[i]
+            let name = sql"SELECT name FROM jobs WHERE id = ${j.id}".scalar_opt<str>()? ?? ""
+            let _ = sql"INSERT INTO alert_jobs(alert_id, batch, seq, job_id, claim_no, queue, name, state) VALUES(${w.id}, ${w.batch}, ${w.pending + i.to_i64()}, ${j.id}, ${j.claim_no}, ${j.queue}, $name, ${j.state})".exec()?
+        }
+        let at = quiet_end(w.quiet_until, w.every_ms, g.now_ms)
+        let _ = sql"UPDATE alerts SET pending = pending + ${w.added}, send_at = coalesce(send_at, $at) WHERE id = ${w.id}".exec()?
+    }
+}
+
+/// When the next message may go. After the clock went back, no later than one interval from now.
+priv fn quiet_end(quiet_until: i64, every_ms: i64, now: i64) -> i64 {
+    std.num.max(std.num.min(quiet_until, later(now, every_ms)), now)
+}
+
+priv fn queues_of(stored: str) -> Vec<str> { if stored.is_empty() { [] } else { stored.split("\n") } }
+
+priv fn format_code(f: AlertFormat) -> i64 { match f { .Systole => 0, .Slack => 1, .Discord => 2 } }
+
+priv fn format_of(stored: i64) -> AlertFormat fails { sql.Error } {
+    match stored { 0 => .Systole, 1 => .Slack, 2 => .Discord, _ => fail .Decode }
+}
+
+priv fn check_alert(a: NewAlert) fails { Refusal } {
+    check_name("alert", a.name)?
+    check_new_name("alert", a.name)?
+    check_url("alert url", a.url)?
+    if a.secret is .Some(s) {
+        if !(a.format is .Systole) { fail invalid("only an alert in the systole format has a secret") }
+        check_secret("alert secret", s)?
+    } else if a.format is .Systole { fail invalid("an alert in the systole format needs a secret") }
+    if a.queues.len() > MAX_ALERT_QUEUES { fail invalid("an alert must name at most 100 queues") }
+    for q in a.queues { check_pattern("an alert", q)? }
+    if !a.failed && !a.held { fail invalid("an alert must be on failed, held or both") }
+    check_range("every_ms", a.every_ms, 1_000, MAX_DELAY_MS)?
+}
+
+/// Creates an alert or replaces what it says, all of it. What it still has to tell stays.
+priv fn put_alert(mut g: Group, a: NewAlert) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    check_alert(a)?
+    let queues = std.text.join(a.queues, "\n")
+    let known = sql"SELECT id FROM alerts WHERE name = ${a.name}".scalar_opt<i64>()?
+    if known is .None && sql"SELECT count(*) FROM alerts".scalar<i64>()? >= MAX_ALERTS {
+        fail Refusal.Conflict { message: "there are already $MAX_ALERTS alerts" }
+    }
+    drop_watches(mut g)?
+    if known is .Some(id) {
+        // A message that failed goes to the new address now.
+        let _ = sql"UPDATE alerts SET url = ${a.url}, secret = ${a.secret}, format = ${format_code(a.format)}, queues = $queues, on_failed = ${a.failed}, on_held = ${a.held}, every_ms = ${a.every_ms}, tries = 0, error = NULL, send_at = CASE WHEN sending IS NULL THEN send_at ELSE ${g.now_ms} END WHERE id = $id".exec()?
+    } else {
+        let _ = sql"INSERT INTO alerts(name, url, secret, format, queues, on_failed, on_held, every_ms, created_at, batch, pending, tries, quiet_until) VALUES(${a.name}, ${a.url}, ${a.secret}, ${format_code(a.format)}, $queues, ${a.failed}, ${a.held}, ${a.every_ms}, ${g.now_ms}, 1, 0, 0, 0)".exec()?
+    }
+    .Done
+}
+
+/// Writes down what the group has for the alerts as they were, before one of them changes.
+priv fn drop_watches(mut g: Group) needs { sql.Db } fails { sql.Error } {
+    if g.alerted() { g.rang = true }
+    store_watches(mut g)?
+    g.watches = []
+    g.watching = false
+}
+
+priv fn delete_alert(mut g: Group, name: str) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    let id = sql"SELECT id FROM alerts WHERE name = $name".scalar_opt<i64>()? ?? fail Refusal.NotFound
+    drop_watches(mut g)?
+    let _ = sql"DELETE FROM alert_counts WHERE alert_id = $id".exec()?
+    let _ = sql"DELETE FROM alert_jobs WHERE alert_id = $id".exec()?
+    let _ = sql"DELETE FROM alerts WHERE id = $id".exec()?
+    .Done
+}
+
+@derive(sql.Row)
+priv struct AlertRow {
+    priv id: i64,
+    priv name: str,
+    priv url: str,
+    priv secret: Option<str>,
+    priv format: i64,
+    priv queues: str,
+    priv on_failed: bool,
+    priv on_held: bool,
+    priv every_ms: i64,
+    priv created_at: i64,
+    priv batch: i64,
+    priv pending: i64,
+    priv sending: Option<i64>,
+    priv sent_at: Option<i64>,
+    priv error: Option<str>,
+}
+
+priv const ALERT: str = "id, name, url, secret, format, queues, on_failed, on_held, every_ms, created_at, batch, pending, sending, sent_at, error"
+
+priv fn alert_of(r: AlertRow) -> NewAlert fails { sql.Error } {
+    let a = NewAlert { name: r.name.clone(), url: r.url.clone(), secret: r.secret.clone(), format: format_of(r.format)?, queues: queues_of(r.queues), failed: r.on_failed, held: r.on_held, every_ms: r.every_ms }
+    sane((try check_alert(a)).is_ok() && within(r.batch, 1, std.i64.MAX / 2) && within(r.pending, 0, std.i64.MAX / 2))?
+    a
+}
+
+/// Every alert, by name.
+pub fn list_alerts() -> Vec<Alert> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Alert> = []
+    for r in sql"SELECT ${sql.frag(ALERT)} FROM alerts ORDER BY name".query_as<AlertRow>()? {
+        let waiting = r.pending
+        if r.sending is .Some(batch) {
+            let (failed, held) = count_of(r.id, batch)?
+            waiting += failed + held
+        }
+        out.push(Alert { alert: alert_of(r)?, created_at: r.created_at, waiting, last_sent_at: r.sent_at, error: r.error.clone() })
+    }
+    out
+}
+
+pub fn find_alert(name: str) -> Option<NewAlert> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT ${sql.frag(ALERT)} FROM alerts WHERE name = $name".query_opt<AlertRow>()?
+    let .Some(r) = found else { return .None }
+    .Some(alert_of(r)?)
+}
+
+@derive(sql.Row, Copy)
+priv struct Due { priv id: i64, priv send_at: i64, priv every_ms: i64 }
+
+/// The message that comes next, and in how many milliseconds.
+priv fn next_due(now: i64) -> Option<(i64, i64)> needs { sql.Db } fails { sql.Error } {
+    let next: Option<(i64, i64)> = .None
+    for d in sql"SELECT id, send_at, every_ms FROM alerts WHERE send_at IS NOT NULL ORDER BY send_at".query_as<Due>()? {
+        sane(within(d.send_at, 0, MAX_STORED_MS) && within(d.every_ms, 0, MAX_DELAY_MS))?
+        let ms = std.num.max(d.send_at - now, 0)
+        // Nothing is put off longer than this, so the clock went back.
+        if ms > std.num.max(d.every_ms, ALERT_RETRY_MAX_MS) { ms = 0 }
+        if next is .None || (next is .Some(best) && ms < best.1) { next = .Some((d.id, ms)) }
+    }
+    next
+}
+
+/// In how many milliseconds the next message is due, if any alert has something to say.
+pub fn next_alert(now: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if next_due(now)? is .Some(d) { .Some(d.1) } else { .None }
+}
+
+@derive(sql.Row, Copy)
+priv struct Sum { priv failed: i64, priv held: i64 }
+
+priv fn count_of(id: i64, batch: i64) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    let s = sql"SELECT coalesce(sum(failed), 0) AS failed, coalesce(sum(held), 0) AS held FROM alert_counts WHERE alert_id = $id AND batch = $batch".query_one<Sum>()?
+    sane(within(s.failed, 0, std.i64.MAX / 4) && within(s.held, 0, std.i64.MAX / 4))?
+    (s.failed, s.held)
+}
+
+@derive(sql.Row)
+priv struct AlertJobRow {
+    priv job_id: i64,
+    priv claim_no: i64,
+    priv queue: str,
+    priv name: str,
+    priv state: i64,
+}
+
+/// The message that is due the longest. It is due again in a minute, in case nobody says how it went.
+priv fn take_alert(mut g: Group) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    drop_watches(mut g)?
+    let .Some(due) = next_due(g.now_ms)? else { return .Alert { message: .None } }
+    if due.1 > 0 { return .Alert { message: .None } }
+    let found = sql"SELECT ${sql.frag(ALERT)} FROM alerts WHERE id = ${due.0}".query_opt<AlertRow>()?
+    let .Some(r) = found else { return .Alert { message: .None } }
+    let alert = alert_of(r)?
+    let batch = r.sending ?? r.batch
+    let retry_at = later(g.now_ms, ALERT_SEND_MS)
+    let quiet = later(g.now_ms, r.every_ms)
+    if r.sending is .Some(_) {
+        let _ = sql"UPDATE alerts SET send_at = $retry_at, quiet_until = $quiet WHERE id = ${r.id}".exec()?
+    } else {
+        let _ = sql"UPDATE alerts SET send_at = $retry_at, quiet_until = $quiet, sending = batch, batch = batch + 1, pending = 0 WHERE id = ${r.id}".exec()?
+    }
+    let (failed, held) = count_of(r.id, batch)?
+    let jobs: Vec<AlertJob> = []
+    for j in sql"SELECT job_id, claim_no, queue, name, state FROM alert_jobs WHERE alert_id = ${r.id} AND batch = $batch ORDER BY seq".query_as<AlertJobRow>()? {
+        jobs.push(AlertJob { id: j.job_id, queue: j.queue.clone(), name: j.name.clone(), state: state_of(j.state)?, error: alert_error(j)? })
+    }
+    .Alert { message: .Some(AlertMessage {
+        alert, id: "alert_${r.id}_$batch", alert_id: r.id, batch, failed, held,
+        counts: sql"SELECT queue, failed, held FROM alert_counts WHERE alert_id = ${r.id} AND batch = $batch ORDER BY queue LIMIT $ALERT_COUNTS".query_as<AlertCount>()?,
+        jobs,
+    }) }
+}
+
+/// What the job says now about why it failed. A message can't be redacted once it is out, so a
+/// queue that redacts its jobs, now or later, has none.
+priv fn alert_error(j: AlertJobRow) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT redact_after_ms FROM queues WHERE name = ${j.queue}".scalar_opt<Option<i64>>()? is .Some(ms) && ms is .Some(_) { return .None }
+    let error = sql"SELECT substr(error, 1, 1000) FROM attempts WHERE job_id = ${j.job_id} AND claim_no = ${j.claim_no}".scalar_opt<str>()?
+    if error is .None {
+        // It failed without an attempt, or a later one is under way.
+        error = sql"SELECT substr(error, 1, 1000) FROM jobs WHERE id = ${j.job_id} AND claim_no = ${j.claim_no} AND error IS NOT NULL".scalar_opt<str>()?
+    }
+    let .Some(text) = error else { return .None }
+    let line = first_line(text)
+    if line.is_empty() { .None } else { .Some(line) }
+}
+
+/// The first line that has anything on it, without control characters.
+priv fn first_line(text: str) -> str {
+    for line in text.split("\n") {
+        let clean = ""
+        let n: i64 = 0
+        for c in line.trim().chars() {
+            if n == ALERT_ERROR_CHARS { clean.push("…"); break }
+            if c < 32 || (c >= 127 && c <= 159) { clean.push(" ") } else { std.text.push_char(mut clean, c) }
+            n += 1
+        }
+        if !clean.trim().is_empty() { return "${clean.trim()}" }
+    }
+    ""
+}
+
+@derive(sql.Row, Copy)
+priv struct Sending { priv every_ms: i64, priv pending: i64, priv tries: i64, priv quiet_until: i64 }
+
+/// How a delivery went. `error` is why it failed.
+priv fn alert_sent(mut g: Group, id: i64, batch: i64, error: Option<str>) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+    drop_watches(mut g)?
+    let found = sql"SELECT every_ms, pending, tries, quiet_until FROM alerts WHERE id = $id AND sending = $batch".query_opt<Sending>()?
+    // It was deleted, or an earlier delivery of the same message has already said so.
+    let .Some(s) = found else { return .Done }
+    sane(within(s.every_ms, 0, MAX_DELAY_MS) && within(s.quiet_until, 0, MAX_STORED_MS))?
+    if error is .Some(why) {
+        let doublings = std.num.clamp(s.tries, 0, 20)
+        let one: i64 = 1
+        let at = later(g.now_ms, std.num.min(ALERT_RETRY_MS * (one << doublings), ALERT_RETRY_MAX_MS))
+        let _ = sql"UPDATE alerts SET tries = ${doublings + 1}, error = $why, send_at = $at WHERE id = $id".exec()?
+        return .Done
+    }
+    let _ = sql"DELETE FROM alert_counts WHERE alert_id = $id AND batch = $batch".exec()?
+    let _ = sql"DELETE FROM alert_jobs WHERE alert_id = $id AND batch = $batch".exec()?
+    let next = quiet_end(s.quiet_until, s.every_ms, g.now_ms)
+    let _ = sql"UPDATE alerts SET sending = NULL, tries = 0, error = NULL, sent_at = ${g.now_ms}, send_at = CASE WHEN pending > 0 THEN $next ELSE NULL END WHERE id = $id".exec()?
+    .Done
+}

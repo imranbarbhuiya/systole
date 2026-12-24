@@ -13,6 +13,12 @@ priv const SCHEDULED: i64 = 6
 priv const GROUPED: i64 = 7
 priv const HELD: i64 = 8
 priv const BLOCKED: i64 = 9
+// A finished job without its private data has ten more than its state, so that redacting never
+// walks past what is redacted already.
+priv const REDACTED: i64 = 10
+
+/// For a `SELECT` from `jobs`: the state a job is in, whether redacted or not, and which it is.
+priv const JOB_STATE: str = "CASE WHEN state BETWEEN 13 AND 15 THEN state - 10 ELSE state END AS state, state BETWEEN 13 AND 15 AS redacted"
 
 priv fn state_of(stored: i64) -> State fails { sql.Error } {
     match stored {
@@ -145,7 +151,33 @@ priv const V4: str = """
     CREATE UNIQUE INDEX tokens_hash ON tokens(hash)
     """
 
-priv const LATEST: i64 = 4
+// Redacting, retention for each queue, alerts and trace contexts.
+priv const V5: str = """
+    ALTER TABLE queues ADD COLUMN keep_done_ms INTEGER;
+    ALTER TABLE queues ADD COLUMN keep_failed_ms INTEGER;
+    ALTER TABLE queues ADD COLUMN redact_after_ms INTEGER;
+    ALTER TABLE jobs ADD COLUMN traceparent TEXT;
+    CREATE TABLE alerts(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, url TEXT NOT NULL, secret TEXT,
+      format INTEGER NOT NULL, queues TEXT NOT NULL, on_failed INTEGER NOT NULL, on_held INTEGER NOT NULL,
+      every_ms INTEGER NOT NULL, created_at INTEGER NOT NULL,
+      batch INTEGER NOT NULL, pending INTEGER NOT NULL, sending INTEGER, tries INTEGER NOT NULL,
+      quiet_until INTEGER NOT NULL, send_at INTEGER, sent_at INTEGER, error TEXT
+    );
+    CREATE TABLE alert_counts(
+      alert_id INTEGER NOT NULL, batch INTEGER NOT NULL, queue TEXT NOT NULL,
+      failed INTEGER NOT NULL, held INTEGER NOT NULL,
+      PRIMARY KEY(alert_id, batch, queue)
+    ) WITHOUT ROWID;
+    CREATE TABLE alert_jobs(
+      alert_id INTEGER NOT NULL, batch INTEGER NOT NULL, seq INTEGER NOT NULL,
+      job_id INTEGER NOT NULL, claim_no INTEGER NOT NULL, queue TEXT NOT NULL, name TEXT NOT NULL,
+      state INTEGER NOT NULL,
+      PRIMARY KEY(alert_id, batch, seq)
+    ) WITHOUT ROWID
+    """
+
+priv const LATEST: i64 = 5
 
 priv fn migrations() -> Vec<sql.Migration> {
     [
@@ -153,6 +185,7 @@ priv fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 2, name: "groups", up: V2 },
         sql.Migration { version: 3, name: "outcomes", up: V3 },
         sql.Migration { version: 4, name: "tokens", up: V4 },
+        sql.Migration { version: 5, name: "private", up: V5 },
     ]
 }
 

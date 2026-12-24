@@ -1,0 +1,243 @@
+namespace systole.core
+
+// What an alert says, when, and until whom it gets.
+
+const L0: i64 = 200_000_000
+
+priv fn hook(name: str = "ops") -> NewAlert { NewAlert { name: name.clone(), url: "http://127.0.0.1:9/x", secret: .Some("whsec_YWJj") } }
+
+/// Adds jobs that fail for good in one transaction.
+priv fn fail_many(now: i64, queue: str, n: i64, error: str = "x", hold: bool = false) needs { sql.Db, Zones } fails { sql.Error } {
+    let _ = run(now, .Enqueue { jobs: [NewJob { queue: queue.clone(), name: "n$i", payload: "\"secret\"" } for i in 0..n] })?
+    let g = Group.new(now)
+    for c in take_all(now, queue, 1_000)? {
+        let _ = g.apply(.Fail { lease: c.lease, error: error.clone(), retry: if hold { .Hold } else { .Never } })?
+    }
+    if !g.alerted() && next_alert(now)? is .None { fail .Usage }
+    let _ = Group.finish(move g)?
+}
+
+priv fn take_message(now: i64) -> Option<AlertMessage> needs { sql.Db, Zones } fails { sql.Error } {
+    let .Alert { message } = run(now, .TakeAlert)? else { fail .Usage }
+    message
+}
+
+priv fn message(now: i64) -> AlertMessage needs { sql.Db, Zones } fails { sql.Error } {
+    let .Some(m) = take_message(now)? else { fail .NotFound }
+    m
+}
+
+priv fn said(now: i64, m: AlertMessage, error: Option<str> = .None) needs { sql.Db, Zones } fails { sql.Error } {
+    if run(now, .AlertSent { id: m.alert_id, batch: m.batch, error: error.clone() })? != Reply.Done { fail .Usage }
+}
+
+test "the first failure after a quiet time is told at once, and what follows together" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(L0, .PutAlert { alert: hook() })?
+        assert next_alert(L0)? is .None && take_message(L0)? is .None
+        fail_many(L0, "q", 1)?
+        assert next_alert(L0)? == .Some(0)
+        let first = message(L0)?
+        assert first.failed == 1 && first.held == 0 && first.jobs.len() == 1 && first.id == "alert_1_1"
+        // While it is out, more comes. It waits for the answer and for the end of the interval.
+        fail_many(L0 + 1, "q", 3)?
+        assert take_message(L0 + 1)? is .None
+        said(L0 + 2, first)?
+        assert next_alert(L0 + 2)? == .Some(59_998) && take_message(L0 + 59_999)? is .None
+        assert list_alerts()?[0].waiting == 3 && list_alerts()?[0].last_sent_at == .Some(L0 + 2)
+        fail_many(L0 + 30_000, "p", 1, "y", true)?
+        let second = message(L0 + 60_000)?
+        assert second.failed == 3 && second.held == 1 && second.id == "alert_1_2"
+        assert second.counts == [AlertCount { queue: "p", failed: 0, held: 1 }, AlertCount { queue: "q", failed: 3, held: 0 }]
+        said(L0 + 60_000, second)?
+        assert next_alert(L0 + 60_000)? is .None && list_alerts()?[0].waiting == 0
+        // Quiet again, so the next one goes at once.
+        fail_many(L0 + 200_000, "q", 1)?
+        assert next_alert(L0 + 200_000)? == .Some(0)
+        assert sql"SELECT count(*) FROM alert_counts".scalar<i64>()? == 1 && sql"SELECT count(*) FROM alert_jobs".scalar<i64>()? == 1
+    }
+}
+
+test "a message counts every job, names ten and has no payload" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(L0, .PutAlert { alert: hook() })?
+        fail_many(L0, "q", 4, "no such card\nstack trace")?
+        fail_many(L0, "q", 1_000)?
+        for i in 0..120 { fail_many(L0, "z${1_000 + i}", 1)? }
+        let m = message(L0)?
+        assert m.failed == 1_124 && m.counts.len() == 100 && m.counts[0] == AlertCount { queue: "q", failed: 1_004, held: 0 }
+        assert [j.id for j in m.jobs] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert m.jobs[1].name == "n1" && m.jobs[1].queue == "q" && m.jobs[1].state is .Failed
+        assert m.jobs[1].error == .Some("no such card") && m.jobs[4].error == .Some("x")
+        assert !"$m".contains("secret\\\"") && !"$m".contains("stack trace")
+    }
+}
+
+test "an alert hears of the queues and ends it names" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(L0, .PutAlert { alert: NewAlert { queues: ["pay", "mail-*"], held: false, ..hook("a") } })?
+        let _ = run(L0, .PutAlert { alert: NewAlert { failed: false, ..hook("b") } })?
+        let g = Group.new(L0)
+        assert !g.alerted()
+        let _ = Group.finish(move g)?
+        for queue in ["pay", "payx", "mail-1", "mail"] {
+            let _ = run(L0, .Enqueue { jobs: [NewJob { queue: queue.clone() }, NewJob { queue: queue.clone() }, NewJob { queue: queue.clone() }] })?
+            let jobs = take_all(L0, queue, 9)?
+            let _ = run(L0, .Fail { lease: jobs[0].lease, error: "x", retry: .Never })?
+            let _ = run(L0, .Fail { lease: jobs[1].lease, error: "x", retry: .Hold })?
+            // A retry, a cancel and a completed job are no news.
+            let _ = run(L0, .Fail { lease: jobs[2].lease, error: "x", retry: .Policy })?
+            let _ = run(L0, .Cancel { id: jobs[2].lease.id })?
+        }
+        let a = message(L0)?
+        let b = message(L0)?
+        assert a.alert.name == "a" && a.failed == 2 && a.held == 0 && [c.queue.clone() for c in a.counts] == ["mail-1", "pay"]
+        assert b.alert.name == "b" && b.failed == 0 && b.held == 4
+        assert take_message(L0)? is .None
+    }
+}
+
+test "leases that run out, and jobs that can't go on, are told too" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(L0, .PutAlert { alert: hook() })?
+        let id = put(L0, NewJob { queue: "q", max_attempts: 1 })?
+        let _ = put(L0, NewJob { queue: "next", after: .Some(After { jobs: [id] }) })?
+        let _ = take(L0, "q")?
+        let _ = tick(L0 + 30_000)?
+        assert message(L0 + 30_000)?.jobs == [AlertJob { id, queue: "q", name: "", state: .Failed, error: .Some("lease expired") }]
+        let _ = tick(L0 + 30_000 + 604_800_000)?
+        let m = message(L0 + 30_000 + 604_800_000)?
+        assert m.batch == 1
+        said(L0 + 30_000 + 604_800_000, m)?
+        let later = message(L0 + 90_000 + 604_800_000)?
+        assert later.jobs[0].queue == "next" && later.jobs[0].error is .Some(_)
+    }
+}
+
+test "a message goes out again until somebody has got it" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(L0, .PutAlert { alert: NewAlert { every_ms: 1_000, ..hook() } })?
+        fail_many(L0, "q", 2)?
+        let now = L0
+        // 10 s, then twice as long each time, up to an hour.
+        for wait in [10_000i64, 20_000, 40_000, 80_000, 160_000, 320_000, 640_000, 1_280_000, 2_560_000, 3_600_000, 3_600_000] {
+            let m = message(now)?
+            assert m.id == "alert_1_1" && m.failed == 2
+            said(now, m, .Some("HTTP 500"))?
+            assert next_alert(now)? == .Some(wait) && take_message(now + wait - 1)? is .None
+            assert list_alerts()?[0].error == .Some("HTTP 500") && list_alerts()?[0].last_sent_at is .None
+            now += wait
+        }
+        // The server died before it could say. What fails meanwhile is for the next message.
+        let lost = message(now)?
+        fail_many(now, "q", 1)?
+        assert next_alert(now)? == .Some(60_000)
+        let again = message(now + 60_000)?
+        assert again == lost
+        said(now + 60_001, again)?
+        assert list_alerts()?[0].error is .None && list_alerts()?[0].waiting == 1
+        let rows = digest()?
+        // The first delivery was only slow. It changes nothing any more.
+        said(now + 60_002, lost, .Some("late"))?
+        said(now + 60_002, lost)?
+        assert digest()? == rows
+        assert message(now + 61_000)?.id == "alert_1_2"
+    }
+}
+
+test "a clock that goes back holds no message up" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(L0, .PutAlert { alert: hook() })?
+        fail_many(L0, "q", 1)?
+        said(L0, message(L0)?)?
+        fail_many(L0 + 1, "q", 1)?
+        assert next_alert(L0 - 100_000_000)? == .Some(0)
+        assert message(L0 - 100_000_000)?.batch == 2
+        said(L0 - 100_000_000, AlertMessage { alert_id: 1, batch: 2, ..message(L0)? })?
+        fail_many(L0 - 100_000_000, "q", 1)?
+        assert next_alert(L0 - 100_000_000)? is .Some(ms) && ms <= 60_000
+    }
+}
+
+test "a message has no error of a queue that redacts its jobs" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(L0, .PutAlert { alert: hook() })?
+        let _ = patch(L0, "now", QueuePatch { redact_after_ms: .Set { to: .Some(0) } })?
+        let _ = patch(L0, "soon", QueuePatch { redact_after_ms: .Set { to: .Some(MAX_DELAY_MS) } })?
+        for queue in ["now", "soon", "never", "hand"] { fail_many(L0, queue, 1, "hush")? }
+        let _ = run(L0, .Redact { id: 4 })?
+        let m = message(L0)?
+        assert [j.error.is_some() for j in m.jobs] == [false, false, true, false] && m.failed == 4
+        said(L0, m, .Some("x"))?
+        // It was changed after the first try.
+        let _ = patch(L0, "never", QueuePatch { redact_after_ms: .Set { to: .Some(9) } })?
+        assert !"${message(L0 + 10_000)?}".contains("hush")
+    }
+}
+
+test "an error is told by its first line, short and without control characters" {
+    assert first_line("\n  \r\n  one\ttwo\u{7}\u{9f} \nthree") == "one two"
+    assert first_line("") == "" && first_line(" \n\t") == ""
+    let long = first_line("é".repeat(300))
+    assert long == "${"é".repeat(200)}…"
+    assert first_line("a".repeat(200)) == "a".repeat(200)
+}
+
+test "what an alert may be" {
+    provide { TestDb } {
+        migrate()?
+        let bad: Vec<NewAlert> = [
+            NewAlert { name: "", ..hook() }, NewAlert { name: "a\\b", ..hook() }, NewAlert { url: "ftp://a/", ..hook() },
+            NewAlert { url: "http://a/${"x".repeat(2_048)}", ..hook() }, NewAlert { url: "http://a/\n", ..hook() },
+            NewAlert { secret: .None, ..hook() }, NewAlert { secret: .Some("abc"), ..hook() }, NewAlert { format: .Slack, ..hook() },
+            NewAlert { queues: ["a*b"], ..hook() }, NewAlert { queues: [""], ..hook() }, NewAlert { queues: ["q$i" for i in 0..101], ..hook() },
+            NewAlert { failed: false, held: false, ..hook() }, NewAlert { every_ms: 999, ..hook() }, NewAlert { every_ms: MAX_DELAY_MS + 1, ..hook() },
+        ]
+        for a in bad { assert is_invalid(run(L0, .PutAlert { alert: a.clone() })?) }
+        assert list_alerts()?.is_empty()
+        for i in 0..20 { assert run(L0, .PutAlert { alert: hook("a$i") })? == Reply.Done }
+        assert is_conflict(run(L0, .PutAlert { alert: hook("more") })?)
+        assert run(L0, .PutAlert { alert: hook("a7") })? == Reply.Done
+        assert run(L0, .DeleteAlert { name: "more" })? == refused(.NotFound)
+        assert run(L0, .DeleteAlert { name: "a7" })? == Reply.Done && list_alerts()?.len() == 19 && find_alert("a7")? is .None
+        assert run(L0, .PutAlert { alert: hook("more") })? == Reply.Done
+    }
+}
+
+test "changing an alert keeps what it has to tell, and removing it doesn't" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(L0, .PutAlert { alert: hook() })?
+        fail_many(L0, "q", 2)?
+        said(L0, message(L0)?, .Some("HTTP 404"))?
+        fail_many(L0, "q", 1)?
+        let slack = NewAlert { name: "ops", url: "https://b/", format: .Slack, queues: ["r"], every_ms: 5_000 }
+        // In one transaction with a failure that the old one still wants.
+        let _ = run(L0, .Enqueue { jobs: [NewJob { queue: "q" }, NewJob { queue: "q" }] })?
+        let last = take_all(L0, "q", 2)?
+        let g = Group.new(L0 + 1)
+        let _ = g.apply(.Fail { lease: last[0].lease, error: "x", retry: .Never })?
+        assert g.apply(.PutAlert { alert: slack.clone() })? == Reply.Done
+        let _ = g.apply(.Fail { lease: last[1].lease, error: "x", retry: .Never })?
+        assert g.alerted()
+        let _ = Group.finish(move g)?
+        assert find_alert("ops")? == .Some(slack.clone()) && list_alerts()?[0].waiting == 4 && list_alerts()?[0].error is .None
+        // The new address gets at once what the old one didn't.
+        let m = message(L0 + 1)?
+        assert m.alert == slack && m.id == "alert_1_1" && m.failed == 2
+        assert run(L0 + 2, .DeleteAlert { name: "ops" })? == Reply.Done
+        said(L0 + 3, m)?
+        for table in ["alerts", "alert_counts", "alert_jobs"] { assert sql"SELECT count(*) FROM ${sql.frag(table)}".scalar<i64>()? == 0 }
+        // The next one doesn't get the id of the old, so its messages have new ids too.
+        let _ = run(L0, .PutAlert { alert: hook() })?
+        let _ = fail_many(L0, "q", 1)?
+        assert message(L0)?.id == "alert_2_1"
+    }
+}

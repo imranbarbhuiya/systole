@@ -4,18 +4,14 @@ namespace systole.core
 priv const TICK_ROWS: i64 = 512
 
 /// Handles whatever is due at `now_ms`, at most 512 rows of each kind. Returns whether more is due
-/// right now.
-pub fn Group.tick(mut g: Group, keep: Retention) -> bool needs { sql.Db, Zones } fails { sql.Error } {
-    let done_before = g.now_ms - std.num.clamp(keep.done_ms, 0, MAX_TIME_MS)
-    let failed_before = g.now_ms - std.num.clamp(keep.failed_ms, 0, MAX_TIME_MS)
+/// right now. Keep `s` from one tick to the next.
+pub fn Group.tick(mut g: Group, keep: Retention, mut s: Sweep) -> bool needs { sql.Db, Zones } fails { sql.Error } {
     tell_endings(mut g)?
     let more = expire_leases(mut g)?
     more = promote(mut g)? || more
     more = wake_queues(mut g)? || more
     more = run_due_schedules(mut g)? || more
-    more = delete_finished(mut g, COMPLETED, done_before)? || more
-    more = delete_finished(mut g, CANCELLED, done_before)? || more
-    more = delete_finished(mut g, FAILED, failed_before)? || more
+    more = sweep(mut g, keep, mut s)? || more
     delete_expired_uniques(g.now_ms)? || more || g.behind
 }
 
@@ -73,36 +69,6 @@ priv fn wake_queues(mut g: Group) -> bool needs { sql.Db } fails { sql.Error } {
     let due = sql"SELECT name FROM queues WHERE wake_at <= ${g.now_ms} ORDER BY wake_at LIMIT $CHUNK".query_as<NameRow>()?
     for q in due { let _ = find_lane(mut g, q.name)? }
     due.len().to_i64() == CHUNK
-}
-
-@derive(sql.Row)
-priv struct OldRow {
-    priv id: i64,
-    priv queue: str,
-    priv group_name: Option<str>,
-    priv claim_no: i64,
-    priv parts: i64,
-    priv after_count: i64,
-    priv awaited: bool,
-}
-
-priv fn delete_finished(mut g: Group, state: i64, before: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    for _round in 0..TICK_ROWS / CHUNK {
-        let old = sql"SELECT id, queue, group_name, claim_no, parts, after_count, awaited FROM jobs WHERE state = $state AND wake_at <= $before ORDER BY wake_at LIMIT $CHUNK".query_as<OldRow>()?
-        for r in old {
-            if r.group_name.is_some() { let _ = sql"DELETE FROM group_jobs WHERE job_id = ${r.id}".exec()? }
-            if r.parts > 0 { drop_parts(r.id)? }
-            if r.claim_no > 0 { let _ = sql"DELETE FROM attempts WHERE job_id = ${r.id}".exec()? }
-            if r.after_count > 0 { let _ = sql"DELETE FROM links WHERE job_id = ${r.id}".exec()? }
-            let _ = sql"DELETE FROM jobs WHERE id = ${r.id}".exec()?
-            let lane = open_lane(mut g, r.queue)?
-            count_move(mut g, lane, .Some(state), .None)
-            // Now it can't complete any more. One that did has told everybody.
-            if r.awaited && state != COMPLETED { ended(mut g, r.id, state, true)? }
-        }
-        if old.len().to_i64() < CHUNK { return false }
-    }
-    any_due(state, before)?
 }
 
 priv fn delete_expired_uniques(now: i64) -> bool needs { sql.Db } fails { sql.Error } {

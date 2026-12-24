@@ -64,9 +64,9 @@ export function hasCode(error: unknown, code: ErrorCode): boolean {
   return error instanceof SystoleError && error.code === code;
 }
 
-/** The server will never take this request as it is. */
+/** Nobody will ever take this request as it is. A proxy in front of the server may have a size limit of its own. */
 export function isBadRequest(error: unknown): boolean {
-  return hasCode(error, "invalid") || hasCode(error, "too_large");
+  return hasCode(error, "invalid") || hasCode(error, "too_large") || (error instanceof SystoleError && error.status === 413);
 }
 
 /** Throw this from a handler to choose what happens to the failed attempt. */

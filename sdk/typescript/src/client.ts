@@ -100,10 +100,16 @@ export interface QueueSettings {
 const MAX_BATCH = 1_000;
 
 let transportOf: (client: Systole<never>) => Transport;
+let bodyOf: (client: Systole<never>, job: JobOptions) => Promise<object>;
 
 /** For the worker only: not part of the package's API. */
 export function getTransport(client: object): Transport {
   return transportOf(client as Systole<never>);
+}
+
+/** For the outbox only: checks a job and makes the body of its request. */
+export function getJobBody(client: object, job: JobOptions): Promise<object> {
+  return bodyOf(client as Systole<never>, job);
 }
 
 export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
@@ -114,6 +120,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
 
   static {
     transportOf = (client) => client.#transport;
+    bodyOf = (client, job) => client.#jobBody(job);
   }
 
   constructor(options: SystoleOptions<Jobs> = {}) {

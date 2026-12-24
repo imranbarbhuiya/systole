@@ -59,3 +59,8 @@ export function checkName(kind: string, value: string, maxBytes = 200): string {
 export function segment(kind: string, value: string): string {
   return encodeURIComponent(checkName(kind, value));
 }
+
+export function whole(what: string, value: number, min: number, max: number): number {
+  if (!Number.isInteger(value) || value < min || value > max) throw new TypeError(`${what} must be a whole number from ${min} to ${max}, not ${value}`);
+  return value;
+}

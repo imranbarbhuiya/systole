@@ -10,7 +10,7 @@ import {
   WorkerStoppedError,
 } from "./errors.ts";
 import { listen, type ServerEvent } from "./events.ts";
-import { byteLength, checkName, encode } from "./json.ts";
+import { byteLength, checkName, encode, whole } from "./json.ts";
 import { LeaseApi } from "./lease-api.ts";
 import { Run, describe, type JobContext, type JobInfo } from "./run.ts";
 import { validate, type JobDefinitions, type PayloadOutput, type UntypedJobs } from "./schema.ts";
@@ -287,11 +287,6 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       console.error("systole: onError threw", thrown);
     }
   }
-}
-
-function whole(what: string, value: number, min: number, max: number): number {
-  if (!Number.isInteger(value) || value < min || value > max) throw new TypeError(`${what} must be a whole number from ${min} to ${max}, not ${value}`);
-  return value;
 }
 
 /** Whether the promise settles in time. */

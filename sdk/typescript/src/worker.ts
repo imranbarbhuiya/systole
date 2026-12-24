@@ -16,7 +16,7 @@ import { LeaseApi } from "./lease-api.ts";
 import { Run, causedBy, describe, type JobContext, type JobInfo } from "./run.ts";
 import { validate, type JobDefinitions, type PayloadOutput, type UntypedJobs } from "./schema.ts";
 import { MAX_DELAY_MS, backoff, delay, monotonic } from "./time.ts";
-import type { Tracing } from "./tracing.ts";
+import type { Spans } from "./tracing.ts";
 import { Fields, type Claimed } from "./wire.ts";
 
 /** What it returns becomes the job's result. Throwing fails the attempt. */
@@ -62,7 +62,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   readonly #leaseMs: number;
   readonly #pollMs: number;
   readonly #transport: ReturnType<typeof getTransport>;
-  readonly #tracing: Tracing | undefined;
+  readonly #tracing: Spans | undefined;
   readonly #api: LeaseApi;
   readonly #completer: Completer;
   readonly #runs = new Map<Run, Promise<void>>();

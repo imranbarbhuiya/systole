@@ -351,7 +351,8 @@ async fn a_hold_waits_for_everything_that_uses_the_lease() {
     // One after the other, so that all that is out belongs to the job that is held.
     let working = work(&network.client(), |worker| {
         worker
-            .lease(ms(1_000))
+            // A heartbeat may take a third of this. After that the client counts it as gone.
+            .lease(ms(3_000))
             .concurrency(1)
             .handle("beats", move |(): (), ctx| {
                 let beating = beating.clone();

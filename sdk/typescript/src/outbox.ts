@@ -182,7 +182,7 @@ function check(job: OutboxJob): void {
     if (when !== undefined) oneOf("after.when", when, ["completed", "finished"]);
     if (job.delayMs !== undefined || job.runAt !== undefined) throw new TypeError("Use after or a delay, not both");
   }
-  if (job.traceparent !== undefined && !parseTraceparent(job.traceparent)) {
+  if (typeof job.traceparent === "string" && !parseTraceparent(job.traceparent)) {
     throw new TypeError(`traceparent must be as W3C Trace Context says, not ${JSON.stringify(job.traceparent)}`);
   }
   if (job.group !== undefined) checkText("group", job.group);

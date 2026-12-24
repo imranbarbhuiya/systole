@@ -10,7 +10,7 @@ use http::HeaderMap;
 use serde::Deserialize;
 use sha2::Sha256;
 
-use crate::error::Error;
+use crate::error::{Error, is_traceparent};
 use crate::model::Json;
 use crate::time::unix_millis;
 
@@ -162,7 +162,7 @@ impl Webhook {
     pub fn verify(&self, headers: &HeaderMap, body: &[u8]) -> Result<PushedJob, WebhookError> {
         let text = |name| headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or_default();
         let mut job = self.verify_parts(text("webhook-id"), text("webhook-timestamp"), text("webhook-signature"), body)?;
-        job.traceparent = Some(text("traceparent").to_owned()).filter(|header| !header.is_empty());
+        job.traceparent = Some(text("traceparent")).filter(|header| is_traceparent(header)).map(str::to_owned);
         Ok(job)
     }
 
@@ -253,8 +253,11 @@ mod tests {
         }
         let both = Webhook::new("whsec_b2xk").unwrap().or_secret(secret.trim_end_matches('=')).unwrap();
         assert_eq!(both.verify(&headers, BODY.as_bytes()).unwrap().traceparent, None);
-        headers.insert("traceparent", "00-a-b-01".parse().unwrap());
-        assert_eq!(both.verify(&headers, BODY.as_bytes()).unwrap().traceparent.as_deref(), Some("00-a-b-01"));
+        let trace = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        for (header, seen) in [(trace, Some(trace)), ("00-a-b-01", None), ("", None)] {
+            headers.insert("traceparent", header.parse().unwrap());
+            assert_eq!(both.verify(&headers, BODY.as_bytes()).unwrap().traceparent.as_deref(), seen);
+        }
         assert!(matches!(both.verify(&HeaderMap::new(), BODY.as_bytes()), Err(WebhookError::MissingHeader("webhook-id"))));
 
         let other = Webhook::new("whsec_b2xk").unwrap();

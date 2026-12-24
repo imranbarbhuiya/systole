@@ -12,7 +12,7 @@ use reqwest::Url;
 use tracing::field::Empty;
 use tracing::{Level, Span, event, info_span};
 
-use crate::error::{Error, JobError, Outcome, StopReason};
+use crate::error::{Error, JobError, Outcome, StopReason, is_traceparent};
 use crate::job::NewJob;
 use crate::run::{JobInfo, lock};
 
@@ -20,7 +20,7 @@ use crate::run::{JobInfo, lock};
 /// [`ClientBuilder::tracing`](crate::ClientBuilder::tracing).
 ///
 /// OpenTelemetry's crates change their types every few months, so this crate leaves these few lines to
-/// your app. They work with any version of `tracing-opentelemetry`:
+/// your app. If those change, only these lines do:
 ///
 /// ```
 /// use std::collections::HashMap;
@@ -411,42 +411,9 @@ fn without_values(error: &(dyn StdError + 'static)) -> String {
     text
 }
 
-/// The server refuses a job with a malformed one, and a tracer must not cost the job.
-fn is_traceparent(header: &str) -> bool {
-    let hex = |part: &str, length: usize| part.len() == length && part.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-    let zero = |part: &str| part.bytes().all(|byte| byte == b'0');
-    let mut parts = header.splitn(5, '-');
-    let [Some(version), Some(trace), Some(span), Some(flags)] = [parts.next(), parts.next(), parts.next(), parts.next()] else {
-        return false;
-    };
-    let rest = parts.next();
-    hex(version, 2)
-        && version != "ff"
-        && hex(trace, 32)
-        && !zero(trace)
-        && hex(span, 16)
-        && !zero(span)
-        && hex(flags, 2)
-        && rest.is_none_or(|rest| version != "00" && header.len() <= 200 && rest.bytes().all(|byte| byte.is_ascii_graphic()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_what_the_server_takes_is_a_traceparent() {
-        let good = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-        let later = format!("cc-{}-more", &good[3..]);
-        assert!(is_traceparent(good) && is_traceparent(&later));
-        let zero_span = good.replace("00f067aa0ba902b7", &"0".repeat(16));
-        let zero_trace = good.replace("4bf92f3577b34da6a3ce929d0e0e4736", &"0".repeat(32));
-        let bad = ["", "00", &zero_span, &zero_trace, &good.to_uppercase(), &format!("{good}-more"), &format!("ff-{}", &good[3..])];
-        for header in bad {
-            assert!(!is_traceparent(header), "{header}");
-        }
-        assert!(!is_traceparent(&format!("{later} ")) && !is_traceparent(&format!("{later}{}", "x".repeat(200))));
-    }
 
     #[test]
     fn a_failure_names_its_type_and_quotes_no_values() {

@@ -242,7 +242,7 @@ In a handler, the attempt is the current span, so your own spans go under it. A 
 - **`tracestate` is dropped**, because the server doesn't store it. Baggage isn't sent either.
 - **Sampling** follows the span that added the job, with the usual parent-based sampler.
 - **Filters:** the spans have the target `systole` and the level `INFO`, and exceptions are events of the level `ERROR`. If a filter hides them, jobs still belong to your own span, but attempts aren't seen.
-- **A subscriber that panics** never fails or repeats a job.
+- **A subscriber that panics** never fails or repeats a job, unless you build with `panic = "abort"`.
 - **Names may still change.** They follow the [messaging conventions](https://opentelemetry.io/docs/specs/semconv/messaging/messaging-spans/) of version 1.46, which aren't stable yet.
 
 ## Features and versions

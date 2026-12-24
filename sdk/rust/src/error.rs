@@ -483,6 +483,25 @@ pub(crate) fn check_name(kind: &str, value: &str, max_bytes: usize) -> Result<()
     check_text(kind, value, max_bytes)
 }
 
+/// Whether the server takes it. It refuses a job with a malformed one.
+pub(crate) fn is_traceparent(header: &str) -> bool {
+    let hex = |part: &str, length: usize| part.len() == length && part.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    let zero = |part: &str| part.bytes().all(|byte| byte == b'0');
+    let mut parts = header.splitn(5, '-');
+    let [Some(version), Some(trace), Some(span), Some(flags)] = [parts.next(), parts.next(), parts.next(), parts.next()] else {
+        return false;
+    };
+    let rest = parts.next();
+    hex(version, 2)
+        && version != "ff"
+        && hex(trace, 32)
+        && !zero(trace)
+        && hex(span, 16)
+        && !zero(span)
+        && hex(flags, 2)
+        && rest.is_none_or(|rest| version != "00" && header.len() <= 200 && rest.bytes().all(|byte| byte.is_ascii_graphic()))
+}
+
 /// Checks a name or a key against the server's rules.
 pub(crate) fn check_text(kind: &str, value: &str, max_bytes: usize) -> Result<(), Error> {
     if !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control) {
@@ -517,6 +536,20 @@ pub(crate) fn percent_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_the_server_takes_is_a_traceparent() {
+        let good = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let later = format!("cc-{}-more", &good[3..]);
+        assert!(is_traceparent(good) && is_traceparent(&later));
+        let zero_span = good.replace("00f067aa0ba902b7", &"0".repeat(16));
+        let zero_trace = good.replace("4bf92f3577b34da6a3ce929d0e0e4736", &"0".repeat(32));
+        let bad = ["", "00", &zero_span, &zero_trace, &good.to_uppercase(), &format!("{good}-more"), &format!("ff-{}", &good[3..])];
+        for header in bad {
+            assert!(!is_traceparent(header), "{header}");
+        }
+        assert!(!is_traceparent(&format!("{later} ")) && !is_traceparent(&format!("{later}{}", "x".repeat(200))));
+    }
 
     #[test]
     fn a_delay_does_not_overrule_a_decision() {

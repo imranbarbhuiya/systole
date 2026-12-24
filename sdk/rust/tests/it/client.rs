@@ -188,6 +188,11 @@ async fn an_enqueue_waits_for_a_server_that_is_not_there_yet() {
     let hasty = Client::builder().url(server.url()).token(TOKEN).retries(0).build().unwrap();
     let error = hasty.enqueue(NewJob::new("q")).await.unwrap_err();
     assert!(matches!(error, Error::Network { sent: false, .. }) && !error.outcome_unknown(), "{error:?}");
+    // The query may be private.
+    for asked in [hasty.job_by_key("q", "secret").await.map(drop), hasty.jobs(JobFilter::new().group("secret")).await.map(drop)] {
+        let text = format!("{0} {0:?}", asked.unwrap_err());
+        assert!(text.starts_with("GET /v1/jobs: ") && !text.contains("secret"), "{text}");
+    }
 }
 
 #[tokio::test]
@@ -292,14 +297,14 @@ async fn a_finished_job_can_be_redacted() {
     let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
     if older_than(3) {
         let added = client.enqueue(NewJob::new("q")).await.unwrap();
-        assert_eq!(code(client.enqueue(NewJob::new("q").traceparent(header)).await), Code::Invalid);
+        assert_eq!(code(client.enqueue(NewJob::new("q").traceparent(header.to_owned())).await), Code::Invalid);
         assert_eq!(code(client.update_queue("q", QueueSettings::new().redact_after(Duration::ZERO)).await), Code::Invalid);
         assert_eq!(code(client.redact(&added.id).await), Code::NotFound);
         return;
     }
-    let added = client.enqueue(NewJob::new("q").payload("private").traceparent(header)).await.unwrap();
+    let added = client.enqueue(NewJob::new("q").payload("private").traceparent(header.to_owned())).await.unwrap();
     assert_eq!(code(client.redact(&added.id).await), Code::Conflict);
-    assert_eq!(code(client.enqueue(NewJob::new("q").traceparent("no")).await), Code::Invalid);
+    assert_eq!(code(client.enqueue(NewJob::new("q").traceparent("no".to_owned())).await), Code::Invalid);
     client.cancel(&added.id).await.unwrap();
     let before = get(&client, &added.id).await;
     assert_eq!((before.job.redacted, before.payload.get()), (false, r#""private""#));

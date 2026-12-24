@@ -290,10 +290,15 @@ impl NewJob {
     ///
     /// ```
     /// let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-    /// let job = systole::NewJob::new("mail").traceparent(header);
+    /// let job = systole::NewJob::new("mail").traceparent(header.to_owned());
+    ///
+    /// # fn f(ctx: systole::Context) {
+    /// // A job that belongs to the same trace as the one that adds it, if that is in any.
+    /// let job = systole::NewJob::new("mail").traceparent(ctx.info().traceparent.clone());
+    /// # }
     /// ```
-    pub fn traceparent(mut self, traceparent: impl Into<String>) -> Self {
-        self.traceparent = Some(traceparent.into());
+    pub fn traceparent(mut self, traceparent: impl Into<Option<String>>) -> Self {
+        self.traceparent = traceparent.into();
         self
     }
 

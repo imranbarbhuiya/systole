@@ -166,9 +166,7 @@ order: async (payload, ctx) => {
 
 With [OpenTelemetry](https://opentelemetry.io), one trace shows the request that added a job and every attempt that ran it. Needs server 0.3, since older ones refuse a job with a `traceparent`.
 
-```sh
-npm install @opentelemetry/api
-```
+Set up [OpenTelemetry for Node](https://opentelemetry.io/docs/languages/js/getting-started/nodejs/) in your app first. Its SDK brings the `@opentelemetry/api` that fits, so don't add a newer one yourself.
 
 ```ts
 import { Systole } from "systole";

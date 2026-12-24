@@ -55,8 +55,16 @@ export interface AttemptSpan {
   end(outcome: AttemptOutcome, error?: unknown): void;
 }
 
+declare const inside: unique symbol;
+
 /** Makes spans for a client and its workers. Get one from `openTelemetry()` in `systole/otel`. */
 export interface Tracing {
+  /** What it can do may change in any release, so there are no others. */
+  readonly [inside]: Spans;
+}
+
+/** What a `Tracing` really is. Its methods must not throw. */
+export interface Spans {
   /** `outbox`: the job goes into a table, and somebody else sends it. */
   add(kind: "one" | "batch" | "outbox", jobs: readonly AddedJob[], server: ServerAddress): AddSpan | undefined;
   attempt(job: TracedAttempt, server: ServerAddress): AttemptSpan | undefined;

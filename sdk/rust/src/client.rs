@@ -945,7 +945,7 @@ mod tests {
         assert_eq!(json(&settings), r#"{"max_active_per_group":2,"rate_limit":null,"push":null}"#);
         let settings = QueueSettings::new().keep_done(Duration::from_secs(1)).keep_failed(None).redact_after(Duration::ZERO);
         assert_eq!(json(&settings), r#"{"keep_done_ms":1000,"keep_failed_ms":null,"redact_after_ms":0}"#);
-        assert_eq!(json(&NewJob::new("q").traceparent("00-a-b-01")), r#"{"queue":"q","traceparent":"00-a-b-01"}"#);
+        assert_eq!(json(&NewJob::new("q").traceparent("00-a-b-01".to_owned())), r#"{"queue":"q","traceparent":"00-a-b-01"}"#);
         let schedule = NewSchedule::every(Duration::from_secs(1), NewJob::new("q"));
         assert_eq!(json(&schedule), r#"{"every_ms":1000,"job":{"queue":"q"}}"#);
     }

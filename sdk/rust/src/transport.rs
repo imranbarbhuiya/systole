@@ -60,8 +60,9 @@ impl Call {
         self
     }
 
+    /// As errors name it. The query can have a unique key or a group, which may be private.
     pub(crate) fn name(&self) -> String {
-        format!("{} {}", self.method, self.path)
+        format!("{} {}", self.method, self.path.split('?').next().unwrap_or_default())
     }
 }
 

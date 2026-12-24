@@ -485,6 +485,21 @@ class Tracing(unittest.IsolatedAsyncioTestCase):
                 await self.survives(cast(trace.TracerProvider, Broken(*working)))
             self.assertGreater(len(logs.records), 3)
 
+    async def test_a_tracer_that_returns_no_span_harms_no_job(self) -> None:
+        class Nonsense:
+            def __init__(self, span: object):
+                self.span = span
+
+            def get_tracer(self, *args: object, **options: object) -> object:
+                return self
+
+            def start_span(self, *args: object, **options: object) -> object:
+                return self.span
+
+        for span in (None, object()):
+            with self.subTest(span), self.assertLogs("systole_client.otel"):
+                await self.survives(cast(trace.TracerProvider, Nonsense(span)))
+
     async def test_a_broken_context_harms_no_job(self) -> None:
         def broken(*args: object) -> None:
             raise RuntimeError("broken context")

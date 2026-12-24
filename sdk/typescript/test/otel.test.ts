@@ -362,6 +362,32 @@ test("a tracer that throws neither fails nor repeats a job", real, async (t) => 
   await survives(t, { getTracer: () => ({ startSpan: () => all }) as unknown as Tracer });
 });
 
+test("a tracer with ids that the server refuses costs no job", real, async (t) => {
+  const { traceId, spanId } = { traceId: "4BF92F3577B34DA6A3CE929D0E0E4736", spanId: "00F067AA0BA902B7" };
+  const span = new Proxy({}, { get: (_, key) => () => (key === "spanContext" ? { traceId, spanId, traceFlags: 1 } : undefined) });
+  await survives(t, { getTracer: () => ({ startSpan: () => span }) as unknown as Tracer });
+});
+
+test("an error doesn't tell the unique key or group that somebody asked for", async () => {
+  const refuse = async () => new Response("no", { status: 502 });
+  for (const fetch of [undefined, refuse as typeof globalThis.fetch]) {
+    const client = new Systole({ url: "http://127.0.0.1:1", token: "", retries: 0, fetch });
+    for (const asked of [client.jobs.getByKey("q", "SECRET-key"), client.jobs.list({ group: "SECRET-group" })]) {
+      await assert.rejects(asked, (error: unknown) => error instanceof SystoleError && error.message.startsWith("GET /v1/jobs: ") && !error.message.includes("SECRET"));
+    }
+  }
+});
+
+test("a handler can pass on its trace context as it is", real, async (t) => {
+  const client = new Systole({ url: server.url, token: "" });
+  const queue = newQueue();
+  work(t, client, { queues: [queue], handlers: { "": async (_, ctx) => (await client.enqueue({ queue: `${queue}-next`, traceparent: ctx.traceparent })).id } });
+  for (const traceparent of [null, GIVEN]) {
+    const { id } = await client.enqueue({ queue, traceparent });
+    assert.equal((await client.jobs.get(String((await finished(client, id)).result)))!.traceparent, traceparent);
+  }
+});
+
 test("a broken or missing context manager neither fails nor repeats a job", real, async (t) => {
   const manager = new AsyncLocalStorageContextManager();
   t.after(() => {

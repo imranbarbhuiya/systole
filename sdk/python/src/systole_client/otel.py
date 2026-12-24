@@ -100,9 +100,9 @@ class _Add:
         for span, answer in zip(self.spans, answers, strict=False):
             if span is not None:
                 _set(span, "messaging.message.id", answer.id)
-                _safe(span.end)
-        if self.request is not None:
-            _safe(self.request.end)
+                _safe(lambda: span.end())
+        if (request := self.request) is not None:
+            _safe(lambda: request.end())
 
     def failed(self, error: BaseException) -> None:
         # One request failed, so its exception is told once.
@@ -160,11 +160,11 @@ class _Attempt:
             if self.stopped is not None and (
                 self.stopped in (error, error.__cause__) or isinstance(error, asyncio.CancelledError)
             ):
-                _safe(span.end)
+                _safe(lambda: span.end())
             else:
                 _fail(span, error)
             raise
-        _safe(span.end)
+        _safe(lambda: span.end())
 
     def end(self, outcome: Outcome, error: BaseException | None = None) -> None:
         if self.ended:
@@ -174,7 +174,7 @@ class _Attempt:
         if outcome == "failed" and error is not None:
             _fail(self.span, error)
         else:
-            _safe(self.span.end)
+            _safe(lambda: self.span.end())
 
 
 class _Active:
@@ -203,7 +203,7 @@ def _fail(span: Span, error: BaseException, record: bool = True) -> None:
     if record:
         _safe(lambda: span.record_exception(error))
     _safe(lambda: span.set_status(Status(StatusCode.ERROR, str(error))))
-    _safe(span.end)
+    _safe(lambda: span.end())
 
 
 def _type(error: BaseException) -> str:

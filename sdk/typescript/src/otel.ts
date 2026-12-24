@@ -14,7 +14,7 @@ import {
 } from "@opentelemetry/api";
 import { InvalidPayloadError, JobError, SystoleError } from "./errors.ts";
 import { parseTraceparent } from "./traceparent.ts";
-import type { AddSpan, AddedJob, AttemptOutcome, AttemptSpan, ServerAddress, TracedAttempt, Tracing } from "./tracing.ts";
+import type { AddSpan, AddedJob, AttemptOutcome, AttemptSpan, ServerAddress, Spans, TracedAttempt, Tracing } from "./tracing.ts";
 
 // Names from the messaging conventions of OpenTelemetry 1.46, which are still in development.
 // Payloads, results, groups and unique keys stay out: they may be private.
@@ -31,10 +31,11 @@ export interface OpenTelemetryOptions {
  */
 export function openTelemetry(options: OpenTelemetryOptions = {}): Tracing {
   const tracer = () => (options.tracerProvider ?? trace).getTracer("systole");
-  return {
+  const spans: Spans = {
     add: (kind, jobs, server) => safe(() => startAdd(tracer(), kind, jobs, server)),
     attempt: (job, server) => safe(() => new Attempt(tracer(), job, server)),
   };
+  return spans as unknown as Tracing;
 }
 
 /** Whatever a tracer throws must not reach the job. */
@@ -212,7 +213,9 @@ function nameAttribute(name: string | undefined): Attributes {
 function traceparentOf(span: Span): string | undefined {
   const spanContext = span.spanContext();
   if (!isSpanContextValid(spanContext)) return undefined;
-  return `00-${spanContext.traceId}-${spanContext.spanId}-${(spanContext.traceFlags & 0xff).toString(16).padStart(2, "0")}`;
+  const text = `00-${spanContext.traceId}-${spanContext.spanId}-${(spanContext.traceFlags & 0xff).toString(16).padStart(2, "0")}`;
+  // The server takes less than the API does, and would refuse the job.
+  return parseTraceparent(text) && text;
 }
 
 function parentOf(traceparent: string | null): Context {

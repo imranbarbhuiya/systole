@@ -78,7 +78,7 @@ export class Transport {
       throw noAnswer("GET", path, signal.aborted ? signal.reason : cause);
     });
     if (!response.ok) throw failure("GET", path, response.status, await response.text());
-    if (response.body === null) throw new SystoleError("unexpected_response", `GET ${path}: no body`, { status: response.status });
+    if (response.body === null) throw new SystoleError("unexpected_response", `${requestName("GET", path)}: no body`, { status: response.status });
     return response.body;
   }
 
@@ -104,7 +104,7 @@ export class Transport {
       try {
         return decode(text);
       } catch (cause) {
-        throw new SystoleError("unexpected_response", `${call.method} ${call.path}: the answer is not JSON`, { status, cause });
+        throw new SystoleError("unexpected_response", `${requestName(call.method, call.path)}: the answer is not JSON`, { status, cause });
       }
     } finally {
       clearTimeout(timer);
@@ -127,9 +127,14 @@ export class Transport {
   }
 }
 
+/** The request as an error names it. The query can have a unique key or a group, which may be private. */
+function requestName(method: string, path: string): string {
+  return `${method} ${path.split("?", 1)[0]}`;
+}
+
 function noAnswer(method: string, path: string, cause: unknown): SystoleError {
   const parts = [cause, cause instanceof Error ? cause.cause : undefined].flatMap((error) => (error instanceof Error && error.message ? [error.message] : []));
-  return new SystoleError("network", `${method} ${path}: ${parts.join(": ") || "request failed"}`, { cause });
+  return new SystoleError("network", `${requestName(method, path)}: ${parts.join(": ") || "request failed"}`, { cause });
 }
 
 function failure(method: string, path: string, status: number, text: string): SystoleError {
@@ -142,12 +147,12 @@ function failure(method: string, path: string, status: number, text: string): Sy
       if (typeof error === "object" && error !== null && !Array.isArray(error)) {
         const { code, message } = error;
         if (typeof code === "string" && isApiErrorCode(code)) {
-          return new SystoleError(code, `${method} ${path}: ${typeof message === "string" ? message : code}`, { status });
+          return new SystoleError(code, `${requestName(method, path)}: ${typeof message === "string" ? message : code}`, { status });
         }
       }
     }
   } catch {
     // Not JSON: handled below like any other foreign answer.
   }
-  return new SystoleError("unexpected_response", `${method} ${path}: HTTP ${status}`, { status });
+  return new SystoleError("unexpected_response", `${requestName(method, path)}: HTTP ${status}`, { status });
 }

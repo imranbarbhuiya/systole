@@ -3,7 +3,7 @@ import { SystoleError } from "./errors.ts";
 import { Transport, type Call, type Fetch } from "./http.ts";
 import { checkName, checkText, decode, encode, segment } from "./json.ts";
 import { validate, type JobDefinitions, type PayloadInput, type UntypedJobs } from "./schema.ts";
-import type { ServerAddress, Tracing } from "./tracing.ts";
+import type { ServerAddress, Spans, Tracing } from "./tracing.ts";
 import {
   Fields,
   readDetail,
@@ -87,9 +87,9 @@ export interface JobOptions extends JobSettings {
   runAt?: Date | number | undefined;
   /**
    * The W3C trace context that the job belongs to. A handler finds it in `ctx.traceparent`. With
-   * `tracing` it is set for you, and one that you give wins. Needs server 0.3.
+   * `tracing` it is set for you, and one that you give wins. `null` is none. Needs server 0.3.
    */
-  traceparent?: string | undefined;
+  traceparent?: string | null | undefined;
 }
 
 type WithPayload<T> = undefined extends T ? { payload?: T } : { payload: T };
@@ -141,7 +141,7 @@ const MAX_BATCH = 1_000;
 
 let transportOf: (client: Systole<never>) => Transport;
 let bodyOf: (client: Systole<never>, job: JobOptions) => Promise<JobBody>;
-let tracingOf: (client: Systole<never>) => Tracing | undefined;
+let tracingOf: (client: Systole<never>) => Spans | undefined;
 
 interface JobBody {
   queue: string;
@@ -162,7 +162,7 @@ export function getJobBody(client: object, job: JobOptions): Promise<JobBody> {
 }
 
 /** For the worker and the outbox only. */
-export function getTracing(client: object): Tracing | undefined {
+export function getTracing(client: object): Spans | undefined {
   return tracingOf(client as Systole<never>);
 }
 
@@ -170,7 +170,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
   readonly #transport: Transport;
   readonly #enqueuer: Enqueuer;
   readonly #uniqueEnqueuer: Enqueuer;
-  readonly #tracing: Tracing | undefined;
+  readonly #tracing: Spans | undefined;
   readonly definitions: Jobs | undefined;
 
   static {
@@ -188,7 +188,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
       timeoutMs: options.timeoutMs ?? 10_000,
       retries: options.retries ?? 3,
     });
-    this.#tracing = options.tracing;
+    this.#tracing = options.tracing as unknown as Spans | undefined;
     this.#enqueuer = new Enqueuer(this.#transport, false);
     this.#uniqueEnqueuer = new Enqueuer(this.#transport, true);
   }
@@ -410,14 +410,14 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
       on_duplicate: job.onDuplicate,
       on_lost: job.onLost,
       after: after && { jobs: after.jobs, when: after.when },
-      traceparent: job.traceparent,
+      traceparent: job.traceparent ?? undefined,
     };
   }
 }
 
 /** Sends jobs inside their spans. `send` runs after each job has its `traceparent`. */
 export async function traced<T>(
-  tracing: Tracing,
+  tracing: Spans,
   kind: "one" | "batch" | "outbox",
   jobs: JobBody[],
   server: ServerAddress,

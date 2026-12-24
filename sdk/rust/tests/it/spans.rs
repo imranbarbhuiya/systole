@@ -202,7 +202,7 @@ async fn a_batch_links_to_a_span_for_each_job() {
     }
     let (server, spans) = (Server::start().await, Spans::new());
     let client = traced(&server.url(), Otel);
-    let jobs = [NewJob::new("q").name("a"), NewJob::new("q"), NewJob::new("q").traceparent(GIVEN)];
+    let jobs = [NewJob::new("q").name("a"), NewJob::new("q"), NewJob::new("q").traceparent(GIVEN.to_owned())];
     let added = client.enqueue_many_then(jobs, NewJob::new("q"), When::Completed).instrument(info_span!("request")).await.unwrap();
     let (request, creates, send) = (spans.one("request"), spans.named("create q"), spans.one("send q"));
     let [first, second, given] = added.jobs.as_slice() else { panic!("{added:?}") };
@@ -238,8 +238,8 @@ async fn a_given_traceparent_wins_and_starts_no_span() {
     let (server, spans) = (Server::start().await, Spans::new());
     let client = traced(&server.url(), Otel);
     async {
-        let added = client.enqueue(job("a").traceparent(GIVEN)).await.unwrap();
-        client.enqueue_many([job("a").traceparent(GIVEN)]).await.unwrap();
+        let added = client.enqueue(job("a").traceparent(GIVEN.to_owned())).await.unwrap();
+        client.enqueue_many([job("a").traceparent(GIVEN.to_owned())]).await.unwrap();
         assert_eq!(get(&client, &added.id).await.job.traceparent.as_deref(), Some(GIVEN));
     }
     .instrument(info_span!("request"))

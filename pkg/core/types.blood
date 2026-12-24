@@ -85,6 +85,8 @@ pub struct NewJob {
     pub replace: bool = false,
     pub on_lost: OnLost = .Retry,
     pub after: Option<After> = .None,
+    /// The span that this job belongs to, for the clients.
+    pub traceparent: Option<str> = .None,
 }
 
 /// Proof that a worker holds the current claim. Its text form is `"<id>.<claim_no>"`.
@@ -121,6 +123,7 @@ pub struct Job {
     pub payload: str,
     /// Its payload, result, errors, steps and signals were removed.
     pub redacted: bool = false,
+    pub traceparent: Option<str> = .None,
 }
 
 /// What a worker needs to run one job.
@@ -139,6 +142,7 @@ pub struct Claimed {
     pub signals: Vec<Signal>,
     /// `.None` for a job that never waited for others.
     pub after: Option<Vec<Awaited>> = .None,
+    pub traceparent: Option<str> = .None,
 }
 
 /// A job that another one waits or waited for.

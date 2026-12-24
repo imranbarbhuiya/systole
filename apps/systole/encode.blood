@@ -69,7 +69,7 @@ priv fn claimed(jobs: Vec<systole.core.Claimed>) -> str {
         let j = jobs[i]
         let id = j.lease.id
         out.push("{\"id\":\"$id\",\"lease\":\"$id.${j.lease.claim_no}\",\"queue\":${json(j.queue)},\"group\":${json(j.group)},\"name\":${json(j.name)},")
-        out.push("\"attempt\":${j.attempt},\"max_attempts\":${j.max_attempts},\"lease_until\":${j.lease_until},\"on_lost\":\"${on_lost_name(j.on_lost)}\",\"payload\":")
+        out.push("\"attempt\":${j.attempt},\"max_attempts\":${j.max_attempts},\"lease_until\":${j.lease_until},\"on_lost\":\"${on_lost_name(j.on_lost)}\",\"traceparent\":${json(j.traceparent)},\"payload\":")
         out.push(j.payload)
         workflow(mut out,j.steps,j.signals)
         out.push(",\"after\":${awaited(j.after)}")
@@ -175,7 +175,7 @@ priv fn job_fields(mut out: str, j: systole.core.Job) {
     let lease = if j.state is .Active { json(j.lease_until) } else { "null" }
     out.push("\"worker\":$worker,\"lease_until\":$lease,\"backoff\":${backoff_json(j.backoff)},\"on_lost\":\"${on_lost_name(j.on_lost)}\",")
     out.push("\"unique_key\":${json(j.unique_key)},\"schedule\":${json(j.schedule)},\"created_at\":${j.created_at},")
-    out.push("\"started_at\":${json(j.started_at)},\"finished_at\":${json(j.finished_at)},\"progress\":${j.progress},\"redacted\":${j.redacted},\"error\":${json(j.error)}")
+    out.push("\"started_at\":${json(j.started_at)},\"finished_at\":${json(j.finished_at)},\"progress\":${j.progress},\"traceparent\":${json(j.traceparent)},\"redacted\":${j.redacted},\"error\":${json(j.error)}")
 }
 
 priv fn job_json(detail: systole.core.JobDetail) -> str {

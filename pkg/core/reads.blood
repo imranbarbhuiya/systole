@@ -43,6 +43,7 @@ priv struct JobRow {
     priv created_at: i64,
     priv started_at: Option<i64>,
     priv progress: i64,
+    priv traceparent: Option<str>,
     priv error: Option<str>,
     /// The start of `error`, when only that was read.
     priv error_head: Option<Vec<u8>>,
@@ -50,9 +51,9 @@ priv struct JobRow {
     priv payload: str,
 }
 
-priv const JOB: str = "id, queue, group_name, name, $JOB_STATE, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, on_lost, after_count, unique_key, schedule, created_at, started_at, progress"
+priv const JOB: str = "id, queue, group_name, name, $JOB_STATE, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, on_lost, after_count, unique_key, schedule, created_at, started_at, progress, traceparent"
 /// The same in a join with `group_jobs` or `uniques`, which have some of the names too.
-priv const MEMBER: str = "jobs.id AS id, jobs.queue AS queue, jobs.group_name AS group_name, name, $JOB_STATE, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, on_lost, after_count, unique_key, schedule, created_at, started_at, progress"
+priv const MEMBER: str = "jobs.id AS id, jobs.queue AS queue, jobs.group_name AS group_name, name, $JOB_STATE, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, on_lost, after_count, unique_key, schedule, created_at, started_at, progress, traceparent"
 
 priv fn job_of(move r: JobRow) -> Job fails { sql.Error } {
     let finished_at: Option<i64> = if is_finished(r.state) { r.wake_at } else { .None }
@@ -81,6 +82,7 @@ priv fn job_of(move r: JobRow) -> Job fails { sql.Error } {
         result: r.result,
         payload: r.payload,
         redacted: r.redacted,
+        traceparent: r.traceparent,
     }
 }
 

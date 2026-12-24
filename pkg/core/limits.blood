@@ -77,6 +77,32 @@ priv fn check_backoff(b: Backoff) fails { Refusal } {
     check_range("backoff max_ms", b.max_ms, 0, MAX_DELAY_MS)?
 }
 
+/// A `traceparent` as W3C's Trace Context has it. The server only passes it on.
+priv fn check_trace(s: str) fails { Refusal } {
+    let bytes: [u8] = s
+    let ok = bytes.len() >= 55 && bytes.len() <= MAX_NAME_BYTES && bytes[2] == 45 && bytes[35] == 45 && bytes[52] == 45
+        && is_hex(bytes[0..2]) && is_hex(bytes[3..35]) && is_hex(bytes[36..52]) && is_hex(bytes[53..55])
+    if ok {
+        // `ff` is no version. The ids can't be all zeros. Later versions may add to the end.
+        ok = s[0..2] != "ff" && !is_zero(bytes[3..35]) && !is_zero(bytes[36..52])
+        if bytes.len() > 55 {
+            ok = ok && s[0..2] != "00" && bytes[55] == 45
+            for i in 55..bytes.len() { if bytes[i] <= 32 || bytes[i] >= 127 { ok = false } }
+        }
+    }
+    if !ok { fail invalid("traceparent must be as W3C Trace Context says, such as 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") }
+}
+
+priv fn is_hex(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() { if !((bytes[i] >= 48 && bytes[i] <= 57) || (bytes[i] >= 97 && bytes[i] <= 102)) { return false } }
+    true
+}
+
+priv fn is_zero(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() { if bytes[i] != 48 { return false } }
+    true
+}
+
 /// Checks everything about a job, and says when it may first run.
 priv fn check_job(j: NewJob, now: i64) -> i64 fails { Refusal } {
     check_name("queue", j.queue)?
@@ -86,6 +112,7 @@ priv fn check_job(j: NewJob, now: i64) -> i64 fails { Refusal } {
     check_range("priority", j.priority, -100, 100)?
     check_range("max_attempts", j.max_attempts, 1, 1_000)?
     check_backoff(j.backoff)?
+    if j.traceparent is .Some(t) { check_trace(t)? }
     if j.unique is .Some(u) {
         check_name("unique_key", u.key)?
         if u.for_ms is .Some(ms) { check_delay("unique_for_ms", ms, 1, now)? }

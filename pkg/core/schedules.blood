@@ -114,6 +114,7 @@ priv fn put_schedule(mut g: Group, s: NewSchedule) -> Reply needs { sql.Db, Zone
     // Names are the whole server's, so this one can't be had, but the other schedule stays hidden.
     if old is .Some(r) && !g.scope.covers(r.queue) { fail Refusal.Conflict { message: "this name can't be used" } }
     if s.job.after is .Some(_) { fail invalid("a schedule's job can't have after") }
+    if s.job.traceparent is .Some(_) { fail invalid("a schedule's job can't have traceparent") }
     if old is .None { check_new_name("schedule", s.name)? }
     // An older version may have saved such a queue. Saving that schedule again still works.
     if !(old is .Some(r) && r.queue == s.job.queue) { check_queue_name(mut g, s.job.queue)? }

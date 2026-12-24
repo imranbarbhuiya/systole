@@ -1,0 +1,43 @@
+namespace systole.core
+
+const TRACE: str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+const V0: i64 = 130_000_000
+
+test "a traceparent is what the standard says" {
+    let zeros = "0".repeat(32)
+    for good in [TRACE, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-ff", "fe-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-what=ever"] {
+        assert (try check_trace(good)).is_ok()
+    }
+    let bad: Vec<str> = [
+        "", "00", TRACE[0..54], "$TRACE-", "$TRACE-01", "$TRACE ", "ff${TRACE[2..]}", "01${TRACE[2..]}x", "01${TRACE[2..]}-\n", "01${TRACE[2..]}-é",
+        "01${TRACE[2..]}-${"x".repeat(200)}", "00-$zeros-00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        TRACE.replace("4bf9", "4BF9"), TRACE.replace("a3ce", "a3cg"), TRACE.replace("-00f0", "_00f0"), TRACE.replace("-4bf", "04bf"), "0g${TRACE[2..]}",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0x", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b701", " ${TRACE[1..]}", "é${TRACE[2..]}",
+    ]
+    for s in bad { assert (try check_trace(s)).is_err() }
+}
+
+test "a job's traceparent comes back with the job and its claim" {
+    provide { TestDb } {
+        migrate()?
+        let plain = put(V0, NewJob { queue: "q" })?
+        let made = run(V0, .EnqueueThen { jobs: [NewJob { queue: "q", traceparent: .Some(TRACE) }], then: NewJob { queue: "q", traceparent: .Some(TRACE) }, when: .Completed })?
+        assert made is .EnqueuedThen { jobs, then } && job(jobs[0].id)?.traceparent == .Some(TRACE) && job(then.id)?.traceparent == .Some(TRACE)
+        assert job(plain)?.traceparent is .None
+        for c in take_all(V0, "q", 9)? { assert c.traceparent == (if c.lease.id == plain { .None } else { .Some(TRACE) }) }
+        assert list_jobs(JobFilter {})?[0].traceparent == .Some(TRACE)
+        // One that replaces another brings its own, or none.
+        let keyed = NewJob { queue: "k", unique: .Some(Unique { key: "k" }), replace: true }
+        let id = put(V0, NewJob { traceparent: .Some(TRACE), ..keyed.clone() })?
+        assert job(id)?.traceparent == .Some(TRACE)
+        assert put(V0, keyed)? == id && job(id)?.traceparent is .None
+        // Redacting keeps it: it says nothing about anybody.
+        let _ = run(V0, .Complete { items: [Completion { lease: Lease { id: 2, claim_no: 1 } }] })?
+        let _ = run(V0, .Redact { id: 2 })?
+        assert job(2)?.redacted && job(2)?.traceparent == .Some(TRACE)
+        let rows = digest()?
+        assert is_invalid(run(V0, .Enqueue { jobs: [NewJob { queue: "q" }, NewJob { queue: "q", traceparent: .Some("x") }] })?)
+        assert is_invalid(run(V0, .PutSchedule { schedule: NewSchedule { name: "s", timing: .Every { ms: 5_000 }, job: NewJob { queue: "q", traceparent: .Some(TRACE) } } })?)
+        assert digest()? == rows
+    }
+}

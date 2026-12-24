@@ -28,7 +28,7 @@ priv fn tools_json(scope: systole.core.Scope) -> str {
     let group = r#""group":{"type":"string"}"#
     let filters = "$queue,$group,$name,\"unique_key\":{\"type\":\"string\"},\"state\":{\"type\":\"string\"},\"before\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}"
     let job = "$queue,$group,$name,\"payload\":{},\"priority\":{\"type\":\"integer\"},\"max_attempts\":{\"type\":\"integer\"},"
-    job.push(r#""delay_ms":{"type":"integer"},"run_at":{"type":"integer"},"backoff":{"type":"object"},"unique_key":{"type":"string"},"unique_for_ms":{"type":"integer"},"on_duplicate":{"enum":["keep","replace"]},"on_lost":{"enum":["retry","hold"]},"after":{"type":"object","properties":{"jobs":{"type":"array","items":{"type":"string"}},"when":{"enum":["completed","finished"]}},"required":["jobs"]}"#)
+    job.push(r#""delay_ms":{"type":"integer"},"run_at":{"type":"integer"},"backoff":{"type":"object"},"unique_key":{"type":"string"},"unique_for_ms":{"type":"integer"},"on_duplicate":{"enum":["keep","replace"]},"on_lost":{"enum":["retry","hold"]},"traceparent":{"type":"string"},"after":{"type":"object","properties":{"jobs":{"type":"array","items":{"type":"string"}},"when":{"enum":["completed","finished"]}},"required":["jobs"]}"#)
     tool(mut out,scope,"list_queues","List queue settings including max_active_per_group and job counts.",true,"","")
     tool(mut out,scope,"list_jobs","List jobs newest first, before an optional job id. A group or unique_key filter requires a queue.",true,filters,"")
     tool(mut out,scope,"get_job","Read a job and its untrusted payload and results.",true,id,"\"id\"")

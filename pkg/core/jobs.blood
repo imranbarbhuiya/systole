@@ -200,7 +200,7 @@ priv fn insert_job(mut g: Group, j: NewJob, run_at: i64, schedule: Option<str>, 
     let wake: Option<i64> = if due { .None } else { .Some(run_at) }
     let rank = rank_of(j.priority, run_at)
     let backoff: i64 = if j.backoff.kind is .Fixed { 0 } else { 1 }
-    let row = sql"INSERT INTO jobs(queue, name, group_name, state, rank, wake_at, priority, run_at, attempt, max_attempts, claim_no, worker, backoff, backoff_base_ms, backoff_max_ms, unique_key, unique_for, schedule, parts, part_bytes, created_at, progress, on_lost, after_count, awaited, payload) VALUES(${j.queue}, ${j.name}, ${j.group}, $state, $rank, $wake, ${j.priority}, $run_at, 0, ${j.max_attempts}, 0, '', $backoff, ${j.backoff.base_ms}, ${j.backoff.max_ms}, $key, $unique_for, $schedule, 0, 0, $now, 0, ${on_lost_code(j.on_lost)}, $after_count, $awaited, ${j.payload}) RETURNING id".returning_one<IdRow>()?
+    let row = sql"INSERT INTO jobs(queue, name, group_name, state, rank, wake_at, priority, run_at, attempt, max_attempts, claim_no, worker, backoff, backoff_base_ms, backoff_max_ms, unique_key, unique_for, schedule, parts, part_bytes, created_at, progress, on_lost, after_count, awaited, traceparent, payload) VALUES(${j.queue}, ${j.name}, ${j.group}, $state, $rank, $wake, ${j.priority}, $run_at, 0, ${j.max_attempts}, 0, '', $backoff, ${j.backoff.base_ms}, ${j.backoff.max_ms}, $key, $unique_for, $schedule, 0, 0, $now, 0, ${on_lost_code(j.on_lost)}, $after_count, $awaited, ${j.traceparent}, ${j.payload}) RETURNING id".returning_one<IdRow>()?
     if key is .Some(k) {
         let expires: Option<i64> = match unique_for { .Some(ms) => .Some(later(now, ms)), .None => .None }
         hold_unique(j.queue, k, row.id, expires)?
@@ -232,7 +232,7 @@ priv fn replace_job(mut g: Group, id: i64, j: NewJob, u: Unique, run_at: i64) ->
     let wake: Option<i64> = if due { .None } else { .Some(run_at) }
     let rank = rank_of(j.priority, run_at)
     let backoff: i64 = if j.backoff.kind is .Fixed { 0 } else { 1 }
-    let _ = sql"UPDATE jobs SET name = ${j.name}, group_name = ${j.group}, payload = ${j.payload}, priority = ${j.priority}, run_at = $run_at, state = $state, rank = $rank, wake_at = $wake, max_attempts = ${j.max_attempts}, backoff = $backoff, backoff_base_ms = ${j.backoff.base_ms}, backoff_max_ms = ${j.backoff.max_ms}, on_lost = ${on_lost_code(j.on_lost)}, unique_for = ${u.for_ms} WHERE id = $id".exec()?
+    let _ = sql"UPDATE jobs SET name = ${j.name}, group_name = ${j.group}, payload = ${j.payload}, priority = ${j.priority}, run_at = $run_at, state = $state, rank = $rank, wake_at = $wake, max_attempts = ${j.max_attempts}, backoff = $backoff, backoff_base_ms = ${j.backoff.base_ms}, backoff_max_ms = ${j.backoff.max_ms}, on_lost = ${on_lost_code(j.on_lost)}, unique_for = ${u.for_ms}, traceparent = ${j.traceparent} WHERE id = $id".exec()?
     let expires: Option<i64> = match u.for_ms { .Some(ms) => .Some(later(g.now_ms, ms)), .None => .None }
     hold_unique(j.queue, u.key, id, expires)?
     let lane = open_lane(mut g, j.queue)?
@@ -256,11 +256,12 @@ priv struct ReadyRow {
     priv part_bytes: i64,
     priv on_lost: i64,
     priv after_count: i64,
+    priv traceparent: Option<str>,
     priv payload: str,
 }
 
 /// What a claim reads.
-priv const READY_ROW: str = "id, name, group_name, attempt, max_attempts, claim_no, run_at, created_at, parts, part_bytes, on_lost, after_count, payload"
+priv const READY_ROW: str = "id, name, group_name, attempt, max_attempts, claim_no, run_at, created_at, parts, part_bytes, on_lost, after_count, traceparent, payload"
 
 priv fn claim(mut g: Group, queues: Vec<str>, limit: i64, worker: str, lease_ms: i64) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
     if queues.is_empty() || queues.len() > MAX_CLAIM_QUEUES { fail invalid("a claim must name 1 to 100 queues") }
@@ -345,6 +346,7 @@ priv fn start_job(mut g: Group, lane: u64, queue: str, move r: ReadyRow, worker:
         steps: if r.parts > 0 { find_steps(id)? } else { [] },
         signals: if r.parts > 0 { find_signals(id)? } else { [] },
         after: if r.after_count > 0 { find_after(g.scope, id, r.after_count)? } else { .None },
+        traceparent: r.traceparent,
     }
 }
 

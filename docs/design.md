@@ -83,11 +83,11 @@ Redacting takes a finished job's content away and keeps the rest of the job, so 
 
 `POST /v1/jobs/{id}/redact` does this to one job. A queue does it by itself with `redact_after_ms`, that long after a job finished. With 0 it happens in the transaction that ends the job, so a finished job of that queue is never committed with its content. A client that asks for the result of such a job gets `null`.
 
-What stays is the queue, group, name, unique key, schedule and worker, the times and the ids, so private data doesn't belong in a name, group or key. SQLite doesn't overwrite what it deletes: [backups](backups.md#what-stays-after-deleting) says where it can still be found.
+What stays is the queue, group, name, unique key, schedule, `traceparent` and worker, the times and the ids, so private data doesn't belong in a name, group or key. SQLite doesn't overwrite what it deletes: [backups](backups.md#what-stays-after-deleting) says where it can still be found.
 
 ### Unique keys
 
-A `unique_key` belongs to one job of its queue at a time. When another comes with the same key, `on_duplicate` decides: `keep` (the default) leaves the first as it is, and `replace` gives it the new group, name, payload, priority, start time, `max_attempts`, backoff, `on_lost` and window, counted from now. The id and `created_at` stay. Only a ready or scheduled job that no worker has ever had is replaced. In every other case, also when the new job has `after`, the first is kept. `replaced` in the answer says which it was.
+A `unique_key` belongs to one job of its queue at a time. When another comes with the same key, `on_duplicate` decides: `keep` (the default) leaves the first as it is, and `replace` gives it the new group, name, payload, priority, start time, `max_attempts`, backoff, `on_lost`, `traceparent` and window, counted from now. The id and `created_at` stay. Only a ready or scheduled job that no worker has ever had is replaced. In every other case, also when the new job has `after`, the first is kept. `replaced` in the answer says which it was.
 
 `GET /v1/jobs?queue=..&unique_key=..` gives the job that has the key now, which can be a finished one inside its window. `/v1/jobs/cancel` and `/v1/jobs/run` take the queue and the key in the body, because a key may contain any character.
 
@@ -220,7 +220,8 @@ Enqueue body:
   "priority": 0, "delay_ms": 0, "max_attempts": 5,
   "backoff": {"kind": "exponential", "base_ms": 1000, "max_ms": 3600000},
   "unique_key": "welcome:42", "unique_for_ms": 86400000, "on_duplicate": "keep",
-  "on_lost": "retry", "after": {"jobs": ["12", "13"], "when": "completed"}
+  "on_lost": "retry", "after": {"jobs": ["12", "13"], "when": "completed"},
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 }
 ```
 
@@ -250,11 +251,11 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 
 | Answer | Shape |
 |---|---|
-| Job | `{"id","queue","group","name","state","priority","run_at","attempt","max_attempts","worker","lease_until","backoff":{"kind","base_ms","max_ms"},"on_lost","unique_key","schedule","created_at","started_at","finished_at","progress","redacted","error","result","payload"}` |
+| Job | `{"id","queue","group","name","state","priority","run_at","attempt","max_attempts","worker","lease_until","backoff":{"kind","base_ms","max_ms"},"on_lost","unique_key","schedule","created_at","started_at","finished_at","progress","traceparent","redacted","error","result","payload"}` |
 | One job | The job, plus `"attempts":[{"attempt","worker","started_at","ended_at","error"}]`, `"steps":[{"key","result"}]`, `"signals":[{"name","payload"}]`, `"after":[{"id","state","waiting"}]` or `null` |
 | Job list | `{"jobs":[..]}`, without `payload` and `result`, and with `error` cut to 1,000 characters |
 | Enqueue | `{"id","duplicate","replaced"}`, batch `{"jobs":[{"id","duplicate","replaced"}]}`, with `"then":{"id","duplicate","replaced"}` if it was asked for |
-| Claim | `{"jobs":[{"id","lease","queue","group","name","payload","attempt","max_attempts","lease_until","on_lost","steps","signals","after"}]}` |
+| Claim | `{"jobs":[{"id","lease","queue","group","name","payload","attempt","max_attempts","lease_until","on_lost","traceparent","steps","signals","after"}]}` |
 | Batch complete | `{"results":[{"ok":true} or {"error":{"code","message"}}]}`, in order |
 | Step | `{"result"}` |
 | Heartbeat | `{"lease_until","cancelled"}` |
@@ -309,6 +310,10 @@ The server checks each request twice. At the head it asks memory whether the tok
 
 Without `SYSTOLE_TOKEN` the server lets every local caller in, so a token would only seem to limit one. `/v1/tokens` is a `conflict` then, and tokens made earlier are ignored.
 
+## Tracing
+
+A job can carry the `traceparent` of the span that added it. The server checks it against W3C's Trace Context, keeps it and hands it on unchanged: in a claim, with the job, and as a header of a push delivery. It makes no spans of its own, that is for the clients. `invalid` is anything that isn't lowercase hex in the right places, version `ff`, an id of only zeros, and more than 200 bytes from a later version. A batch, `then` and a job that replaces another each bring their own. A schedule has none, since nothing that lasts added its jobs. A redacted job keeps it.
+
 ## Workflows
 
 A workflow is an ordinary job whose handler saves steps. On resume, `ctx.step(key, fn)` returns the saved result and does not run `fn` again. `ctx.sleep` and `ctx.waitForSignal` park the job, which holds no worker while it waits. A crash between a step's side effect and its save repeats that step, and the docs say so.
@@ -324,7 +329,7 @@ A client that wakes early calls `wait` again for the time left. This needs three
 
 ## Schedules
 
-Five-field cron and the `@daily` style presets, through Blood's `schedule` and `time` packages, in any IANA time zone (default `UTC`). A local time that a clock change skips fires at the change. One that happens twice fires the first time only. `every_ms` is at least 1,000 and counts from the previous due time, so it doesn't drift. Saving a schedule again with the same timing keeps its next run. A schedule accepts every field of a job in its template except `after`, and returns `group` when set. A scheduled job may have `delay_ms` but not `run_at`.
+Five-field cron and the `@daily` style presets, through Blood's `schedule` and `time` packages, in any IANA time zone (default `UTC`). A local time that a clock change skips fires at the change. One that happens twice fires the first time only. `every_ms` is at least 1,000 and counts from the previous due time, so it doesn't drift. Saving a schedule again with the same timing keeps its next run. A schedule accepts every field of a job in its template except `after` and `traceparent`, and returns `group` when set. A scheduled job may have `delay_ms` but not `run_at`.
 
 ## Push queues
 
@@ -338,7 +343,7 @@ With `on_lost: "hold"`, a delivery that may have reached the endpoint is held in
 
  Once database work drains, shutdown waits at most one second for cancelled network calls, webhooks and alerts, and as long for a backup that is still being checked, before checkpointing and exiting.
 
-Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp`, and `webhook-signature: v1,<base64 HMAC-SHA256 of "id.timestamp.body">`. The secret is `whsec_` plus base64. The body is `{"id","queue","name","attempt","payload"}`.
+Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp`, and `webhook-signature: v1,<base64 HMAC-SHA256 of "id.timestamp.body">`. A job's `traceparent` goes along as a header, outside of the signature. The secret is `whsec_` plus base64. The body is `{"id","queue","name","attempt","payload"}`.
 
 `http` URLs only, until Blood's TLS is audited. `https` needs `--allow-unaudited-tls`; without it, saving such a URL is `invalid`, and at startup the server names the queues that already have one and get no deliveries. [Webhooks](webhooks.md) shows how to reach `https` receivers through a local proxy instead. Redirects are not followed. Private and loopback addresses are allowed, since the operator who holds the token sets the URL; link-local ones (cloud metadata) are refused after the name is resolved, including IPv4-compatible, IPv4-mapped and well-known NAT64 representations. IPv6 literals are invalid in push URLs until the client can dial them.
 

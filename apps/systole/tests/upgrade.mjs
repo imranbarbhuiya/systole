@@ -44,7 +44,7 @@ try {
   const settings = await get("queues/upgrade"), schedules = await get("schedules");
   await server.stop();
   server = await start(dir);
-  assert.deepEqual(await details(), before.map(job => ({ ...job, group: null, on_lost: "retry", after: null, redacted: false })));
+  assert.deepEqual(await details(), before.map(job => ({ ...job, group: null, on_lost: "retry", after: null, redacted: false, traceparent: null })));
   assert.deepEqual(await get("queues/upgrade"), { ...settings, counts: { ...settings.counts, held: 0, blocked: 0 }, max_active_per_group: 0, keep_done_ms: null, keep_failed_ms: null, redact_after_ms: null, oldest_ready_at: Math.max(before[5].created_at, before[5].run_at) });
   assert.deepEqual((await get("schedules")).schedules, schedules.schedules.map(x => ({ ...x, job: { ...x.job, on_lost: "retry" } })));
   assert.equal((await exchange(server, "POST", "/v1/jobs", { queue: "a\\b" })).status, 201);

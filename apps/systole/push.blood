@@ -16,13 +16,15 @@ priv fn push_request(push: systole.core.Push, j: systole.core.Claimed, now: i64)
     let remaining = (j.lease_until.checked_sub(now) ?? 0).saturating_sub(LEASE_MARGIN_MS)
     if remaining <= 0 { fail bad("live lease") }
     let ms = std.num.min(remaining,PUSH_LEASE_MS).to_u64()
-    http.ClientRequest.post(push.url)
+    let req = http.ClientRequest.post(push.url)
         .with_json_body(body)
         .with_header("webhook-id", id)?
         .with_header("webhook-timestamp", "$timestamp")?
         .with_header("webhook-signature", sig)?
         .with_timeout(.{ connect_ms: std.num.min(ms,CONNECT_MS), headers_ms: ms, total_ms: ms, idle_ms: ms })
         .with_max_response_bytes(BODY_LIMIT)
+    let .Some(trace) = j.traceparent else { return move req }
+    (move req).with_header("traceparent",trace)?
 }
 
 priv fn push_result(lease: systole.core.Lease, res: http.ClientResponse) -> systole.core.Op {

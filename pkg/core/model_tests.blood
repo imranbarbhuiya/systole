@@ -335,7 +335,7 @@ priv fn m_insert(mut m: Model, j: NewJob, schedule: Option<str>, now: i64) -> En
     }
     let row = Job {
         id, queue: j.queue.clone(), group: j.group.clone(), name: j.name.clone(), state: if m_waits(links) { .Blocked } else if run_at > now { .Scheduled } else { .Ready }, priority: j.priority, run_at, attempt: 0, max_attempts: j.max_attempts,
-        claim_no: 0, lease_until: 0, worker: "", backoff: j.backoff, on_lost: j.on_lost, unique_key: key.clone(), schedule: schedule.clone(), created_at: now, started_at: .None,
+        traceparent: j.traceparent.clone(), claim_no: 0, lease_until: 0, worker: "", backoff: j.backoff, on_lost: j.on_lost, unique_key: key.clone(), schedule: schedule.clone(), created_at: now, started_at: .None,
         finished_at: .None, progress: 0, error: .None, result: .None, payload: j.payload.clone(),
     }
     m.jobs.push(MJob { d: JobDetail { job: row, attempts: [], steps: [], signals: [] }, until: 0, had_worker: false, wait_for: .None, key_for, links })
@@ -349,7 +349,7 @@ priv fn m_replace(mut m: Model, id: i64, j: NewJob, u: Unique, now: i64) -> bool
     let run_at = match j.start { .Now => now, .After { delay_ms } => now + delay_ms, .At { unix_ms } => unix_ms }
     m.jobs[i].d.job = Job {
         group: j.group.clone(), name: j.name.clone(), payload: j.payload.clone(), priority: j.priority, run_at, state: if run_at > now { .Scheduled } else { .Ready },
-        max_attempts: j.max_attempts, backoff: j.backoff, on_lost: j.on_lost, ..old
+        max_attempts: j.max_attempts, backoff: j.backoff, on_lost: j.on_lost, traceparent: j.traceparent.clone(), ..old
     }
     m.jobs[i].key_for = u.for_ms
     let expires: Option<i64> = match u.for_ms { .Some(ms) => .Some(now + ms), .None => .None }
@@ -400,7 +400,7 @@ priv fn m_claim(mut m: Model, queues: Vec<str>, limit: i64, worker: str, lease_m
             let d = m.jobs[i].d.clone()
             out.push(Claimed {
                 lease: Lease { id: d.job.id, claim_no: d.job.claim_no }, queue: q.clone(), group: d.job.group.clone(), name: d.job.name.clone(), payload: d.job.payload.clone(),
-                attempt: d.job.attempt, max_attempts: d.job.max_attempts, lease_until: now + lease_ms, on_lost: d.job.on_lost, steps: d.steps.clone(), signals: d.signals.clone(), after: m_after(m, i),
+                attempt: d.job.attempt, max_attempts: d.job.max_attempts, lease_until: now + lease_ms, on_lost: d.job.on_lost, traceparent: d.job.traceparent.clone(), steps: d.steps.clone(), signals: d.signals.clone(), after: m_after(m, i),
             })
         }
     }
@@ -792,7 +792,7 @@ priv fn pick_job(mut d: Dice, now: i64) -> NewJob {
     let replace = unique is .Some(_) && roll(mut d, 2) == 0
     NewJob {
         queue: pick_queue(mut d), group: match roll(mut d, 3) { 0 => .None, 1 => .Some("A"), _ => .Some("B") }, name: "n", payload: "[${roll(mut d, 100)}]", priority: roll(mut d, 3).to_i64() - 1, start,
-        max_attempts: 1 + roll(mut d, 4).to_i64(), backoff: Backoff { kind, base_ms: 100, max_ms: 350 }, unique, replace, on_lost: if roll(mut d, 3) == 0 { .Hold } else { .Retry },
+        max_attempts: 1 + roll(mut d, 4).to_i64(), backoff: Backoff { kind, base_ms: 100, max_ms: 350 }, unique, replace, traceparent: if roll(mut d, 2) == 0 { .Some(TRACE) } else { .None }, on_lost: if roll(mut d, 3) == 0 { .Hold } else { .Retry },
     }
 }
 
@@ -854,7 +854,7 @@ priv fn pick_op(mut d: Dice, m: Model, now: i64) -> Op {
         23 => .Retry { id: pick_id(mut d, m) },
         26 | 27 => {
             let start: Start = if roll(mut d, 3) == 0 { .After { delay_ms: 1 + roll(mut d, 2_000).to_i64() } } else { .Now }
-            let job = NewJob { start, ..pick_job(mut d, now) }
+            let job = NewJob { start, traceparent: .None, ..pick_job(mut d, now) }
             .PutSchedule { schedule: NewSchedule { name: pick_signal(mut d), timing: .Every { ms: 1_000 * (1 + roll(mut d, 3).to_i64()) }, job, paused: roll(mut d, 4) == 0 } }
         },
         28 => .RunSchedule { name: pick_signal(mut d) },

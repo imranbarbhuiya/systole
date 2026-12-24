@@ -278,7 +278,10 @@ export function readSchedule(schedule: Fields): Schedule {
 /** One entry of a batch complete: `null` is success. */
 export function readCompletion(item: Fields): { code: ApiErrorCode; message: string } | null {
   const error = item.objectOrNull("error");
-  if (error === null) return null;
+  if (error === null) {
+    if (item.json("ok") !== true) throw bad("ok");
+    return null;
+  }
   const code = error.string("code");
   if (!isApiErrorCode(code)) throw bad("code");
   return { code, message: error.string("message") };

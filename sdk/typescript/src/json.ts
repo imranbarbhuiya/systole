@@ -49,7 +49,7 @@ export function byteLength(text: string): number {
  */
 export function checkName(kind: string, value: string, maxBytes = 200): string {
   const bytes = byteLength(value);
-  if (bytes < 1 || bytes > maxBytes || /[\u0000-\u001f\u007f]/.test(value) || value === "." || value === "..") {
+  if (bytes < 1 || bytes > maxBytes || /[\u0000-\u001f\u007f-\u009f]/.test(value) || value === "." || value === "..") {
     throw new TypeError(`${kind} must be 1 to ${maxBytes} bytes without control characters: ${JSON.stringify(value.slice(0, 80))}`);
   }
   return value;

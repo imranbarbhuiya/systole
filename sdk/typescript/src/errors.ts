@@ -36,16 +36,19 @@ export class SystoleError extends Error {
   readonly code: ErrorCode;
   /** The HTTP status, when there was an answer. */
   readonly status: number | undefined;
+  readonly #answerLost: boolean;
 
-  constructor(code: ErrorCode, message: string, options: { status?: number; cause?: unknown } = {}) {
+  /** `answerLost`: an earlier try of the same request got no answer, so this refusal may be about what that one did. */
+  constructor(code: ErrorCode, message: string, options: { status?: number | undefined; cause?: unknown; answerLost?: boolean } = {}) {
     super(message, "cause" in options ? { cause: options.cause } : {});
     this.code = code;
     this.status = options.status;
+    this.#answerLost = options.answerLost ?? false;
   }
 
   /** Whether the write may have happened even though this call failed. */
   get outcomeUnknown(): boolean {
-    return this.code === "network" || this.code === "commit_unknown" || (this.code === "unexpected_response" && (this.status ?? 500) >= 500);
+    return this.#answerLost || this.code === "network" || this.code === "commit_unknown" || (this.code === "unexpected_response" && (this.status ?? 500) >= 500);
   }
 }
 

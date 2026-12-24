@@ -81,16 +81,18 @@ Medians of five runs on one GitHub Linux machine, with 16 clients or workers:
 
 | | Enqueue/s | Complete/s | Pickup p50 | Server memory, peak | Download | Confirmed jobs lost after `kill -9` |
 |---|---:|---:|---:|---:|---:|---:|
-| **Systole 0.1.0** | 5,337 | 4,990 | 1.7 ms | 87 MiB | 4.1 MiB | 0 |
-| BullMQ, Redis flushing every write | 11,842 | 6,114 | 1.2 ms | 135 MiB | 56 MiB | 0 |
-| BullMQ, Redis defaults | 22,141 | 12,773 | 0.6 ms | 92 MiB | 56 MiB | all |
-| Faktory | 22,960 | 7,170 | 0.4 ms | 59 MiB | 13 MiB | all |
-| beanstalkd, flushing every write | 8,111 | 7,010 | 0.4 ms | 83 MiB | 0.1 MiB | 0 |
-| River | 4,035 | 6,058 | 1.5 ms | 719 MiB | 162 MiB | 0 |
-| Graphile Worker | 3,132 | 3,904 | 1.4 ms | 334 MiB | 162 MiB | 0 |
-| pg-boss | 1,554 | 3,916 | 3.2 ms | 467 MiB | 162 MiB | 0 |
+| Systole 0.2.0 | 7,907 | 3,532 | 2.7 ms | 94 MiB | 4.1 MiB | 0 |
+| BullMQ, Redis flushing every write | 10,304 † | 7,163 † | 1.6 ms | 136 MiB | 56 MiB | 0 |
+| BullMQ, Redis defaults | 22,501 | **13,494** | 0.7 ms | 93 MiB | 56 MiB | all |
+| Faktory | **26,754** | 8,480 | **0.5 ms** | **60 MiB** | 13 MiB | all |
+| beanstalkd, flushing every write | 5,511 | 4,794 | 0.6 ms † | 83 MiB † | **0.1 MiB** | 0 |
+| River | 5,424 | 5,452 | 1.9 ms | 719 MiB | 162 MiB | 0 |
+| Graphile Worker | 2,431 | 3,629 | 1.9 ms | 335 MiB | 162 MiB | 0 |
+| pg-boss | 1,903 | 3,593 | 3.6 ms | 468 MiB | 162 MiB | 0 |
 
-"All" means about 1,100 jobs in each run, added seconds before the kill: those setups save to disk only now and then. Memory and download are the server with its store, so Postgres or Redis for most. With a single worker, Systole completes 444 jobs/s, the slowest here. [Every number, with ranges](bench/results/v0.1.0.md), and [how to run it yourself](bench/README.md).
+**Bold** is the best. If that one lost jobs, † is the best that lost none.
+
+"All" means about 1,100 jobs in each run, added seconds before the kill: those setups save to disk only now and then. Memory and download are the server with its store, so Postgres or Redis for most. Systole completes jobs slowest here with 1 or 16 workers (354/s with one). With 64 it reaches 7,253/s, ahead of beanstalkd and Graphile Worker. [Every number, with ranges](bench/results/v0.2.0.md), and [how to run it yourself](bench/README.md).
 
 **Pick something else if** you need several servers for failover (Systole is one process on one machine), jobs that commit together with your Postgres data (River, Graphile Worker or pg-boss), or years of production use (Sidekiq, BullMQ, Celery).
 

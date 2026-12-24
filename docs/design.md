@@ -261,4 +261,4 @@ The token comes only from `SYSTOLE_TOKEN`, never a flag, because process lists s
 - `kill -9` of the real server under load: every `201` is still there.
 - Two workers, one job: only one current lease.
 - Run `node apps/systole/tests/upgrade.mjs ./systole /path/to/v0.1.0/systole` with the released binary. All seven job states, a lease and a schedule must survive, and the old server must refuse the upgraded file.
-- Run `node apps/systole/tests/groups-load.mjs ./systole 100000` to compare claims, cap changes and group lookups with and without a full group's backlog.
+- Run `node apps/systole/tests/groups-load.mjs ./systole 100000` to compare claims, completions, cap changes and group lookups with and without a full group's backlog, then with another 8,000 active groups each holding back a job.

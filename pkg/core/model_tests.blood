@@ -196,7 +196,7 @@ priv fn m_after(m: Model, i: u64) -> Option<Vec<Awaited>> {
     for l in m.jobs[i].links {
         let state = l.state
         if state is .None && m_find(m, l.on) is .Some(p) { state = .Some(m.jobs[p].d.job.state) }
-        out.push(Awaited { id: l.on, state })
+        out.push(Awaited { id: l.on, state, waiting: l.open })
     }
     out.sort_by_key { a => a.id }
     .Some(out)

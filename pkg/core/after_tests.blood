@@ -27,7 +27,7 @@ test "a job waits until every job it names has completed" {
         let _ = run(A0, .Enqueue { jobs: [NewJob { queue: "q" }, NewJob { queue: "q" }] })?
         let made = run_noting(A0, .Enqueue { jobs: [waits_for([2, 1, 2])] })?
         assert made.1 == Changes { jobs: [Event { id: 3, queue: "w", state: .Blocked }], ready: [] }
-        assert detail(3)?.after == .Some([Awaited { id: 1, state: .Some(.Ready) }, Awaited { id: 2, state: .Some(.Ready) }])
+        assert detail(3)?.after == .Some([Awaited { id: 1, state: .Some(.Ready), waiting: true }, Awaited { id: 2, state: .Some(.Ready), waiting: true }])
         assert detail(1)?.after is .None
         assert find_queue("w")? is .Some(q) && q.counts == Counts { blocked: 1 }
         assert [j.id for j in list_jobs(JobFilter { state: .Some(.Blocked) })?] == [3]
@@ -82,7 +82,7 @@ test "an outcome counts when it happens, whatever a person does to the job later
         let _ = put(A0, waits_for([1, 2]))?
         let _ = end_as(1, .Completed)?
         let _ = run(A0, .Retry { id: 1 })?
-        assert detail(3)?.after == .Some([Awaited { id: 1, state: .Some(.Completed) }, Awaited { id: 2, state: .Some(.Ready) }])
+        assert detail(3)?.after == .Some([Awaited { id: 1, state: .Some(.Completed) }, Awaited { id: 2, state: .Some(.Ready), waiting: true }])
         // This one came after the retry, so it waits for the second run.
         let _ = put(A0, waits_for([1]))?
         let _ = run(A0, .Cancel { id: 1 })?
@@ -230,6 +230,11 @@ test "at most 1,000 jobs wait for the same one" {
         let ids = [i.to_i64() + 3 for i in 0..500]
         assert is_invalid(run(A0, .Enqueue { jobs: [waits_for(ids) for _i in 0..21] })?)
         assert run(A0, .Enqueue { jobs: [waits_for(ids) for _i in 0..20] })? is .Enqueued(_)
+        // A job after a batch counts too, when the batch finds a full one by its key.
+        let keyed = NewJob { queue: "q", unique: .Some(Unique { key: "k" }) }
+        let full = put(A0, keyed)?
+        let _ = run(A0, .Enqueue { jobs: [waits_for([full]) for _i in 0..1_000] })?
+        assert is_conflict(run(A0, .EnqueueThen { jobs: [keyed.clone()], then: NewJob { queue: "w" }, when: .Completed })?)
     }
 }
 
@@ -243,6 +248,11 @@ test "a thousand wake-ups are spread over transactions, and a crash between them
         let _ = g.apply(.Complete { items: [Completion { lease }] })?
         assert g.is_behind()
         assert Group.finish(move g)?.jobs.len() == 513
+        // A tick with more to tell asks for the next one at once.
+        let full = Group.new(A0)
+        full.links_left = 0
+        assert full.tick(.{})?
+        let _ = Group.finish(move full)?
         assert find_queue("w")? is .Some(q) && q.counts == Counts { ready: 512, blocked: 488 }
         // Nothing but the file remembers the rest. The job may even be deleted, or run again and
         // get new ones that wait.
@@ -255,6 +265,39 @@ test "a thousand wake-ups are spread over transactions, and a crash between them
         assert find_queue("w")? is .Some(q) && q.counts == Counts { ready: 1_000, blocked: 1 }
         assert job(later)?.state is .Blocked && open_links()? == 1
         assert sql"SELECT count(*) FROM endings".scalar<i64>()? == 0
+    }
+}
+
+test "an ending from before a retry doesn't count for a job that waits again" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(A0, NewJob { queue: "q" })?
+        let again = put(A0, waits_for([id]))?
+        let _ = run(A0, .Cancel { id: again })?
+        let _ = run(A0, .Enqueue { jobs: [waits_for([id]) for _i in 0..1_000] })?
+        // 488 are still to be told when both are retried.
+        let _ = end_as(id, .Completed)?
+        assert open_links()? == 488
+        let _ = run(A0, .Retry { id })?
+        assert run(A0, .Retry { id: again })? == Reply.Moved { state: .Blocked }
+        let _ = tick(A0 + 1)?
+        assert job(again)?.state is .Blocked && open_links()? == 1
+        assert detail(again)?.after == .Some([Awaited { id, state: .Some(.Ready), waiting: true }])
+        let _ = end_as(id, .Completed)?
+        assert job(again)?.state is .Ready
+    }
+}
+
+test "endings are told in the order they happened" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(A0, NewJob { queue: "q" })?
+        let _ = run(A0, .Enqueue { jobs: [waits_for([id], .Finished) for _i in 0..1_000] })?
+        let _ = end_as(id, .Cancelled)?
+        let _ = run(A0, .Retry { id })?
+        let _ = end_as(id, .Completed)?
+        assert open_links()? == 0
+        assert sql"SELECT count(*) FROM links WHERE state = 5".scalar<i64>()? == 1_000
     }
 }
 

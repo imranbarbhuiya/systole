@@ -586,7 +586,7 @@ priv fn retry_job(mut g: Group, id: i64) -> Reply needs { sql.Db } fails { sql.E
     let (parts, bytes) = if h.state == COMPLETED { (0i64, 0i64) } else { (h.parts, h.part_bytes) }
     let _ = sql"UPDATE jobs SET parts = $parts, part_bytes = $bytes, progress = 0, error = NULL, result = NULL WHERE id = $id".exec()?
     // It ended before the jobs it waits for did.
-    if relink(unsettled)? { return .Moved { state: release_job(mut g, h, g.now_ms, 0, true)? } }
+    if relink(id, unsettled)? { return .Moved { state: release_job(mut g, h, g.now_ms, 0, true)? } }
     .Moved { state: release_job(mut g, h, g.now_ms, 0)? }
 }
 

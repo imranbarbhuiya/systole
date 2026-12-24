@@ -89,7 +89,7 @@ A job with `after` is `blocked` until the jobs it names are done. With `when: "f
 - An outcome counts when it happens. A job that completed and is then retried still counts as completed for those that waited for it. One that has already ended when the new job comes counts at once.
 - `then` in a batch adds one more job in the same transaction, which waits for every job of the batch, or for the existing job in place of a duplicate. If the key of `then` is taken, nothing is linked. If a duplicate's job has been deleted while the window of its key goes on, `then` is a `conflict`.
 - A blocked job uses no slot. It can be cancelled and signalled, but not run, retried, settled or replaced. A blocked job that was cancelled or failed waits again after a retry for those jobs it never saw the end of, if they still exist.
-- `after` in a claim or in `GET /v1/jobs/{id}` gives each job's outcome once it counted, before that its state now, and `null` if it was deleted.
+- `after` in a claim or in `GET /v1/jobs/{id}` gives each job's outcome once it counted, before that its state now, and `null` if it was deleted. `waiting` says whether that job still holds this one up.
 - `after` can't go with `delay_ms` or `run_at`, nor in a schedule.
 
 A transaction settles at most 512 of these waits. An ending is written down before anyone hears of it, in the transaction that ended the job. What is left over goes on in the next transactions, oldest ending first, before anything else a tick does, so a crash loses none.
@@ -133,7 +133,7 @@ Migration 3 adds these tables, `on_lost`, and counters for held and blocked jobs
 
 - `links` has a row for each job that another one names in `after`: `open` until it counts, then `state` says how it ended. `links_job(job_id, open)` tells whether a job still waits, `links_on(on_id, open, finished)` finds who waits for a job. `queue` is the queue of the other job, so that [a token](#tokens-for-apps) which may not see it can be told apart even after that job was deleted (migration 4). They go with the waiting job.
 - `waiters` counts the open links to a job, for the limit.
-- `endings` is the list of what still has to be told. Each has the highest link id of its time, so a job that ends, is retried and is then waited for again doesn't release the later ones. It is empty except between the transactions of a long wake-up.
+- `endings` is the list of what still has to be told. Each has the highest link id of its time, so a job that ends, is retried and is then waited for again doesn't release the later ones. A job that waits again after its own retry gets new links for the same reason. It is empty except between the transactions of a long wake-up.
 
 The `queues` counters change in the same transaction as the job, so stats are always exact and never scan `jobs`. `attempts` records failed and held attempts only, by claim number, since a retried job counts its attempts from 1 again. An index or column that measurements show is wrong gets changed here first.
 
@@ -226,7 +226,7 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 | Answer | Shape |
 |---|---|
 | Job | `{"id","queue","group","name","state","priority","run_at","attempt","max_attempts","worker","lease_until","backoff":{"kind","base_ms","max_ms"},"on_lost","unique_key","schedule","created_at","started_at","finished_at","progress","error","result","payload"}` |
-| One job | The job, plus `"attempts":[{"attempt","worker","started_at","ended_at","error"}]`, `"steps":[{"key","result"}]`, `"signals":[{"name","payload"}]`, `"after":[{"id","state"}]` or `null` |
+| One job | The job, plus `"attempts":[{"attempt","worker","started_at","ended_at","error"}]`, `"steps":[{"key","result"}]`, `"signals":[{"name","payload"}]`, `"after":[{"id","state","waiting"}]` or `null` |
 | Job list | `{"jobs":[..]}`, without `payload` and `result`, and with `error` cut to 1,000 characters |
 | Enqueue | `{"id","duplicate","replaced"}`, batch `{"jobs":[{"id","duplicate","replaced"}]}`, with `"then":{"id","duplicate","replaced"}` if it was asked for |
 | Claim | `{"jobs":[{"id","lease","queue","group","name","payload","attempt","max_attempts","lease_until","steps","signals","after"}]}` |

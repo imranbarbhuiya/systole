@@ -238,7 +238,7 @@ priv fn unsettled_links(job: i64) -> Vec<(OldLink, Target)> needs { sql.Db } fai
 priv fn when_of(l: OldLink) -> When { if l.finished { .Finished } else { .Completed } }
 
 /// Waits again for the jobs that still haven't ended. Returns whether there are any.
-priv fn relink(links: Vec<(OldLink, Target)>) -> bool needs { sql.Db } fails { sql.Error } {
+priv fn relink(job: i64, links: Vec<(OldLink, Target)>) -> bool needs { sql.Db } fails { sql.Error } {
     let waits = false
     for pair in links {
         let l = pair.0
@@ -246,7 +246,9 @@ priv fn relink(links: Vec<(OldLink, Target)>) -> bool needs { sql.Db } fails { s
         if counts_as_ended(t.state, when_of(l)) {
             let _ = sql"UPDATE links SET state = ${t.state} WHERE id = ${l.id}".exec()?
         } else {
-            let _ = sql"UPDATE links SET open = 1 WHERE id = ${l.id}".exec()?
+            // A new id: an ending from before the retry may still have to be told, and must not count.
+            let _ = sql"DELETE FROM links WHERE id = ${l.id}".exec()?
+            let _ = sql"INSERT INTO links(job_id, on_id, finished, open, queue) VALUES($job, ${l.on_id}, ${l.finished}, 1, ${t.queue})".exec()?
             add_waiter(l.on_id, t.awaited)?
             waits = true
         }
@@ -260,10 +262,11 @@ priv struct AwaitedRow {
     priv state: Option<i64>,
     /// `.None` for a deleted job from before this was kept.
     priv queue: Option<str>,
+    priv open: bool,
 }
 
 priv fn after_of(id: i64) -> sql.Query {
-    sql"SELECT links.on_id AS id, coalesce(links.state, jobs.state) AS state, coalesce(links.queue, jobs.queue) AS queue FROM links LEFT JOIN jobs ON jobs.id = links.on_id WHERE links.job_id = $id ORDER BY links.on_id"
+    sql"SELECT links.on_id AS id, coalesce(links.state, jobs.state) AS state, coalesce(links.queue, jobs.queue) AS queue, links.open AS open FROM links LEFT JOIN jobs ON jobs.id = links.on_id WHERE links.job_id = $id ORDER BY links.on_id"
 }
 
 priv fn find_after(s: Scope, id: i64, count: i64) -> Option<Vec<Awaited>> needs { sql.Db } fails { sql.Error } {
@@ -278,7 +281,7 @@ priv fn awaited_of(scope: Scope, rows: Vec<AwaitedRow>, count: i64) -> Option<Ve
     for r in rows {
         let state: Option<State> = match r.state { .Some(s) => .Some(state_of(s)?), .None => .None }
         if scope is .Only { .. } && !(r.queue is .Some(q) && scope.covers(q)) { continue }
-        out.push(Awaited { id: r.id, state })
+        out.push(Awaited { id: r.id, state, waiting: r.open })
     }
     if out.is_empty() { .None } else { .Some(out) }
 }

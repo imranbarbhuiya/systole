@@ -219,7 +219,7 @@ test "what a job waited for is shown without the jobs of other queues" {
         let both = put(R, NewJob { queue: "a", after: .Some(After { jobs: [theirs, mine], when: .Finished }) })?
         let hidden = put(R, NewJob { queue: "a", after: .Some(After { jobs: [theirs], when: .Finished }) })?
         let scope: Scope = .Only { rights: token([.Work, .Read]).rights }
-        assert find_job(both, scope)? is .Some(d) && d.after == .Some([Awaited { id: mine, state: .Some(.Ready) }])
+        assert find_job(both, scope)? is .Some(d) && d.after == .Some([Awaited { id: mine, state: .Some(.Ready), waiting: true }])
         assert find_job(hidden, scope)? is .Some(h) && h.after is .None
         assert detail(hidden)?.after is .Some(_)
         for id in [theirs, mine] { let _ = run(R, .Cancel { id })? }
@@ -230,6 +230,18 @@ test "what a job waited for is shown without the jobs of other queues" {
         assert find_job(both, scope)? is .Some(d2) && d2.after == .Some([Awaited { id: mine, state: .Some(.Cancelled) }])
         let .Claimed { jobs } = ask(later, .Claim { queues: ["a"], limit: 9, worker: "w", lease_ms: 5_000 })? else { fail sql.Error.Usage }
         assert [c.after.clone() for c in jobs] == [.Some([Awaited { id: mine, state: .Some(.Cancelled) }]), .None]
+    }
+}
+
+test "a job that waits again after a retry still knows the queues it waits for" {
+    provide { TestDb } {
+        migrate()?
+        let mine = put(R, NewJob { queue: "a-1" })?
+        let again = put(R, NewJob { queue: "a", after: .Some(After { jobs: [mine], when: .Finished }) })?
+        for op in [Op.Cancel { id: again }, .Retry { id: again }, .Cancel { id: mine }] { let _ = run(R, op.clone())? }
+        let _ = tick(R + 86_400_000)?
+        assert find_job(mine)? is .None
+        assert find_job(again, .Only { rights: token([.Read]).rights })? is .Some(d) && d.after == .Some([Awaited { id: mine, state: .Some(.Cancelled) }])
     }
 }
 

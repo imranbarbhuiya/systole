@@ -69,6 +69,29 @@ test "a refusal leaves the other request committed and each gets its own answer"
     }
 }
 
+test "wake-ups that one commit leaves over make the next one due at once" {
+    provide { std.sys.Host, sql.sqlite.Memory, SystemZones, IgnoreHints } {
+        durable()?
+        systole.core.migrate()?
+        let door = open_door("main")?
+        defer close_door(move door)
+        let counts = std.sync.Mutex.new(stats()?)
+        defer { let _ = counts.into_inner() }
+        let wake = std.sync.Channel.new<bool>(1)
+        defer wake.release()
+        let ch = std.sync.Channel.new<Request>(1)
+        defer { ch.close_drain { move x => reject(move x) } }
+        let a = std.sync.Channel.new<systole.core.Reply>(1)
+        defer a.release()
+        let after = systole.core.After { jobs: [1], when: .Finished }
+        let jobs = [systole.core.NewJob { queue: "w", after: .Some(after.clone()) } for _i in 0..1_000]
+        let _ = commit_group(counts, wake, ch, door, enqueue_for_test(a), 123)?
+        let _ = commit_group(counts, wake, ch, door, Request { by: .Main, op: .Enqueue(move jobs), answer: .Waiter(a.sink()) }, 123)?
+        assert commit_group(counts, wake, ch, door, pending(1, a), 123)? == .Some(123)
+        assert tick(counts, wake, 124, .{})? > 124
+    }
+}
+
 test "a failed commit withholds every reply and closes admission" {
     provide { std.sys.Host, sql.sqlite.Memory, SystemZones, IgnoreHints } {
         durable()?

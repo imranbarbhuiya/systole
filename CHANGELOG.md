@@ -2,7 +2,7 @@
 
 ## 0.3.0 (not released)
 
-**Before you upgrade:** stop the server and copy the database with the files beside it (`systole.db*`). The first start of 0.3.0 changes the database, and older versions can't open it afterwards. Older servers refuse the new fields, so upgrade the server first.
+**Before you upgrade:** stop the server and copy the database with the files beside it (`systole.db*`). The first start of 0.3.0 changes the database, and older versions can't open it afterwards. Older servers refuse the new fields, so upgrade the server first. TypeScript clients before 0.3.0 can't read jobs that are `held` or `blocked`, so upgrade them before you use what makes such jobs.
 
 - **Hold instead of retry.** For work that must not silently run twice, such as a payment: with `on_lost: "hold"`, a job whose worker or webhook got lost is `held` until a person settles, retries or cancels it. A worker can hold any job it is unsure about. If the lost worker comes back, it simply goes on.
 - **Replace a waiting job.** `on_duplicate: "replace"` puts new values into the job that has the `unique_key`, as long as no worker has had it. Jobs can also be found, cancelled and started by their key.

@@ -68,8 +68,8 @@ jobs:
           if "v" + project["version"] != os.environ["GITHUB_REF_NAME"]:
               raise SystemExit("The Python package version must match the release tag")
           PY
-      - run: python -m pip install build
-      - run: python -m build
+      - run: python -m pip install build==1.6.1 hatchling==1.33.0
+      - run: python -m build --no-isolation
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: systole-client-dist

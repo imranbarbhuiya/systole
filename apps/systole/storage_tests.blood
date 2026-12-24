@@ -47,11 +47,13 @@ test "the writer refuses a connection with default replacement settings" {
         defer { ch.close_drain { move x => reject(move x) } }
         let answer = std.sync.Channel.new<systole.core.Reply>(1)
         defer answer.release()
+        let counts = std.sync.Mutex.new(stats()?)
+        defer { let _ = counts.into_inner() }
         provide { sql.sqlite.Open(path, readers: 2, trusted: true) } {
             initialize()?
             sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
-            assert (try tick(wake,123,.{})) is .Err(.Usage)
-            assert (try commit_group(wake,ch,enqueue_for_test(answer),123)) is .Err(.Usage)
+            assert (try tick(counts,wake,123,.{})) is .Err(.Usage)
+            assert (try commit_group(counts,wake,ch,enqueue_for_test(answer),123)) is .Err(.Usage)
             assert answer.try_recv() is .Err(.Closed)
             assert systole.core.find_job(1)?.is_none()
         }

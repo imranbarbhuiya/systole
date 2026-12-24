@@ -139,7 +139,7 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `GET /v1/queues`, `GET/PUT /v1/queues/{q}` | Stats; `{"paused"?,"max_active"?,"max_active_per_group"?,"rate_limit"?: {"limit","per_ms"} or null, "push"?: {"url","secret"} or null}`. Reads never return the secret |
 | `GET /v1/schedules`, `PUT/DELETE /v1/schedules/{name}`, `POST /v1/schedules/{name}/run` | `{"cron" or "every_ms","timezone"?,"job":{..},"paused"?}` |
 | `GET /v1/events?queues=a,b&jobs=true` | SSE. `ready` `{"queue"}` and `cancelled` `{"id","queue"}` by default. `jobs=true` adds `job` `{"id","queue","state"}` on changes. At most 256 queue names, and about 8 KB of URL. Without `queues`, every queue. On `refresh` `{}`, check for work or fetch current state |
-| `GET /healthz`, `/readyz`, `/metrics` | Metrics in Prometheus text |
+| `GET /healthz`, `/readyz`, `/metrics` | [Metrics](metrics.md) in Prometheus text |
 | `GET /` | Dashboard, embedded in the program |
 | `POST /mcp` | MCP server for agents |
 
@@ -186,9 +186,11 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 | Step | `{"result"}` |
 | Heartbeat | `{"lease_until","cancelled"}` |
 | Complete, fail, wait, signal, cancel, retry | `{"state"}`, the job's state now |
-| Queues | One is the bare object. `{"queues":[{"name","paused","max_active","max_active_per_group","rate_limit","push":{"url"},"counts":{"ready","active","waiting","completed","failed","cancelled"}}]}` |
+| Queues | One is the bare object. `{"queues":[{"name","paused","max_active","max_active_per_group","rate_limit","push":{"url"},"counts":{"ready","active","waiting","completed","failed","cancelled"},"oldest_ready_at"}]}` |
 | Schedules | `{"schedules":[{"name","cron","every_ms","timezone","job","paused","next_at","last_at","last_job"}]}` |
 | Everything else | `{"ok":true}` |
+
+`oldest_ready_at` says since when the oldest job that could run has been able to: the later of its `run_at` and `created_at`. It is `null` without such a job, and ignores pauses and limits, so a job held back by a full group counts.
 
 `state` is `scheduled`, `ready`, `active`, `waiting`, `completed`, `failed` or `cancelled`. Filtering by `ready` includes scheduled jobs, `scheduled` gives only those.
 
@@ -221,13 +223,27 @@ Five-field cron and the `@daily` style presets, through Blood's `schedule` and `
 
 ## Push queues
 
-A queue with `push` needs no worker: the server claims its jobs and POSTs each to `url`. `2xx` completes the job, with a JSON body kept as the result. `410` fails it for good. Anything else, or no answer in the lease time, is a failed attempt. `Retry-After` in seconds sets the delay.
+A queue with `push` needs no worker: the server claims its jobs and POSTs each to `url`. `2xx` completes the job, with a JSON body kept as the result. `410` fails it for good. Anything else is a failed attempt. `Retry-After` in seconds sets the delay.
+
+A delivery holds a 30 s lease. The request gives up one second before that, so the job says what went wrong instead of `lease expired`, and connecting may take 10 s. Without a usable answer the attempt's error is `Webhook delivery failed: ` and a reason from a fixed list in `apps/systole/failures.blood`. Errors of the HTTP client quote URLs, hosts and addresses, so their text is never stored.
 
 The server reads only push queues for delivery. It skips a claim when all jobs counted as ready are still scheduled. Up to eight webhooks run concurrently, at most two from any one queue. A graceful stop returns each outstanding delivery with a 1 ms `Wait`, preserving its attempt budget. A result committed first wins. An endpoint can still see a duplicate if it finished before the interruption. Once database work drains, shutdown waits at most one second for cancelled network calls before checkpointing and exiting.
 
 Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp`, and `webhook-signature: v1,<base64 HMAC-SHA256 of "id.timestamp.body">`. The secret is `whsec_` plus base64. The body is `{"id","queue","name","attempt","payload"}`.
 
-`http` URLs only, until Blood's TLS is audited. `https` needs `--allow-unaudited-tls`. Redirects are not followed. Private and loopback addresses are allowed, since the operator who holds the token sets the URL; link-local ones (cloud metadata) are refused after the name is resolved, including IPv4-compatible, IPv4-mapped and well-known NAT64 representations. IPv6 literals are invalid in push URLs until the client can dial them.
+`http` URLs only, until Blood's TLS is audited. `https` needs `--allow-unaudited-tls`; without it, saving such a URL is `invalid`, and at startup the server names the queues that already have one and get no deliveries. [Webhooks](webhooks.md) shows how to reach `https` receivers through a local proxy instead. Redirects are not followed. Private and loopback addresses are allowed, since the operator who holds the token sets the URL; link-local ones (cloud metadata) are refused after the name is resolved, including IPv4-compatible, IPv4-mapped and well-known NAT64 representations. IPv6 literals are invalid in push URLs until the client can dial them.
+
+## Metrics
+
+[metrics.md](metrics.md) lists them. They must cost next to nothing:
+
+- Core counts in the group's own memory while it changes jobs, in `Group.work`. The writer adds that to the server's totals only after the commit, before it answers. A group that rolls back or whose commit is unknown counts nothing. No metric needs a write.
+- Totals start at zero with the server. They stop at the largest number instead of overflowing, and a clock that goes back counts as no time.
+- Wait time runs from the later of `run_at` and `created_at`, or from the job's return to the queue after a retry or a wait. Run time ends when the attempt completes, fails, expires or starts to wait. A cancelled attempt has none.
+- Commit time covers only the commit and its flush, and only for groups that wrote something.
+- Queue names come from requests. The first 1,000 with activity get their own counters. The rest share one series without a `queue` label, which no real queue can have because names are never empty.
+- A scrape reads the `queues` rows and, for up to 1,000 queues with a ready job, seeks that job through `jobs_ready`: one row for each priority in use, among plain and grouped jobs apart. How many jobs a full group holds back doesn't matter. A job added with a `run_at` in the past sorts before others that waited longer, so behind one the seek reads up to 256 rows more for each priority. With more such jobs than that, the age can be too low.
+- Labels never hold a job's name, id or error.
 
 ## MCP
 
@@ -259,6 +275,7 @@ The token comes only from `SYSTOLE_TOKEN`, never a flag, because process lists s
 - Model test: random ops against a simple in-memory model, schedules and clocks that go back included, with every job, counter, unique key, schedule and event compared after each group.
 - Power cut at every disk write (`std.sim.sim_fs_cut_sweep`): after reopening, the file holds every confirmed group whole, and at most the next one, compared row by row. It covers every op, ticks, retention, a checkpoint, and separate sweeps for the upgrade from migration 1 and the first grouped enqueue, with the server's own settings. `PRAGMA integrity_check` is `ok`.
 - `kill -9` of the real server under load: every `201` is still there.
+- Metrics: the model test also checks every group's counts and each queue's oldest ready job. Rolled-back groups count nothing.
 - Two workers, one job: only one current lease.
 - Run `node apps/systole/tests/upgrade.mjs ./systole /path/to/v0.1.0/systole` with the released binary. All seven job states, a lease and a schedule must survive, and the old server must refuse the upgraded file.
 - Run `node apps/systole/tests/groups-load.mjs ./systole 100000` to compare claims, completions, cap changes and group lookups with and without a full group's backlog, then with another 8,000 active groups each holding back a job.

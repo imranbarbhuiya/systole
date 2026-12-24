@@ -6,7 +6,7 @@ import {
   LeaseLostError,
   ParkSignal,
   SwallowedParkError,
-  SystoleError,
+  isBadRequest,
   WorkerStoppedError,
 } from "./errors.ts";
 import { listen, type ServerEvent } from "./events.ts";
@@ -248,11 +248,20 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       result = outcome.value === undefined ? undefined : encode(outcome.value);
       if (result !== undefined && byteLength(result) > MAX_RESULT_BYTES) throw new JobError("The result is larger than 1 MiB");
     } catch (error) {
-      // The work is done, so running it again would only repeat it.
-      this.#report(error, run);
-      return this.#api.fail(run.lease, run.id, { error: `The result can't be saved: ${describe(error)}`, retry: false }, lease);
+      return this.#refuseResult(run, error, lease);
     }
-    await this.#completer.complete({ id: run.id, lease: run.lease, result }, lease);
+    try {
+      await this.#completer.complete({ id: run.id, lease: run.lease, result }, lease);
+    } catch (error) {
+      if (!isBadRequest(error)) throw error;
+      return this.#refuseResult(run, error, lease);
+    }
+  }
+
+  /** The work is done, so running it again would only repeat it. */
+  #refuseResult(run: Run, error: unknown, lease: AbortSignal): Promise<void> {
+    this.#report(error, run);
+    return this.#api.fail(run.lease, run.id, { error: `The result can't be saved: ${describe(error)}`, retry: false }, lease);
   }
 
   async #handle(run: Run, job: Claimed): Promise<unknown> {
@@ -300,6 +309,6 @@ function causedBy(error: unknown, reason: unknown): boolean {
 function retryOf(error: unknown): { retry: boolean; retryInMs?: number | undefined } {
   if (error instanceof JobError) return { retry: error.retry, retryInMs: error.retry ? error.retryInMs : undefined };
   // Too large or malformed today is too large or malformed tomorrow.
-  if (error instanceof SystoleError && (error.code === "too_large" || error.code === "invalid")) return { retry: false };
+  if (isBadRequest(error)) return { retry: false };
   return { retry: true };
 }

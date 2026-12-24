@@ -71,6 +71,7 @@ test("cancel, retry and typed errors", async () => {
   await assert.rejects(client.jobs.cancel("999999999"), code("not_found"));
   assert.equal(await client.jobs.get("999999999"), null);
   await assert.rejects(client.enqueue({ queue: "" }), TypeError);
+  await assert.rejects(client.signal(id, "a\u0085"), TypeError);
   await assert.rejects(client.signal(id, ".."), TypeError);
 });
 
@@ -94,6 +95,50 @@ test("a lost answer repeats an enqueue only with a unique key", async () => {
   network.sent.length = 0;
   await assert.rejects(client.enqueueMany([{ queue, uniqueKey: "l" }, { queue }]), code("network"));
   assert.equal(network.sent.length, 1);
+});
+
+test("an error after a lost answer says that the write may have happened", async () => {
+  const refusal = { error: { code: "unauthorized", message: "no" } };
+  for (const lost of [true, false]) {
+    let sent = 0;
+    const client = new Systole({
+      url, token,
+      fetch: async (address, init) => {
+        if (!lost || sent++ > 0) return Response.json(refusal, { status: 401 });
+        await (await fetch(address, init)).text();
+        throw new TypeError("fetch failed");
+      },
+    });
+    const queue = newQueue();
+    await assert.rejects(client.enqueue({ queue, uniqueKey: "k" }), (error) => error instanceof SystoleError && error.code === "unauthorized" && error.outcomeUnknown === lost);
+    assert.equal((await connect().jobs.list({ queue })).length, lost ? 1 : 0);
+  }
+});
+
+test("a proxy's error is not taken for a refusal by the server", async () => {
+  let sent = 0;
+  const error = { error: { code: "overloaded", message: "busy" } };
+  const client = new Systole({ url, token, fetch: async (address, init) => (sent++, await (await fetch(address, init)).text(), Response.json(error, { status: 502 })) });
+  const queue = newQueue();
+  await assert.rejects(client.enqueue({ queue }), (thrown) => thrown instanceof SystoleError && thrown.code === "unexpected_response" && thrown.outcomeUnknown);
+  assert.equal(sent, 1);
+  assert.equal((await connect().jobs.list({ queue })).length, 1);
+});
+
+test("an options object can be reused for the next job at once", async () => {
+  for (const jobs of [undefined, { a: payload<number>() }]) {
+    const network = new Network();
+    const client = new Systole({ url, token, fetch: network.fetch, jobs: jobs as { a: ReturnType<typeof payload<number>> } });
+    const queue = newQueue();
+    const job: { queue: string; name: "a"; payload: number; uniqueKey?: string } = { queue, name: "a", payload: 1 };
+    network.fault = () => (network.sent.length === 1 ? "unanswered" : undefined);
+    const first = client.enqueue(job);
+    Object.assign(job, { payload: 2, uniqueKey: "k" });
+    await assert.rejects(first, code("network")); // It had no key, so it is not sent again.
+    const sent = await client.jobs.list({ queue });
+    assert.deepEqual(sent.map((one) => one.uniqueKey), [null]);
+    assert.equal((await client.jobs.get(sent[0]!.id))?.payload, 1);
+  }
 });
 
 test("jobs added together share requests, and a bad one fails alone", async () => {
@@ -181,6 +226,7 @@ test("answers that aren't the server's", async () => {
   await assert.rejects(answer(502, "<html>").queues.list(), code("unexpected_response"));
   await assert.rejects(answer(200, "<html>").queues.list(), code("unexpected_response"));
   await assert.rejects(answer(200, "{}").queues.list(), code("unexpected_response"));
+  await assert.rejects(answer(201, '{"jobs":[]}').enqueueMany([{ queue: "q" }]), code("unexpected_response"));
   const slow = new Systole({
     url, retries: 0, timeoutMs: 20,
     fetch: (_, init) => new Promise((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(init.signal?.reason))),

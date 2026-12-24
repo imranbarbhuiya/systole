@@ -14,6 +14,8 @@ pub struct Group {
     priv changes: Changes,
     priv lanes: Vec<Lane>,
     priv lane_of: std.BTreeMap<str, u64>,
+    /// One for each lane.
+    priv work: Vec<Work>,
     /// Whether jobs that came due were already made claimable.
     priv promoted: bool,
 }
@@ -25,6 +27,7 @@ pub fn Group.new(now_ms: i64) -> Group {
         changes: Changes { jobs: [], ready: [] },
         lanes: [],
         lane_of: std.BTreeMap.new(),
+        work: [],
         promoted: false,
     }
 }

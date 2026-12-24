@@ -43,12 +43,18 @@ priv fn secret_key(secret: str) -> Vec<u8> fails { std.json.Bad } {
     key
 }
 
-priv fn valid_push(push: systole.core.Push, tls: bool) -> bool {
-    let u = http.parse_url(push.url) ?? return false
+priv fn check_push(push: systole.core.Push, tls: bool) fails { std.json.Bad } {
+    let u = http.parse_url(push.url) ?? fail bad("a valid http push url")
+    if !tls && !(u.scheme is .Http) {
+        fail bad("an http push url. To reach an https receiver, send through a local proxy (see docs/webhooks.md), or start the server with --allow-unaudited-tls to use TLS that nobody has audited")
+    }
     // The dialer cannot connect to literal IPv6 hosts yet.
-    if u.host.contains(":") { return false }
-    (tls || u.scheme is .Http) && !link_local(u.host) && (try secret_key(push.secret)).is_ok()
+    if u.host.contains(":") { fail bad("a push url with a host name or an IPv4 address, not IPv6") }
+    if link_local(u.host) { fail bad("a push url that is not a link-local address") }
+    let _ = secret_key(push.secret) ?? fail bad("a push secret of whsec_ and base64")
 }
+
+priv fn valid_push(push: systole.core.Push, tls: bool) -> bool { (try check_push(push,tls)).is_ok() }
 
 priv fn signature(secret: str, id: str, timestamp: i64, body: str) -> str fails { std.json.Bad } {
     let key = secret_key(secret)?

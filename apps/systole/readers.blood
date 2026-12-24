@@ -21,18 +21,34 @@ priv fn query(ch: std.sync.Channel<Request>, handle: Control, route: u32, req: h
     read_request(route,param(req,0)?,params(req)?)
 }
 
-priv fn reader(reads: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: Control)
-    needs { sql.Db, std.sys.Stdio }
+priv fn read_metrics(stats: std.sync.Mutex<Stats>, hub: std.sync.Mutex<std.Map<u64,Subscriber>>, about: Vitals) -> http.Response
+    needs { sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+{
+    let text = metrics(stats,hub,about) catch {
+        err => {
+            std.sys.Stdio.eprintln("Metrics failed ($err)")
+            return response(overloaded())
+        },
+    }
+    http.Response.text(200,text).with_content_type("text/plain; version=0.0.4; charset=utf-8")
+}
+
+priv fn reader(reads: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: Control,
+               stats: std.sync.Mutex<Stats>, hub: std.sync.Mutex<std.Map<u64,Subscriber>>, about: Vitals)
+    needs { sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
 {
     while true {
         let item = reads.recv() ?? break
         let Work { route, req, job } = move item
+        if route == METRICS {
+            let _ = job.complete(.Reply(read_metrics(stats,hub,about)))
+            wake_server(handle)
+            continue
+        }
         let a = query(ch,handle,route,req) catch {
             std.json.Bad { expected, .. } => invalid("Expected $expected"),
         }
-        let resp = if route == METRICS && a.status == 200 {
-            http.Response.text(200,move a.body).with_content_type("text/plain; version=0.0.4")
-        } else if a.status == 202 { http.Response.empty(202) } else { response(move a) }
+        let resp = if a.status == 202 { http.Response.empty(202) } else { response(move a) }
         let _ = job.complete(.Reply(move resp))
         wake_server(handle)
     }

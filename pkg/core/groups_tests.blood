@@ -121,3 +121,24 @@ test "a delayed group head goes back to scheduled on clock rollback and retentio
         assert sql"SELECT count(*) FROM group_heads".scalar<i64>()? == 0
     }
 }
+
+fn of_a() -> JobFilter { JobFilter { queue: .Some("q"), group: .Some("A") } }
+
+test "a group's list finds the few jobs that match a filter" {
+    provide { TestDb } {
+        migrate()?
+        let jobs: Vec<NewJob> = []
+        for i in 0..1_000 { jobs.push(NewJob { name: if i % 400 == 0 { "rare" } else { "job" }, ..customer(if i % 2 == 0 { "A" } else { "B" }) }) }
+        let _ = run(Q0, .Enqueue { jobs })?
+        for id in [3i64, 5, 901] { let _ = run(Q0, .Cancel { id })? }
+        assert ids(JobFilter { state: .Some(.Cancelled), ..of_a() })? == [901, 5, 3]
+        assert ids(JobFilter { state: .Some(.Cancelled), limit: 2, ..of_a() })? == [901, 5]
+        assert ids(JobFilter { state: .Some(.Cancelled), before: .Some(901), limit: 1, ..of_a() })? == [5]
+        assert ids(JobFilter { state: .Some(.Ready), before: .Some(7), ..of_a() })? == [1]
+        assert ids(JobFilter { name: .Some("rare"), limit: 1, ..of_a() })? == [801]
+        assert ids(JobFilter { name: .Some("rare"), ..of_a() })? == [801, 401, 1]
+        assert ids(JobFilter { state: .Some(.Completed), ..of_a() })?.is_empty()
+        assert ids(JobFilter { limit: 200, ..of_a() })?.len() == 200
+        assert ids(JobFilter { group: .Some("C"), state: .Some(.Ready), ..of_a() })?.is_empty()
+    }
+}

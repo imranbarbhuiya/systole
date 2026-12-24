@@ -147,7 +147,12 @@ const brief = (j) => ({
 });
 const full = (j) => ({ ...brief(j), result: j.result, payload: j.payload, attempts: j.attempts, steps: j.steps, signals: j.signals });
 const queueView = (q) => ({ name: q.name, paused: q.paused, max_active: q.max_active, rate_limit: q.rate_limit,
-  push: q.push && { url: q.push.url }, counts: q.counts });
+  push: q.push && { url: q.push.url }, counts: q.counts, oldest_ready_at: oldestReady(q.name) });
+const oldestReady = (name) => {
+  let at = null;
+  for (const j of jobs.values()) if (j.queue === name && shown(j) === 'ready') { const t = Math.max(j.run_at, j.created_at); if (at === null || t < at) at = t; }
+  return at;
+};
 const scheduleView = ({ interval, ...s }) => s;
 
 function job(id) {

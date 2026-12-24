@@ -1,0 +1,189 @@
+namespace systole.core
+
+// What a group says it did, against its events and against jobs with known times.
+
+const BASE: i64 = 1_700_000_000_000
+
+/// Called by the model test: every count must follow from the jobs' changes of state.
+priv fn check_work(before: Vec<(i64, State)>, g: Group) needs { std.test.Asserts } {
+    let now: Vec<(i64, State)> = before.clone()
+    let want: Vec<Tally> = []
+    for e in g.changes.jobs {
+        let at: Option<u64> = .None
+        for i in 0..now.len() { if now[i].0 == e.id { at = .Some(i) } }
+        let was: Option<State> = if at is .Some(i) { .Some(now[i].1) } else { .None }
+        if at is .Some(i) { now[i] = (e.id, e.state) } else { now.push((e.id, e.state)) }
+        let slot: Option<u64> = .None
+        for i in 0..want.len() { if want[i].queue == e.queue { slot = .Some(i) } }
+        if slot is .None { want.push(Tally { queue: e.queue.clone(), work: .{} }) }
+        let w = want[slot ?? want.len() - 1].work
+        if was is .None { w.added += 1 }
+        match e.state {
+            .Active => { w.started += 1; w.wait.counts[0] += 1 },
+            .Completed => w.completed += 1,
+            .Failed => w.failed += 1,
+            .Cancelled => w.cancelled += 1,
+            _ => (),
+        }
+        if was == .Some(.Active) && e.state != .Cancelled { w.run.counts[0] += 1 }
+        want[slot ?? want.len() - 1].work = w
+    }
+    let got = Group.work(g)
+    for t in got {
+        let w = Work {}
+        for x in want { if x.queue == t.queue { w = x.work } }
+        assert t.work.added == w.added && t.work.started == w.started && t.work.completed == w.completed
+        assert t.work.failed == w.failed && t.work.cancelled == w.cancelled
+        assert total(t.work.wait) == total(w.wait) && total(t.work.run) == total(w.run)
+        assert t.work.attempts_failed >= t.work.failed && t.work.attempts_failed >= t.work.expired
+    }
+    for x in want { if x.work != (Work {}) { assert tallied(got, x.queue) != (Work {}) } }
+}
+
+priv fn total(t: Times) -> u64 {
+    let n: u64 = 0
+    for i in 0..t.counts.len { n += t.counts[i] }
+    n
+}
+
+priv fn m_oldest(m: Model, queue: str) -> Option<i64> {
+    let oldest: Option<i64> = .None
+    for j in m.jobs {
+        if j.d.job.queue == queue && j.d.job.state == .Ready { oldest = sooner(oldest, .Some(std.num.max(j.d.job.run_at, j.d.job.created_at))) }
+    }
+    oldest
+}
+
+priv fn tallied(work: Vec<Tally>, queue: str) -> Work {
+    for t in work { if t.queue == queue { return t.work } }
+    Work {}
+}
+
+priv fn does(now: i64, move op: Op) -> Work needs { sql.Db, Zones } fails { sql.Error } {
+    tallied(work_of(now, move op)?, "q")
+}
+
+priv fn work_of(now: i64, move op: Op) -> Vec<Tally> needs { sql.Db, Zones } fails { sql.Error } {
+    let g = Group.new(now)
+    let _ = g.apply(move op)?
+    let work = Group.work(g)
+    assert Group.moved_jobs(g) || work.is_empty()
+    let _ = Group.finish(move g)?
+    work
+}
+
+/// One time in the bucket that ends at `le`.
+priv fn once(ms: i64, le: i64) -> Times {
+    let t = Times { sum_ms: ms.to_u64() }
+    for i in 0..TIME_BUCKETS_MS.len { if TIME_BUCKETS_MS[i] == le { t.counts[i] = 1 } }
+    t
+}
+
+test "a group counts new jobs once and refused ops not at all" {
+    provide { TestDb } {
+        migrate()?
+        let keyed = NewJob { queue: "q", unique: .Some(Unique { key: "k" }) }
+        assert does(BASE, .Enqueue { jobs: [keyed.clone(), keyed.clone(), NewJob { queue: "q" }] })? == (Work { added: 2 })
+        assert work_of(BASE, .Enqueue { jobs: [keyed.clone()] })?.is_empty()
+        assert work_of(BASE, .Cancel { id: 99 })?.is_empty()
+        assert work_of(BASE, .Complete { items: [Completion { lease: Lease { id: 1, claim_no: 1 } }] })?.is_empty()
+        assert work_of(BASE, .Claim { queues: ["none"], limit: 1, worker: "", lease_ms: 1_000 })?.is_empty()
+    }
+}
+
+test "wait and run times start over with each attempt" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(BASE, NewJob { queue: "q", max_attempts: 2, start: .After { delay_ms: 1_000 }, backoff: Backoff { kind: .Fixed, base_ms: 0 } })?
+        let claim = Op.Claim { queues: ["q"], limit: 1, worker: "w", lease_ms: 30_000 }
+        // The wait starts at `run_at`, not when the job was added.
+        assert does(BASE + 1_020, claim.clone())? == (Work { started: 1, wait: once(20, 25) })
+        let failed = does(BASE + 1_120, .Fail { lease: Lease { id, claim_no: 1 }, error: "x", retry: .After { delay_ms: 500 } })?
+        assert failed == (Work { attempts_failed: 1, run: once(100, 100) })
+        // Back in the line from BASE + 1,620.
+        assert does(BASE + 1_621, claim.clone())?.wait == once(1, 1)
+        assert does(BASE + 1_721, .Wait { lease: Lease { id, claim_no: 2 }, signal: .Some("s"), timeout_ms: 60_000 })? == (Work { run: once(100, 100) })
+        assert does(BASE + 9_000, .SendSignal { id, name: "s", payload: "1" })? == (Work {})
+        assert does(BASE + 9_002, claim.clone())?.wait == once(2, 5)
+        let late = Group.new(BASE + 39_002)
+        let _ = late.tick(.{})?
+        let lost = tallied(Group.work(late), "q")
+        let _ = Group.finish(move late)?
+        assert lost == (Work { attempts_failed: 1, failed: 1, expired: 1, run: once(30_000, 30_000) })
+        assert does(BASE + 50_000, .Retry { id })? == (Work {})
+        assert does(BASE + 50_000, claim.clone())?.wait == once(0, 1)
+        assert does(BASE + 50_010, .Cancel { id })? == (Work { cancelled: 1 })
+    }
+}
+
+test "a job added with a past run_at waits only since it was added" {
+    provide { TestDb } {
+        migrate()?
+        let _ = put(BASE, NewJob { queue: "q", start: .At { unix_ms: 5 } })?
+        assert does(BASE + 3, .Claim { queues: ["q"], limit: 1, worker: "w", lease_ms: 30_000 })? == (Work { started: 1, wait: once(3, 5) })
+    }
+}
+
+test "a clock that goes back gives times of zero, and a very long one lands in the last bucket" {
+    provide { TestDb } {
+        migrate()?
+        let _ = put(BASE, NewJob { queue: "q" })?
+        let g = Group.new(BASE - 5_000)
+        let .Claimed { jobs } = g.apply(.Claim { queues: ["q"], limit: 1, worker: "w", lease_ms: 30_000 })? else { fail sql.Error.Usage }
+        assert tallied(Group.work(g), "q").wait == once(0, 1)
+        let _ = Group.finish(move g)?
+        assert does(BASE - 9_000, .Complete { items: [Completion { lease: jobs[0].lease }] })? == (Work { completed: 1, run: once(0, 1) })
+        let t = Times {}
+        time_took(mut t, std.i64.MAX)
+        time_took(mut t, std.i64.MAX)
+        time_took(mut t, std.i64.MAX)
+        assert t.counts[12] == 3 && t.sum_ms == std.u64.MAX
+        assert elapsed(std.i64.MIN, std.i64.MAX) == 0
+    }
+}
+
+test "the oldest ready job is found behind other priorities and backdated jobs" {
+    provide { TestDb } {
+        migrate()?
+        assert oldest_ready("q")? is .None
+        let _ = put(BASE + 5_000, NewJob { queue: "q", start: .After { delay_ms: 1 } })?
+        assert oldest_ready("q")? is .None
+        let _ = put(BASE + 4_000, NewJob { queue: "q", priority: 100 })?
+        assert oldest_ready("q")? == .Some(BASE + 4_000)
+        let _ = put(BASE, NewJob { queue: "q", priority: -100 })?
+        assert oldest_ready("q")? == .Some(BASE)
+        // Backdated: ready only since it was added, but ahead of the job that waits longer.
+        for _i in 0..3 { let _ = put(BASE + 6_000, NewJob { queue: "p", start: .At { unix_ms: 5 } })? }
+        assert oldest_ready("p")? == .Some(BASE + 6_000)
+        let _ = put(BASE + 2_000, NewJob { queue: "p" })?
+        assert oldest_ready("p")? == .Some(BASE + 2_000)
+        assert oldest_ready("other")? is .None
+    }
+}
+
+test "grouped jobs count like others, also while their group is full" {
+    provide { TestDb } {
+        migrate()?
+        let grouped = NewJob { queue: "q", group: .Some("a") }
+        assert does(BASE, .PatchQueue { name: "q", patch: QueuePatch { max_active_per_group: .Set(1) } })? == (Work {})
+        assert does(BASE, .Enqueue { jobs: [grouped.clone(), grouped.clone()] })? == (Work { added: 2 })
+        let claim = Op.Claim { queues: ["q"], limit: 9, worker: "w", lease_ms: 30_000 }
+        assert does(BASE + 20, claim.clone())? == (Work { started: 1, wait: once(20, 25) })
+        // The second is held back.
+        let _ = put(BASE + 50, NewJob { queue: "q" })?
+        assert oldest_ready("q")? == .Some(BASE)
+        assert does(BASE + 100, claim.clone())? == (Work { started: 1, wait: once(50, 100) })
+        assert oldest_ready("q")? == .Some(BASE)
+        assert does(BASE + 1_020, .Complete { items: [Completion { lease: Lease { id: 1, claim_no: 1 } }] })? == (Work { completed: 1, run: once(1_000, 1_000) })
+        assert does(BASE + 1_100, claim.clone())?.wait == once(1_100, 5_000)
+        assert oldest_ready("q")? is .None
+        assert does(BASE + 1_200, .Fail { lease: Lease { id: 2, claim_no: 1 }, error: "x", retry: .After { delay_ms: 0 } })? == (Work { attempts_failed: 1, run: once(100, 100) })
+        assert oldest_ready("q")? == .Some(BASE + 1_200)
+        assert does(BASE + 1_300, .Cancel { id: 2 })? == (Work { cancelled: 1 })
+        // Deleting old jobs is no event of theirs.
+        let old = Group.new(BASE + 90_000_000)
+        let _ = old.tick(.{})?
+        assert tallied(Group.work(old), "q").cancelled == 0
+        let _ = Group.finish(move old)?
+    }
+}

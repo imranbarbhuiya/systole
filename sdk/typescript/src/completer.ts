@@ -1,7 +1,7 @@
-import { SystoleError } from "./errors.ts";
+import { isBadRequest, SystoleError } from "./errors.ts";
 import { byteLength } from "./json.ts";
 import type { Completion, LeaseApi } from "./lease-api.ts";
-import { backoff, delay } from "./time.ts";
+import { backoff, delay, soon } from "./time.ts";
 
 const MAX_ITEMS = 1_000;
 /** Half of what the server takes. */
@@ -25,6 +25,7 @@ export class Completer {
   readonly #timeoutMs: number;
   #queue: Item[] = [];
   #sending = false;
+  #failures = 0;
 
   constructor(api: LeaseApi, timeoutMs: number) {
     this.#api = api;
@@ -42,37 +43,45 @@ export class Completer {
       if (!this.#sending) {
         this.#sending = true;
         // Handlers that finish in the same turn share the first request.
-        setTimeout(() => void this.#send(), 0);
+        soon(() => void this.#send());
       }
     });
   }
 
   async #send(): Promise<void> {
-    let failures = 0;
     for (;;) {
       const batch = this.#take();
       if (batch.length === 0) break;
-      try {
-        const results = await this.#api.complete(batch, this.#timeoutMs);
-        failures = 0;
-        batch.forEach((item, i) => {
-          const refusal = results[i];
-          // After a lost answer, a refusal within the lease means that the first request got through.
-          if (refusal === null || (refusal?.code === "lease_lost" && item.unsure)) item.resolve();
-          else if (refusal === undefined) item.reject(new SystoleError("unexpected_response", "The server skipped a result"));
-          else item.reject(new SystoleError(refusal.code, `The result was refused: ${refusal.message}`));
-        });
-      } catch (error) {
-        if (error instanceof SystoleError && (error.outcomeUnknown || error.code === "overloaded")) {
-          for (const item of batch) item.unsure ||= error.outcomeUnknown;
-          this.#queue.unshift(...batch); // Fencing makes the repeat safe.
-          await delay(backoff(failures++, 100, 2_000));
-        } else {
-          for (const item of batch) item.reject(error);
-        }
-      }
+      await this.#deliver(batch);
     }
     this.#sending = false;
+  }
+
+  async #deliver(batch: Item[]): Promise<void> {
+    try {
+      const results = await this.#api.complete(batch, this.#timeoutMs);
+      this.#failures = 0;
+      batch.forEach((item, i) => {
+        const refusal = results[i];
+        // After a lost answer, a refusal within the lease means that the first request got through.
+        if (refusal === null || (refusal?.code === "lease_lost" && item.unsure)) item.resolve();
+        else if (refusal === undefined) item.reject(new SystoleError("unexpected_response", "The server skipped a result"));
+        else item.reject(new SystoleError(refusal.code, `The result was refused: ${refusal.message}`));
+      });
+    } catch (error) {
+      if (error instanceof SystoleError && (error.outcomeUnknown || error.code === "overloaded")) {
+        for (const item of batch) item.unsure ||= error.outcomeUnknown;
+        this.#queue.unshift(...batch); // Fencing makes the repeat safe.
+        await delay(backoff(this.#failures++, 100, 2_000));
+      } else if (batch.length > 1 && isBadRequest(error)) {
+        // One bad result makes the server refuse them all, so find it by halves.
+        const half = batch.length >> 1;
+        await this.#deliver(batch.slice(0, half));
+        await this.#deliver(batch.slice(half));
+      } else {
+        for (const item of batch) item.reject(error);
+      }
+    }
   }
 
   #take(): Item[] {

@@ -17,6 +17,14 @@ export function delay(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+declare const setImmediate: ((run: () => void) => unknown) | undefined;
+
+/** Runs after everything that is ready now. A timer of 0 ms would add a millisecond or two. */
+export function soon(run: () => void): void {
+  if (typeof setImmediate === "function") setImmediate(run);
+  else setTimeout(run, 0);
+}
+
 /** Doubles from `baseMs` to `maxMs`. The random half keeps many clients from returning at once. */
 export function backoff(failures: number, baseMs: number, maxMs: number): number {
   const full = Math.min(baseMs * 2 ** Math.min(failures, 30), maxMs);

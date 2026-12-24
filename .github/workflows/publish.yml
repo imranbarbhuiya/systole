@@ -1,4 +1,4 @@
-name: Publish clients
+name: Publish
 # npm, crates.io and PyPI trust this file by name, so there is no token to keep.
 # npm and PyPI add proof of where the package was built. If this file moves,
 # update the trusted publisher in all three registries.
@@ -8,7 +8,43 @@ on:
 permissions:
   contents: read
 jobs:
+  # A version on a registry is there for good, so check everything first. The jobs after it are separate:
+  # if one fails, run it again. What is already published is skipped.
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: The tag is on main and passed CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          git merge-base --is-ancestor "$commit" origin/main
+          test "$(gh run list --workflow ci.yml --branch main --event push --commit "$commit" --status success --json databaseId --jq length)" -gt 0
+      - name: Every package has the tag's version
+        run: |
+          test "v$(jq -r .version sdk/typescript/package.json)" = "$GITHUB_REF_NAME"
+          test "v$(cargo metadata --no-deps --format-version 1 --manifest-path sdk/rust/Cargo.toml | jq -r '.packages[0].version')" = "$GITHUB_REF_NAME"
+          python3 - <<'PY'
+          import os
+          import tomllib
+
+          with open("sdk/python/pyproject.toml", "rb") as config:
+              project = tomllib.load(config)["project"]
+          if project["name"] != "systole-client":
+              raise SystemExit("Expected the systole-client package")
+          if "v" + project["version"] != os.environ["GITHUB_REF_NAME"]:
+              raise SystemExit("The Python package version must match the release tag")
+          PY
+
   npm:
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -22,11 +58,12 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
       - run: npm ci --ignore-scripts
-      - run: npm publish
+      - run: |
+          if npm view "systole@${GITHUB_REF_NAME#v}" version | grep .; then echo "Already published"; else npm publish; fi
 
   crate:
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -37,14 +74,15 @@ jobs:
         working-directory: sdk/rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: test "v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')" = "$GITHUB_REF_NAME"
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
-      - run: cargo publish
+      - run: |
+          if curl -fsS --retry 3 https://index.crates.io/sy/st/systole | jq -r .vers | grep -Fx "${GITHUB_REF_NAME#v}"; then echo "Already published"; else cargo publish --locked; fi
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   python-build:
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -55,19 +93,6 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15"
-      - name: Check the PyPI package name and release tag
-        run: |
-          python - <<'PY'
-          import os
-          import tomllib
-
-          with open("pyproject.toml", "rb") as config:
-              project = tomllib.load(config)["project"]
-          if project["name"] != "systole-client":
-              raise SystemExit("Expected the systole-client package")
-          if "v" + project["version"] != os.environ["GITHUB_REF_NAME"]:
-              raise SystemExit("The Python package version must match the release tag")
-          PY
       - run: python -m pip install build==1.6.1 hatchling==1.33.0
       - run: python -m build --no-isolation
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -83,10 +108,36 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Check whether PyPI has this version
+        id: version
+        run: |
+          status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/systole-client/${GITHUB_REF_NAME#v}/json")
+          case "$status" in
+            200) echo "Already published" ;;
+            404) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "PyPI returned HTTP $status" >&2; exit 1 ;;
+          esac
+      - if: steps.version.outputs.publish == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: systole-client-dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+      - if: steps.version.outputs.publish == 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           attestations: true
+
+  image:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Make this version the latest image
+        run: docker buildx imagetools create -t "ghcr.io/$GITHUB_REPOSITORY:latest" "ghcr.io/$GITHUB_REPOSITORY:$GITHUB_REF_NAME"

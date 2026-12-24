@@ -38,6 +38,7 @@ export class Transport {
 
   async call(call: Call): Promise<Json> {
     const retries = call.retries ?? this.#options.retries;
+    let answerLost = false;
     for (let failures = 0; ; failures++) {
       try {
         return await this.#once(call);
@@ -46,7 +47,11 @@ export class Transport {
           error instanceof SystoleError &&
           // The server refuses with `overloaded` before it writes anything.
           (error.code === "overloaded" || (call.repeatable && error.outcomeUnknown));
-        if (!again || failures >= retries) throw error;
+        if (!again || failures >= retries) {
+          if (!answerLost || !(error instanceof SystoleError) || error.outcomeUnknown) throw error;
+          throw new SystoleError(error.code, `${error.message} (an earlier try got no answer)`, { status: error.status, cause: error, answerLost });
+        }
+        answerLost ||= call.method !== "GET" && error.outcomeUnknown;
         await delay(backoff(failures, 200, 5_000), call.signal);
         call.signal?.throwIfAborted();
       }
@@ -115,6 +120,8 @@ function noAnswer(method: string, path: string, cause: unknown): SystoleError {
 
 function failure(method: string, path: string, status: number, text: string): SystoleError {
   try {
+    // The server only fails with 503. Another one is a proxy's, whatever it says.
+    if (status >= 500 && status !== 503) throw new Error("not the server's");
     const answer = decode(text);
     if (typeof answer === "object" && answer !== null && !Array.isArray(answer)) {
       const error = answer["error"];

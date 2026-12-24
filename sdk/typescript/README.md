@@ -2,6 +2,8 @@
 
 The TypeScript client and worker for [Systole](https://github.com/imranbarbhuiya/systole), a background job server. For Node 22+, Bun and Deno. No dependencies.
 
+Avoid Node 24.17 to 24.20 on Linux: a bug in their `fetch` adds 1 to 3 ms to every request.
+
 ```sh
 npm install systole
 ```
@@ -63,7 +65,7 @@ await systole.enqueue({ queue: "mail", group: "customer-42", name: "welcome" });
 const jobs = await systole.jobs.list({ queue: "mail", group: "customer-42" });
 ```
 
-Each group gets up to two running jobs within the queue's ten slots. `enqueueMany` and a schedule's `job` accept the same optional `group`. Read it on jobs or as `ctx.group` in a handler. Ungrouped jobs return `null` and only share the queue limit. Set `maxActivePerGroup` to zero to remove the group limit.
+Groups need server 0.2 or newer. Each group gets up to two running jobs within the queue's ten slots. `enqueueMany` and a schedule's `job` accept the same optional `group`. Read it on jobs or as `ctx.group` in a handler. Ungrouped jobs return `null` and only share the queue limit. Set `maxActivePerGroup` to zero to remove the group limit.
 
 ## Worker
 

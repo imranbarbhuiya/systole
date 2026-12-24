@@ -63,7 +63,7 @@ await systole.enqueue({ queue: "mail", group: "customer-42", name: "welcome" });
 const jobs = await systole.jobs.list({ queue: "mail", group: "customer-42" });
 ```
 
-Each group gets up to two running jobs within the queue's ten slots. `enqueueMany` and a schedule's `job` accept the same optional `group`. Read it on jobs or as `ctx.group` in a handler. Ungrouped jobs return `null` and only share the queue limit. Set `maxActivePerGroup` to zero to remove the group limit.
+Groups need server 0.2 or newer. Each group gets up to two running jobs within the queue's ten slots. `enqueueMany` and a schedule's `job` accept the same optional `group`. Read it on jobs or as `ctx.group` in a handler. Ungrouped jobs return `null` and only share the queue limit. Set `maxActivePerGroup` to zero to remove the group limit.
 
 ## Worker
 

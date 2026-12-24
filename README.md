@@ -2,7 +2,7 @@
 
 A background job server in one small program. Jobs live in one SQLite file, and any language can use it over HTTP. No Redis, no Postgres.
 
-> **Early.** Version 0.1 is written in [Blood](https://github.com/anomalyco/blood), a language that is itself pre-alpha. It is tested hard, but nobody has run it in production yet.
+> **Early.** Version 0.2 is written in [Blood](https://github.com/anomalyco/blood), a language that is itself pre-alpha. It is tested hard, but nobody has run it in production yet.
 
 - **Queues** with priorities, delays, retries with backoff, rate limits, a cap on running jobs, and duplicate protection.
 - **Schedules** with cron or fixed intervals, in any time zone.
@@ -37,9 +37,9 @@ curl http://127.0.0.1:7717/v1/jobs -H 'content-type: application/json' \
 With the [TypeScript client](sdk/typescript/README.md), `npm install systole`:
 
 ```ts
-import { Systole, Worker } from "systole";
+import { Systole, Worker, defineJobs, payload } from "systole";
 
-const systole = new Systole();
+const systole = new Systole({ jobs: defineJobs({ welcome: payload<{ to: string }>() }) });
 
 new Worker(systole, {
   queues: ["mail"],

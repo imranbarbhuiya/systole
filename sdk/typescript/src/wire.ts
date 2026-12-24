@@ -75,7 +75,7 @@ export interface Schedule {
   everyMs: number | null;
   timezone: string | null;
   /** The body each run enqueues, as the server stores it. */
-  job: { [key: string]: Json; queue: string; group?: string };
+  job: { [key: string]: Json | undefined; queue: string; group?: string };
   paused: boolean;
   nextAt: number;
   lastAt: number | null;

@@ -1,4 +1,4 @@
-name: Publish clients
+name: Publish
 # npm and crates.io trust this file by name. There is no token to keep, and npm adds a proof of where the
 # package was built. Renaming the file means changing the setting in both registries.
 on:
@@ -7,7 +7,8 @@ on:
 permissions:
   contents: read
 jobs:
-  # A version on a registry is there for good, so nothing is published unless every package can be.
+  # A version on a registry is there for good, so check everything first. The jobs after it are separate:
+  # if one fails, run it again. What is already published is skipped.
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -24,7 +25,7 @@ jobs:
         run: |
           commit=$(git rev-parse HEAD)
           git merge-base --is-ancestor "$commit" origin/main
-          test "$(gh run list --workflow ci.yml --commit "$commit" --status success --json databaseId --jq length)" -gt 0
+          test "$(gh run list --workflow ci.yml --branch main --event push --commit "$commit" --status success --json databaseId --jq length)" -gt 0
       - name: Every package has the tag's version
         run: |
           test "v$(jq -r .version sdk/typescript/package.json)" = "$GITHUB_REF_NAME"
@@ -46,7 +47,8 @@ jobs:
         with:
           node-version: 24
       - run: npm ci --ignore-scripts
-      - run: npm publish
+      - run: |
+          if npm view "systole@${GITHUB_REF_NAME#v}" version | grep .; then echo "Already published"; else npm publish; fi
 
   crate:
     needs: check
@@ -62,6 +64,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
-      - run: cargo publish
+      - run: |
+          if curl -fsS --retry 3 https://index.crates.io/sy/st/systole | jq -r .vers | grep -Fx "${GITHUB_REF_NAME#v}"; then echo "Already published"; else cargo publish --locked; fi
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  image:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Make this version the latest image
+        run: docker buildx imagetools create -t "ghcr.io/$GITHUB_REPOSITORY:latest" "ghcr.io/$GITHUB_REPOSITORY:$GITHUB_REF_NAME"

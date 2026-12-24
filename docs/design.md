@@ -253,7 +253,7 @@ Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp
 ## Command line
 
 ```text
-systole serve [--addr 127.0.0.1:7717] [--data ./systole.db] [--workers N] [--keep-done 24h] [--keep-failed 7d]
+systole serve [--addr 127.0.0.1:7717] [--data ./systole.db] [--workers N] [--keep-done 24h] [--keep-failed 7d] [--allow-unaudited-tls]
 systole enqueue <queue> [json] [--group G] [--name N] [--delay 5m] [--key K]
 systole queues | jobs [--queue Q] [--group G] [--state S] | job <id> | retry <id> | cancel <id>
 systole mcp | version

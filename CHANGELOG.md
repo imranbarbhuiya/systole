@@ -15,15 +15,18 @@
 - **`traceparent`** on a job, checked and passed on with claims and webhooks, so that clients can join their traces.
 - A payload, result, step or signal of exactly 1 MiB now fits: the request around it has 64 KiB more.
 - The Docker image has root certificates, for `--allow-unaudited-tls`.
+- Listing the jobs of one queue is much faster when there are many jobs.
 - The dashboard shows held and blocked jobs and what a blocked job waits for. It can start a delayed job, and settle a held one.
 - The command line has `run` and `settle`, agents have `run_job` and `settle_job`, and metrics count held attempts and held and blocked jobs.
 - A job that failed because one it waited for was deleted no longer names that job in its error. Its `after` list still does.
 - A `refresh` event after a large batch goes only to the listeners of its queues. There is a new error code, `forbidden`.
 - Answers to an enqueue say whether a job was `replaced`. `counts` has `held` and `blocked`, and jobs have `on_lost` and `after`.
+- **The TypeScript, Python and Rust clients** can do all of this. A handler that can't tell whether its work happened says so with `OutcomeUnknownError`, or `JobError::outcome_unknown` in Rust, and the job is held. A job with `on_lost: "hold"` is also held when `stop` or a shutdown cuts its handler off, so give those enough time, and its handler goes on through a network break. They still work with servers 0.1.0 and 0.2.0, where such a job fails for good instead.
 - New queues and schedules can't have a backslash in their name: no path could reach them. Existing ones keep working.
 - **[Python client and worker](sdk/python/README.md)** for plain functions and asyncio. Install with `pip install systole-client`.
 - **Postgres outbox** for the TypeScript client, `systole/outbox`: add a job in the same transaction as your own data. [How it works](sdk/typescript/README.md#postgres-outbox).
-- **TypeScript client**: a finished result is always sent, even when the lease seems over, so work that still counts isn't repeated. A slow answer to a claim no longer costs the lease. A sleep or a retry delay of more than ten years is an error that says so. Results may be exactly 1 MiB.
+- **TypeScript client**: a finished result is always sent, even when the lease seems over, so work that still counts isn't repeated. A job state it doesn't know reads as `"unknown"` instead of making a whole list unreadable. The outbox takes `onLost`, `onDuplicate` and `after`. A slow answer to a claim no longer costs the lease. A sleep or a retry delay of more than ten years is an error that says so. Results may be exactly 1 MiB.
+- **Rust client**: `retry_in` no longer turns a `fatal` error into one that is tried again. When a proxy refuses a result for its size, only that job fails, and for good. A handler no longer starts when its lease ran out before the claim was read.
 
 ## 0.2.0
 

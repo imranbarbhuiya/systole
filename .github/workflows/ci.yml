@@ -91,13 +91,15 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - run: cargo test --locked
-      - name: Test with the oldest server it supports
+      - id: old
+        uses: ./.github/actions/old-servers
+      - name: Test with every older server it supports
+        env:
+          PATHS: ${{ steps.old.outputs.paths }}
         run: |
-          mkdir "$RUNNER_TEMP/old"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/old.tar.gz" https://github.com/imranbarbhuiya/systole/releases/download/v0.1.0/systole-linux-amd64.tar.gz
-          echo "e8648f6e3ae7f1fc8ceafaf2cf93bd1ab8cc5210e747fbf0806605e7bd244f8f  $RUNNER_TEMP/old.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/old.tar.gz" -C "$RUNNER_TEMP/old"
-          SYSTOLE_OLD_SERVER=1 SYSTOLE_BIN="$RUNNER_TEMP/old/systole" cargo test --locked --test it
+          for old in ${PATHS//,/ }; do
+            SYSTOLE_OLD_SERVER="$("$old" version | awk '{print $NF}')" SYSTOLE_BIN="$old" cargo test --locked --test it
+          done
       - run: cargo doc --locked --no-deps
       - run: cargo publish --locked --dry-run
       - name: Test with the oldest Rust it supports
@@ -117,8 +119,12 @@ jobs:
           python-version: ${{ matrix.python }}
       - uses: ./.github/actions/setup-blood
       - run: blood build systole.app.main -o systole
+      - id: old
+        uses: ./.github/actions/old-servers
       - name: Build and test the Python wheel
         working-directory: sdk/python
+        env:
+          SYSTOLE_OLD_BINS: ${{ steps.old.outputs.paths }}
         run: |
           python -m pip install build mypy
           python -m build --wheel
@@ -156,5 +162,11 @@ jobs:
         working-directory: sdk/typescript
       - run: node --test --test-concurrency=2 "test/outbox*.test.ts"
         working-directory: sdk/typescript
+      - id: old
+        uses: ./.github/actions/old-servers
+      - run: node --test test/outcomes.test.ts
+        working-directory: sdk/typescript
+        env:
+          SYSTOLE_TEST_OLD_SERVERS: ${{ steps.old.outputs.paths }}
       - run: node test/outbox-load.ts
         working-directory: sdk/typescript

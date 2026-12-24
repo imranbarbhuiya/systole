@@ -1,8 +1,34 @@
 import { SystoleError, isApiErrorCode, type ApiErrorCode } from "./errors.ts";
 import type { Json } from "./json.ts";
 
-/** `scheduled` is a ready job whose time has not come yet. */
-export type JobState = "scheduled" | "ready" | "active" | "waiting" | "completed" | "failed" | "cancelled";
+/**
+ * `scheduled` is a ready job whose time has not come yet. A `held` one waits for a person, because
+ * nobody knows whether its last attempt did its work. A `blocked` one waits for other jobs.
+ * `unknown` stands for any state that only a newer server knows.
+ */
+export type JobState =
+  | "scheduled"
+  | "ready"
+  | "active"
+  | "waiting"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "held"
+  | "blocked"
+  | "unknown";
+
+/** What happens when a job's worker or webhook gets lost: another attempt, or `held` for a person. */
+export type OnLost = "retry" | "hold";
+
+/** A job that another one waits for, or waited for. */
+export interface AwaitedJob {
+  id: string;
+  /** How it ended, once that counted. Before that its state now. `null` if it was deleted. */
+  state: JobState | null;
+  /** Whether it still holds up the other job. */
+  waiting: boolean;
+}
 
 export interface Backoff {
   kind: "fixed" | "exponential";
@@ -24,6 +50,8 @@ export interface JobSummary {
   worker: string | null;
   leaseUntil: number | null;
   backoff: Backoff;
+  /** `null` before server 0.3, which always retries. `unknown` is a value from a newer server. */
+  onLost: OnLost | "unknown" | null;
   uniqueKey: string | null;
   schedule: string | null;
   createdAt: number;
@@ -33,7 +61,7 @@ export interface JobSummary {
   error: string | null;
 }
 
-/** A failed attempt. */
+/** A failed or held attempt. */
 export interface Attempt {
   attempt: number;
   worker: string;
@@ -48,12 +76,24 @@ export interface JobDetail extends JobSummary {
   attempts: Attempt[];
   steps: { key: string; result: Json }[];
   signals: { name: string; payload: Json }[];
+  /** The jobs that this one waits or waited for. `null` without any. */
+  after: AwaitedJob[] | null;
 }
 
 export interface Enqueued {
   id: string;
   /** A job with the same `uniqueKey` was already there, and `id` is that job. */
   duplicate: boolean;
+  /** That job now has the new values, because of `onDuplicate: "replace"`. */
+  replaced: boolean;
+}
+
+/** The answer to `enqueueManyThen`. */
+export interface EnqueuedThen {
+  /** In the order of the batch. */
+  jobs: Enqueued[];
+  /** The job that waits for them. */
+  then: Enqueued;
 }
 
 export interface Queue {
@@ -64,7 +104,17 @@ export interface Queue {
   maxActivePerGroup: number;
   rateLimit: { limit: number; perMs: number } | null;
   push: { url: string } | null;
-  counts: { ready: number; active: number; waiting: number; completed: number; failed: number; cancelled: number };
+  /** `held` and `blocked` are `0` before server 0.3. */
+  counts: {
+    ready: number;
+    active: number;
+    waiting: number;
+    completed: number;
+    failed: number;
+    cancelled: number;
+    held: number;
+    blocked: number;
+  };
   /** Since when the oldest job that could run has been able to. `null` without one, and before server 0.2. */
   oldestReadyAt: number | null;
 }
@@ -94,9 +144,22 @@ export interface Claimed {
   leaseUntil: number;
   steps: { key: string; result: Json }[];
   signals: { name: string; payload: Json }[];
+  after: AwaitedJob[] | null;
+  /** `null` if the server doesn't say. */
+  onLost: OnLost | "unknown" | null;
 }
 
-const STATES: ReadonlySet<string> = new Set<JobState>(["scheduled", "ready", "active", "waiting", "completed", "failed", "cancelled"]);
+const STATES: ReadonlySet<string> = new Set<JobState>([
+  "scheduled",
+  "ready",
+  "active",
+  "waiting",
+  "completed",
+  "failed",
+  "cancelled",
+  "held",
+  "blocked",
+]);
 
 function isState(value: string): value is JobState {
   return STATES.has(value);
@@ -159,11 +222,25 @@ export class Fields {
     return value.map((item) => read(new Fields(item, key)));
   }
 
+  /** One state that this version doesn't know must not make a whole list unreadable. */
   state(): JobState {
     const value = this.string("state");
-    if (!isState(value)) throw bad("state");
-    return value;
+    return isState(value) ? value : "unknown";
   }
+}
+
+function readOnLost(job: Fields): OnLost | "unknown" | null {
+  const value = job.stringOrNull("on_lost");
+  return value === null || value === "retry" || value === "hold" ? value : "unknown";
+}
+
+function readAfter(job: Fields): AwaitedJob[] | null {
+  if (job.json("after") === null) return null;
+  return job.list("after", (other) => ({
+    id: other.string("id"),
+    state: other.json("state") === null ? null : other.state(),
+    waiting: other.boolean("waiting"),
+  }));
 }
 
 export function readSummary(job: Fields): JobSummary {
@@ -185,6 +262,7 @@ export function readSummary(job: Fields): JobSummary {
       baseMs: backoff.number("base_ms"),
       maxMs: backoff.number("max_ms"),
     },
+    onLost: readOnLost(job),
     uniqueKey: job.stringOrNull("unique_key"),
     schedule: job.stringOrNull("schedule"),
     createdAt: job.number("created_at"),
@@ -212,11 +290,12 @@ export function readDetail(job: Fields): JobDetail {
     })),
     steps: job.list("steps", readStep),
     signals: job.list("signals", readSignal),
+    after: readAfter(job),
   };
 }
 
 export function readEnqueued(job: Fields): Enqueued {
-  return { id: job.string("id"), duplicate: job.boolean("duplicate") };
+  return { id: job.string("id"), duplicate: job.boolean("duplicate"), replaced: job.json("replaced") !== null && job.boolean("replaced") };
 }
 
 export function readClaimed(job: Fields): Claimed {
@@ -232,6 +311,8 @@ export function readClaimed(job: Fields): Claimed {
     leaseUntil: job.number("lease_until"),
     steps: job.list("steps", readStep),
     signals: job.list("signals", readSignal),
+    after: readAfter(job),
+    onLost: readOnLost(job),
   };
 }
 
@@ -253,6 +334,8 @@ export function readQueue(queue: Fields): Queue {
       completed: counts.number("completed"),
       failed: counts.number("failed"),
       cancelled: counts.number("cancelled"),
+      held: counts.numberOrNull("held") ?? 0,
+      blocked: counts.numberOrNull("blocked") ?? 0,
     },
     oldestReadyAt: queue.numberOrNull("oldest_ready_at"),
   };

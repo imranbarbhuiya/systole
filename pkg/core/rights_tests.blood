@@ -158,8 +158,9 @@ test "each kind of access allows its own ops and no others" {
             grant([right])?
             let mine = put(R, NewJob { queue: "a" })?
             for pair in ops_in("a") {
-                let then = pair.0 is .EnqueueThen { .. }
-                assert is_forbidden(ask(R, pair.0.clone())?) == (then || pair.1 != right)
+                // These two take a second right.
+                let two = pair.0 is .EnqueueThen { .. } | .PutSchedule { .. }
+                assert is_forbidden(ask(R, pair.0.clone())?) == (two || pair.1 != right)
             }
             let ops = ops_on(mine, 9)
             for i in 0..ops.len() {
@@ -167,9 +168,8 @@ test "each kind of access allows its own ops and no others" {
                 // To wait for a job takes a right to read it.
                 assert is_forbidden(ask(R, ops[i].clone())?) == (wants != right || i == 11)
             }
-            for op in [Op.DeleteSchedule { name: "none" }, .RunSchedule { name: "none" }] {
-                assert (ask(R, op.clone())? == refused(.NotFound)) == (right is .Manage)
-            }
+            assert (ask(R, .DeleteSchedule { name: "none" })? == refused(.NotFound)) == (right is .Manage)
+            assert is_forbidden(ask(R, .RunSchedule { name: "none" })?)
         }
     }
 }
@@ -211,6 +211,19 @@ test "a schedule belongs to the queue of its job" {
         assert is_forbidden(ask(R, .PutSchedule { schedule: NewSchedule { job: NewJob { queue: "b" }, ..mine } })?)
         assert ask(R, .RunSchedule { name: "mine" })? is .Enqueued(_)
         assert ask(R, .DeleteSchedule { name: "mine" })? is .Done
+    }
+}
+
+test "a schedule adds jobs, so it takes the right to" {
+    provide { TestDb } {
+        migrate()?
+        grant([.Enqueue, .Manage])?
+        let spec = NewSchedule { name: "s", timing: .Every { ms: 5_000 }, job: NewJob { queue: "a" } }
+        assert ask(R, .PutSchedule { schedule: spec.clone() })? is .Done
+        assert ask(R, .RunSchedule { name: "s" })? is .Enqueued(_)
+        grant([.Manage])?
+        assert is_forbidden(ask(R, .PutSchedule { schedule: spec })?) && is_forbidden(ask(R, .RunSchedule { name: "s" })?)
+        assert ask(R, .DeleteSchedule { name: "s" })? is .Done
     }
 }
 
@@ -288,6 +301,92 @@ test "lists leave out other queues, whatever the filter" {
     }
 }
 
+/// The slow way, to compare with.
+priv fn plainly(all: Vec<Job>, f: JobFilter) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for j in all {
+        if out.len().to_i64() == f.limit { break }
+        let same = match f.state { .None => true, .Some(s) => j.state == s || (s is .Ready && j.state is .Scheduled) }
+        if f.scope.covers(j.queue) && same && (f.queue ?? j.queue.clone()) == j.queue && (f.name ?? j.name.clone()) == j.name && j.id < (f.before ?? std.i64.MAX) { out.push(j.id) }
+    }
+    out
+}
+
+test "lists of some queues find jobs of every state far below other queues' jobs" {
+    provide { TestDb } {
+        migrate()?
+        // Every state twice, once with a group, in two of the caller's queues and one that isn't.
+        for queue in ["a", "a-1", "b"] {
+            // These finish in another order than they came, before and after others, and half get redacted.
+            let old = [put(R, NewJob { queue: queue.clone(), group: if i % 3 == 0 { .Some("g") } else { .None }, name: "n" })? for i in 0..12]
+            let early = [c.lease for c in take_all(R, queue, 8)?]
+            for i in 0..12 {
+                let id = if i < 8 { early[i].id } else { old[i] }
+                let now = R + 100 - i.to_i64() * 7 % 12
+                let _ = run(now, if i >= 8 { Op.Cancel { id } } else if i < 4 { .Complete { items: [Completion { lease: early[i] }] } } else { .Fail { lease: early[i], error: "x", retry: .Never } })?
+                if i % 2 == 0 { assert run(now, .Redact { id })? is .Moved(_) }
+                // From before migration 5.
+                if i % 4 > 1 { let _ = sql"UPDATE jobs SET rank = id WHERE id = $id".exec()? }
+            }
+            for group in [Option<str>.None, .Some("g")] {
+                let one = NewJob { queue: queue.clone(), group: group.clone(), name: "n" }
+                let first = put(R, one)?
+                for _ in 0..5 { let _ = put(R, one)? }
+                let leases = [c.lease for c in take_all(R, queue, 6)?]
+                for op in [
+                    Op.Complete { items: [Completion { lease: leases[0] }] }, .Fail { lease: leases[1], error: "x", retry: .Never },
+                    .Fail { lease: leases[2], error: "x", retry: .Hold }, .Cancel { id: leases[3].id }, .Wait { lease: leases[4], signal: .None, timeout_ms: 90_000 },
+                ] { let _ = run(R, op.clone())? }
+                let _ = put(R, NewJob { start: .After { delay_ms: 90_000 }, ..one.clone() })?
+                let _ = put(R, NewJob { after: .Some(After { jobs: [first + 5] }), ..one.clone() })?
+                let _ = put(R, NewJob { priority: 9, ..one.clone() })?
+                let _ = put(R, one)?
+            }
+            // The second round has claimed the first one's.
+            for priority in [0i64, 9] { let _ = put(R, NewJob { queue: queue.clone(), name: "n", priority })? }
+        }
+        let all: Vec<Job> = list_jobs(JobFilter { limit: 200 })?
+        assert all.len() == 102
+        let mine: Scope = .Only { rights: token([.Read]).rights }
+        // First alone, then below thousands of others, then as if the queues were so large that it
+        // pays to walk a bit further, and all the way.
+        for far in [0i64, 1, 40_000, 1_000_000] {
+            if far > 1 { let _ = sql"UPDATE queues SET completed = $far, failed = $far, cancelled = $far".exec()? }
+            if far == 1 { for _ in 0..3 { let _ = run(R, .Enqueue { jobs: [NewJob { queue: "b", name: "n" } for _i in 0..1_000] })? } }
+            for scope in [mine.clone(), .All] {
+                for queue in [Option<str>.Some("a"), .Some("a-1"), .None] {
+                    if scope is .All && queue is .None { continue }
+                    for state in [Option<State>.None, .Some(.Ready), .Some(.Scheduled), .Some(.Active), .Some(.Waiting), .Some(.Completed), .Some(.Failed), .Some(.Cancelled), .Some(.Held), .Some(.Blocked)] {
+                        for name in [Option<str>.None, .Some("n"), .Some("no")] {
+                            for before in [Option<i64>.None, .Some(47), .Some(17), .Some(1)] {
+                                for limit in [3i64, 200] {
+                                    let f = JobFilter { scope: scope.clone(), queue: queue.clone(), state, name: name.clone(), before, limit }
+                                    assert ids(f)? == plainly(all, f)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a token with as many queues as it can have lists its jobs" {
+    provide { TestDb } {
+        migrate()?
+        for i in 0..120 { let _ = put(R, NewJob { queue: "q$i" })? }
+        let _ = run(R, .Enqueue { jobs: [NewJob { queue: "b" } for _i in 0..1_000] })?
+        let _ = run(R, .Enqueue { jobs: [NewJob { queue: "b" } for _i in 0..1_000] })?
+        let _ = run(R, .Enqueue { jobs: [NewJob { queue: "b" } for _i in 0..1_000] })?
+        for beginnings in [false, true] {
+            let scope: Scope = .Only { rights: Rights { queues: ["q$i${if beginnings { "*" } else { "" }}" for i in 0..100], access: [.Read] } }
+            let got = ids(JobFilter { scope, limit: 200 })?
+            assert got.len() == if beginnings { 120 } else { 100 } && got[got.len() - 1] == 1
+        }
+    }
+}
+
 test "a token keeps its secret until it is renewed, and changes count at once" {
     provide { TestDb } {
         migrate()?
@@ -321,7 +420,12 @@ test "a token keeps its secret until it is renewed, and changes count at once" {
 test "what a token can't be" {
     provide { TestDb } {
         migrate()?
-        for queue in ["a*b", "**", "*a", "", "a\nb"] { assert is_invalid(run(R, .PutToken { token: token([.Read], ["a", queue.clone()]) })?) }
+        // Names end in more than one byte too.
+        for queue in ["café", "é", "é*", "日本*"] {
+            assert run(R, .PutToken { token: token([.Read], [queue.clone()]) })? is .Token(_) && list_tokens()?[0].rights.queues == [queue.clone()]
+        }
+        assert run(R, .DeleteToken { name: "app" })? is .Done
+        for queue in ["a*b", "**", "*a", "", "a\nb", "é*é", "a**"] { assert is_invalid(run(R, .PutToken { token: token([.Read], ["a", queue.clone()]) })?) }
         assert is_invalid(run(R, .PutToken { token: token([.Read], []) })?)
         assert is_invalid(run(R, .PutToken { token: token([]) })?)
         assert is_invalid(run(R, .PutToken { token: token([.Read], ["q$i" for i in 0..101]) })?)

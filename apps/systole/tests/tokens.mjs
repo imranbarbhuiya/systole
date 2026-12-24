@@ -27,7 +27,8 @@ const takes = {
   enqueue: ["ENQUEUE", "BATCH"],
   work: ["EVENTS", "CLAIM", "COMPLETE", "COMPLETE_MANY", "FAIL_JOB", "HEARTBEAT", "SAVE_STEP", "WAIT"],
   read: ["EVENTS", "JOBS", "JOB", "QUEUES", "QUEUE", "SCHEDULES"],
-  manage: ["CANCEL", "RETRY", "RUN", "SETTLE", "REDACT", "CANCEL_KEY", "RUN_KEY", "SIGNAL", "PATCH_QUEUE", "PUT_SCHEDULE", "DELETE_SCHEDULE", "RUN_SCHEDULE"],
+  manage: ["CANCEL", "RETRY", "RUN", "SETTLE", "REDACT", "CANCEL_KEY", "RUN_KEY", "SIGNAL", "PATCH_QUEUE", "PUT_SCHEDULE", "DELETE_SCHEDULE"],
+  "manage and enqueue": ["RUN_SCHEDULE"],
   metrics: ["METRICS"],
 };
 
@@ -181,7 +182,14 @@ try {
       const { queues } = await ok(other, "GET", "/v1/queues");
       assert.ok(queues.length > 0 && queues.every(q => q.name.startsWith("mine")));
     },
-    QUEUE: () => unnamed("GET", queue => "/v1/queues/" + queue),
+    QUEUE: async () => {
+      await unnamed("GET", queue => "/v1/queues/" + queue);
+      // The address can hold a secret.
+      await ok(main, "PUT", "/v1/queues/mine-push", { paused: true, push: { url: "http://127.0.0.1:9/hook?key=1", secret: "whsec_YWJj" } });
+      assert.equal((await ok(other, "GET", "/v1/queues/mine-push")).push, null);
+      assert.equal((await ok(main, "GET", "/v1/queues/mine-push")).push.url, "http://127.0.0.1:9/hook?key=1");
+      assert.ok((await ok(other, "GET", "/v1/queues")).queues.every(q => q.push === null));
+    },
     PATCH_QUEUE: async () => {
       await unnamed("PUT", queue => "/v1/queues/" + queue, () => ({ paused: true }));
       for (const push of [null, { url: "http://127.0.0.1:9/", secret: "whsec_YWJj" }]) await forbidden("PUT", "/v1/queues/mine", { push });
@@ -256,6 +264,24 @@ try {
       } else assert.equal((await bare(narrow[right])).status === 403, !allowed, route.id + " with " + right);
     }
   }
+  // A schedule adds jobs, and `manage` alone can't.
+  await forbidden("PUT", "/v1/schedules/own", { ...every, job: { queue: "mine" } }, narrow.manage);
+  const planner = await add("planner", ["mine"], ["enqueue", "manage"]);
+  await ok(planner, "PUT", "/v1/schedules/own", { ...every, job: { queue: "mine" } });
+  await forbidden("POST", "/v1/schedules/own/run", undefined, narrow.manage);
+  await ok(planner, "POST", "/v1/schedules/own/run");
+  const runs = async token => JSON.stringify(await tool(token, "run_schedule", { name: "own" }));
+  assert.match(await runs(narrow.manage), /no right/);
+  assert.doesNotMatch(await runs(planner), /isError":true|"error"/);
+  await ok(narrow.manage, "DELETE", "/v1/schedules/own");
+  await ok(main, "DELETE", "/v1/tokens/planner");
+
+  // Names of every script, and as many as fit.
+  const far = await add("far", ["café", "日本*", ...Array.from({ length: 98 }, (_, i) => "far-" + i)], ["read"]);
+  const { id: coffee } = await ok(main, "POST", "/v1/jobs", { queue: "café" });
+  assert.deepEqual((await ok(far, "GET", "/v1/jobs")).jobs.map(j => j.id), [coffee]);
+  await ok(main, "POST", `/v1/jobs/${coffee}/cancel`);
+  await ok(main, "DELETE", "/v1/tokens/far");
   for (const token of [main, other]) assert.equal((await call(token, "GET", "/v1/nothing")).status, 404);
   assert.equal((await call("", "GET", "/v1/nothing")).status, 401);
   const jobs = await ok(main, "GET", "/v1/jobs?queue=" + secret);
@@ -331,6 +357,12 @@ try {
   assert.equal(cli(main, "token", "remove", "bill ing").status, 0);
   assert.match(cli(main, "token", "remove", "bill ing").stderr, /404/);
   await s.stop();
+
+  for (const bad of [main + "\n", " ", "a b"]) {
+    const r = spawnSync(binary, ["serve", "--addr", "127.0.0.1:0", "--data", join(dir, "never.db")], { env: { ...process.env, SYSTOLE_TOKEN: bad }, encoding: "utf8", timeout: 10_000 });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /SYSTOLE_TOKEN has a space/);
+  }
 
   // Without SYSTOLE_TOKEN every local caller is let in, so a token would only pretend to limit one.
   s = await start(dir);

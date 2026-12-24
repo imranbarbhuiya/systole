@@ -2,7 +2,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use systole::{Backoff, Client, Code, Error, JobFilter, JobState, NewJob, NewSchedule, QueueSettings};
 
-use crate::harness::{Fault, Network, Server, TOKEN, answer, get, ms};
+use crate::harness::{Fault, Network, Server, TOKEN, answer, get, ms, older_than};
 
 fn code<T: std::fmt::Debug>(outcome: Result<T, Error>) -> Code {
     outcome.unwrap_err().code().expect("a code from the server").clone()
@@ -97,7 +97,11 @@ async fn a_lost_answer_repeats_an_enqueue_only_with_a_unique_key() {
     assert!(client.retry("1").await.is_err());
     assert!(client.run_schedule("s").await.is_err());
     assert!(client.delete_schedule("s").await.is_err());
-    assert_eq!(network.sent().len(), 4);
+    assert!(client.run_job("1").await.is_err());
+    assert!(client.settle("1", &()).await.is_err());
+    assert!(client.cancel_by_key("q", "k").await.is_err());
+    assert!(client.run_by_key("q", "k").await.is_err());
+    assert_eq!(network.sent().len(), 8);
     network.fault_once("/signals/", Fault::Unanswered);
     let id = &client.jobs(JobFilter::new()).await.unwrap()[0].id;
     client.signal(id, "go", &1).await.unwrap();
@@ -220,15 +224,14 @@ async fn queues_and_schedules() {
     assert_eq!(code(client.run_schedule("weekdays").await), Code::NotFound);
 }
 
-/// Servers before 0.2 refuse groups, and leave them out of their answers. `SYSTOLE_OLD_SERVER` says
-/// that this is one, so that a new server can't pass for an old one.
+/// Servers before 0.2 refuse groups, and leave them out of their answers.
 #[tokio::test]
 async fn groups() {
     let server = Server::start().await;
     let client = server.client();
     let in_group = || NewJob::new("q").group("customer / 42");
     let cap = QueueSettings::new().max_active_per_group(2);
-    if std::env::var_os("SYSTOLE_OLD_SERVER").is_some() {
+    if older_than(2) {
         assert_eq!(code(client.enqueue(in_group()).await), Code::Invalid);
         assert_eq!(code(client.update_queue("q", cap).await), Code::Invalid);
         let id = client.enqueue(NewJob::new("q")).await.unwrap().id;

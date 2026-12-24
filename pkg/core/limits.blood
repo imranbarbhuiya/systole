@@ -168,7 +168,7 @@ priv fn check_secret(what: str, secret: str) fails { Refusal } {
 /// A queue's name, or the beginning of names with a `*` at its end.
 priv fn check_pattern(who: str, q: str) fails { Refusal } {
     check_name("queue", q)?
-    if q[0..q.len() - 1].contains("*") { fail invalid("$who can name queues with a * only at the end") }
+    if q.split("*").len() > 2 || (q.contains("*") && !q.ends_with("*")) { fail invalid("$who can name queues with a * only at the end") }
 }
 
 priv fn matches_any(patterns: Vec<str>, queue: str) -> bool {

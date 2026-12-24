@@ -311,7 +311,7 @@ priv struct AlertJobRow {
 }
 
 /// The message that is due the longest. It is due again in a minute, in case nobody says how it went.
-priv fn take_alert(mut g: Group) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+priv fn take_alert(mut g: Group) -> Reply needs { sql.Db } fails { sql.Error } {
     drop_watches(mut g)?
     let .Some(due) = next_due(g.now_ms)? else { return .Alert { message: .None } }
     if due.1 > 0 { return .Alert { message: .None } }
@@ -371,7 +371,7 @@ priv fn first_line(text: str) -> str {
 priv struct Sending { priv every_ms: i64, priv pending: i64, priv tries: i64, priv quiet_until: i64 }
 
 /// How a delivery went. `error` is why it failed.
-priv fn alert_sent(mut g: Group, id: i64, batch: i64, error: Option<str>) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+priv fn alert_sent(mut g: Group, id: i64, batch: i64, error: Option<str>) -> Reply needs { sql.Db } fails { sql.Error } {
     drop_watches(mut g)?
     let found = sql"SELECT every_ms, pending, tries, quiet_until FROM alerts WHERE id = $id AND sending = $batch".query_opt<Sending>()?
     // It was deleted, or an earlier delivery of the same message has already said so.

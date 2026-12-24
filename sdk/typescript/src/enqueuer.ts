@@ -1,4 +1,4 @@
-import { isBadRequest, SystoleError } from "./errors.ts";
+import { hasCode, isBadRequest, SystoleError } from "./errors.ts";
 import type { Transport } from "./http.ts";
 import { byteLength } from "./json.ts";
 import { Fields, readEnqueued, type Enqueued } from "./wire.ts";
@@ -72,7 +72,8 @@ export class Enqueuer {
         else item.reject(new SystoleError("unexpected_response", "The server skipped a job"));
       });
     } catch (error) {
-      if (items.length > 1 && isBadRequest(error)) {
+      // `conflict`: too many jobs wait for one that is in some `after`.
+      if (items.length > 1 && (isBadRequest(error) || hasCode(error, "conflict"))) {
         // The server added none of them. Halve until the bad one is alone with its error.
         const half = items.length >> 1;
         await this.#send(items.slice(0, half));

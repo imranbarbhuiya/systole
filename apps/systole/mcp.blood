@@ -1,7 +1,7 @@
 namespace systole.app
 
 priv fn tool(mut out: str, scope: systole.core.Scope, name: str, description: str, read: bool, props: str, required: str) {
-    if !(tool_right(name) is .Some(right) && scope.has(right)) { return }
+    if !may_use(scope,name) { return }
     if !out.ends_with("[") { out.push(",") }
     let destructive = name == "cancel_job" || name == "redact_job"
     out.push("{\"name\":\"$name\",\"description\":${json(description)},")
@@ -17,6 +17,11 @@ priv fn tool_right(name: str) -> Option<systole.core.Right> {
         "retry_job" | "cancel_job" | "run_job" | "settle_job" | "redact_job" | "pause_queue" | "resume_queue" | "send_signal" | "run_schedule" => .Some(.Manage),
         _ => .None,
     }
+}
+
+/// Running a schedule adds a job.
+priv fn may_use(scope: systole.core.Scope, name: str) -> bool {
+    tool_right(name) is .Some(right) && scope.has(right) && (name != "run_schedule" || scope.has(.Enqueue))
 }
 
 /// Only the tools that the caller may use.
@@ -50,8 +55,8 @@ priv fn tools_json(scope: systole.core.Scope) -> str {
 priv fn invoke(ch: std.sync.Channel<Request>, who: Who, name: str, args: std.json.Cursor)
     -> Answer needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { std.json.Bad }
 {
-    let right = tool_right(name) ?? fail bad("known tool")
-    if !who.scope.has(right) { return forbidden("This token has no right to this") }
+    if tool_right(name) is .None { fail bad("known tool") }
+    if !may_use(who.scope,name) { return forbidden("This token has no right to this") }
     if name == "list_queues" || name == "list_schedules" {
         fields(args,[])?
         return read_request(who,if name == "list_queues" { QUEUES } else { SCHEDULES },"",[])

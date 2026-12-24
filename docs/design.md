@@ -20,7 +20,7 @@ HTTP reactor ── worker threads ── ops channel ──> writer (one thread
      │                 ^                              │ BEGIN, apply up to 512 ops, COMMIT + flush
      │                 └───────── replies ────────────┘ then reply, wake the reactor and queue hints
      └── SSE hub (idle workers and dashboards wait here, no thread each)
-readers (read-only SQLite connections) answer GETs
+readers (read-only SQLite connections) answer GETs, and lists for app tokens on one of their own
 ```
 
 **Group commit.** The writer takes one op, then everything already queued (up to 512), and commits them together. One flush pays for the whole group. It never sleeps to make a group bigger.
@@ -160,6 +160,8 @@ Migration 5 adds these. A server without alerts never writes to them, and reads 
 
 Migration 5 adds the three times of a queue. A job that finished before it has its id as `rank`. The next ticks give it the time instead, at most 256 for each queue and state in a second, so for a while such jobs can outlive a time that is set shorter than before.
 
+A list of a queue's jobs has no index of its own. It looks through the newest 2,048 ids first, which often fills the page, and reads the rest by queue and state through `jobs_ready`. In most states a job's `rank` isn't its id, so that reads all entries of the queue in those states: about 15 ms for 200,000. With so many it first walks further down the ids, up to a sixteenth of their number. It never goes by the time a job finished or was added, since the clock can go back. A token for more than 50 queues, or one that filters by name, walks on through the ids instead, up to 65,536 at a time, so its lists take longer the rarer the match.
+
 `migrate` upgrades an older file and refuses one that a newer version wrote. Older versions refuse a file with tables they don't know during schema inspection.
 
 Core checks stored states, limits and times when it reads them. A value it can't have written is a database error, not a crash.
@@ -290,10 +292,10 @@ A queue gets a `ready` event whenever a claim that would have found nothing may 
 | `enqueue` | Add jobs, also in place of one with the same unique key |
 | `work` | Claim jobs, and everything a lease allows. Listen for ready and cancelled jobs |
 | `read` | Jobs, queues, schedules and all events |
-| `manage` | Cancel, retry, run, settle, redact and signal jobs, schedules, and the settings of a queue except `push` |
+| `manage` | Cancel, retry, run, settle, redact and signal jobs, delete schedules, and the settings of a queue except `push`. Saving or starting a schedule adds jobs, so it takes `enqueue` too |
 | `metrics` | `/metrics`, which covers all queues |
 
-A token has 1 to 100 queues, each a name or the beginning of names with a `*` at its end, so a queue whose own name has a `*` can only be reached through a beginning. One with nothing but `metrics` needs no queue. There can be 1,000 tokens. Only the main token may set `push` and alerts, because those make the server call an address, and manage tokens.
+A token has 1 to 100 queues, each a name or the beginning of names with a `*` at its end, so a queue whose own name has a `*` can only be reached through a beginning. One with nothing but `metrics` needs no queue. There can be 1,000 tokens. Only the main token may set `push` and alerts, because those make the server call an address, and manage tokens. Other tokens see `push` as `null`, since an address can hold a secret.
 
 Everything of another queue looks as if it didn't exist:
 
@@ -307,6 +309,8 @@ Three things are the whole server's and can be noticed: job ids count up over al
 The text of a token is `systole_` and 32 random bytes in hex. The file has only its SHA-256, and requests are looked up by that hash, so the time an answer takes says nothing about how close a guess was. `PUT` for an existing name changes what its token may do and keeps the text; `renew` makes a new text, and the old one stops working.
 
 The server checks each request twice. At the head it asks memory whether the token opens the route at all, from the table in `routes.blood`, where a route that isn't listed takes the main token. The writer then looks the token up again in the transaction of the op and settles its rights before the first write, so an op that comes after a change in the queue of writes already meets the new rights. The memory changes after that commit and before its answer: once `PUT` or `DELETE` has answered, every new request meets the change, and open event streams of that token are closed.
+
+Job lists and MCP requests with an app's token go to a reader of their own with 16 places, and get `overloaded` when those are taken. So an app that asks for one list after another can't hold up the other readers, `/readyz` or the dashboard.
 
 Without `SYSTOLE_TOKEN` the server lets every local caller in, so a token would only seem to limit one. `/v1/tokens` is a `conflict` then, and tokens made earlier are ignored.
 
@@ -381,7 +385,7 @@ Two deliveries run at once, each for at most 10 s, in tasks of their own. The wr
 - Automatic checkpoints stay on. Nothing has to be switched back after a failure: when the reader closes, they go on.
 - The log is copied last and up to its end at that time, so every commit from before the request is in the copy. A half-written frame at the end doesn't count, as after a crash.
 - The copy lies beside the database as `<database>.backup-unfinished`, mode 0600. The log is folded in there, then SQLite opens it with its full check and runs `integrity_check`. Before the first byte is sent the file loses its name, so nothing is left whatever happens later. The start removes what a crash leaves, after it has the lock.
-- One at a time, another gets a `conflict`. It is also a `conflict` if the disk lacks room for the main file, twice the log and 64 MiB, or runs short of it on the way: a commit that finds the disk full stops the server. It gives up with `overloaded` if the log passes 512 MiB, since commits fail at 1 GiB.
+- One at a time, another gets a `conflict`. It is also a `conflict` if the disk lacks room for the main file, twice the log and 64 MiB, or runs short of it on the way. While it is sent, the server breaks it off once less than 64 MiB is free: a commit that finds the disk full stops the server. It gives up with `overloaded` if the log passes 512 MiB, since commits fail at 1 GiB.
 - It gives up when the client leaves or takes nothing for a minute, and when the server stops. The answer is chunked and then ends without its last chunk, so the client can tell.
 - Without a main token it is a `conflict`, because any local program could take everything.
 
@@ -406,7 +410,7 @@ systole mcp | version
 
 ## Security
 
-- Listens on `127.0.0.1:7717`. It refuses to listen anywhere else without `SYSTOLE_TOKEN`.
+- Listens on `127.0.0.1:7717`. It refuses to listen anywhere else without `SYSTOLE_TOKEN`, and to start with one that has a space or a control character, which no header could carry.
 - With a token set, everything except `/healthz` and the dashboard's own page needs `Authorization: Bearer` with the main token or [an app's](#tokens-for-apps). That page holds no data. It asks for the token and keeps it in session storage. Compare the main token in constant time.
 - Without a token, the server checks `Host` and `Origin` so a web page can't reach it through the browser.
 - No TLS: Blood's is unaudited. Put Caddy or nginx in front.

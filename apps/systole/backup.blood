@@ -244,12 +244,17 @@ priv fn backup_head() -> http.ResponseHead fails { http.InvalidHeader } {
         .with_header("Cache-Control","no-store")?
 }
 
-/// Hands a piece to the reactor. `false` when nobody takes it any more.
-priv fn offer_piece(backup: Backup, handle: Control, move piece: Piece) -> bool needs { std.sys.Clock, Surroundings } {
+/// Hands a piece to the reactor. `false` when nobody takes it any more, or when the disk runs full:
+/// the copy takes up its space until all of it is sent, and jobs need what is left.
+priv fn offer_piece(backup: Backup, handle: Control, copy: std.os.Fd, move piece: Piece) -> bool needs { std.sys.Clock, std.sys.Stdio, Surroundings } {
     let next = move piece
     let since = std.sys.Clock.now()
     while true {
         if Surroundings.given_up() { return false }
+        if (try check_room(copy,0)).is_err() {
+            std.sys.Stdio.eprintln("Backup stopped, because the disk is nearly full")
+            return false
+        }
         match backup.pieces.try_send(move next) {
             .Ok(_) => { wake_server(handle); return true },
             .Err(e) => next = match move e { .Full(p) => move p, .Closed(_) => return false },
@@ -260,7 +265,7 @@ priv fn offer_piece(backup: Backup, handle: Control, move piece: Piece) -> bool 
     false
 }
 
-priv fn send_copy(backup: Backup, handle: Control, copy: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Clock, Surroundings } fails { std.sys.IoError } {
+priv fn send_copy(backup: Backup, handle: Control, copy: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Surroundings } fails { std.sys.IoError } {
     let len = std.sys.Fs.size(copy)?
     let at: u64 = 0
     let buf = std.bytes.Bytes.new()
@@ -268,10 +273,10 @@ priv fn send_copy(backup: Backup, handle: Control, copy: std.os.Fd) -> bool need
         buf.clear()
         let n = std.sys.Fs.read_at(copy,at,std.num.min(PIECE_BYTES,len - at),mut buf)?
         if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } }
-        if !offer_piece(backup,handle,.Data(buf.view_of().to_vec())) { return false }
+        if !offer_piece(backup,handle,copy,.Data(buf.view_of().to_vec())) { return false }
         at += n
     }
-    if !offer_piece(backup,handle,.End) { return false }
+    if !offer_piece(backup,handle,copy,.End) { return false }
     let since = std.sys.Clock.now()
     while !backup.taken.load(.Acquire) {
         if Surroundings.given_up() || std.sys.Clock.now() - since > STALLED_NS { return false }
@@ -302,7 +307,7 @@ priv fn back_up(backup: Backup, handle: Control, path: str, move job: http.Offlo
     let sent = send_copy(backup,handle,copy) catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("Backup failed ($kind)")
-            let _ = offer_piece(backup,handle,.Broken)
+            let _ = offer_piece(backup,handle,copy,.Broken)
             return .Failed
         },
     }

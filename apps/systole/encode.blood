@@ -209,6 +209,11 @@ priv fn jobs_json(jobs: Vec<systole.core.Job>) -> str {
     out
 }
 
+/// The address of a push queue can hold a secret, so only the main token sees it.
+priv fn seen_by(who: Who, q: systole.core.Queue) -> systole.core.Queue {
+    if who.scope is .All { q.clone() } else { systole.core.Queue { push: .None, ..q.clone() } }
+}
+
 priv fn queue_json(q: systole.core.Queue, oldest: Option<i64>) -> str {
     let c = q.counts
     let rate = if q.rate is .Some(r) { "{\"limit\":${r.limit},\"per_ms\":${r.per_ms}}" } else { "null" }

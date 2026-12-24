@@ -5,7 +5,7 @@ import inspect
 import threading
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
-from typing import TypeVar, overload
+from typing import Any, TypeVar, overload
 
 from . import _wire as wire
 from ._http import Transport, backoff
@@ -49,6 +49,12 @@ class Run:
         self.claimed_at = job.lease_until - lease_ms
         self.received = self.loop.time()
         self.expires = asked + lease_ms / 1000
+        # The server holds this job when the lease ends, and still takes calls with the lease after that.
+        self.goes_on = job.on_lost == "hold"
+        self.lapsed = False  # Ended only by our own clock, so the server may still count the lease.
+        self.quieting = False
+        self.sending = 0
+        self.silent = asyncio.Event()
         self.steps = {step.key: step.result for step in job.steps}
         self.unsaved: dict[str, bytes] = {}
         self.signals = {signal.name: signal.payload for signal in job.signals}
@@ -82,7 +88,7 @@ class Run:
             self._deadline.cancel()
             if self._beat and self._beat is not asyncio.current_task(self.loop):
                 self._beat.cancel()
-            if self.completion:
+            if self.completion and not self.lapsed:
                 self.completion.cancel()
             # A thread blocked on the loop must be released before the client closes.
             if self.calls:
@@ -91,27 +97,88 @@ class Run:
                 if task is not asyncio.current_task(self.loop):
                     task.cancel()
 
+    @property
+    def expired(self) -> bool:
+        """Is the lease over by our own clock?"""
+        return self.loop.time() >= self.expires
+
     def _expire(self) -> None:
-        if self.loop.time() >= self.expires:
-            self.close(LeaseLostError("No heartbeat was confirmed before the lease ended"))
-        else:
+        if not self.expired:
             self._deadline = self.loop.call_at(self.expires, self._expire)
+        elif self.ended is None and not self.goes_on:
+            self.lapsed = True
+            self.close(LeaseLostError("No heartbeat was confirmed before the lease ended"))
 
     def ensure_lease(self) -> None:
-        if self.ended is None and self.loop.time() >= self.expires:
+        if self.ended is None and self.expired:
             self._expire()
         if self.ended is not None:
             raise self.ended
 
+    async def confirm(self) -> None:
+        """Wait until the server confirms a lease that is over by our own clock.
+
+        Work that already runs may go on, but a person may have given the job to another worker. So
+        nothing new starts before that.
+        """
+        while True:
+            self.ensure_lease()
+            if self.reason:
+                raise self.reason
+            if not self.expired:
+                return
+            self.check()
+            if self._beat:
+                await asyncio.wait([self._beat])
+            if self.expired:
+                try:
+                    async with asyncio.timeout(self.lease_ms / 10000):
+                        await self.interrupted.wait()
+                except TimeoutError:
+                    pass
+
+    async def _send(self, *args: Any, **options: Any) -> dict[str, JSON]:
+        """Make a request that uses the lease."""
+        self.sending += 1
+        try:
+            return await self.http.request(*args, retries=0, **options)
+        finally:
+            self.sending -= 1
+            if not self.sending:
+                self.silent.set()
+
+    async def _quiet(self) -> None:
+        """Stop the heartbeats and wait for every request that is out.
+
+        Holding a job ends its lease, so nothing may come after it: the result of a step, for one, would
+        be lost.
+        """
+        self.quieting = True
+        self._timer.cancel()
+        while self.sending:
+            self.silent.clear()
+            await self.silent.wait()
+
+    async def hold(self, error: str) -> None:
+        """Leave the job for a person, because nobody knows whether its work happened."""
+        await self._quiet()
+        try:
+            await self.write("fail", error=error, hold=True)
+        except SystoleError as refusal:
+            if refusal.code != "invalid":
+                raise
+            note = "\n(Failed for good, because this server can't hold jobs)"
+            await self.write("fail", error=error + note, retry=False)
+
     def check(self) -> None:
-        if not self.ended and (not self._beat or self._beat.done()):
+        if not self.ended and not self.quieting and (not self._beat or self._beat.done()):
             self._timer.cancel()
             self._beat = self.loop.create_task(self._heartbeat())
 
     async def _heartbeat(self, progress: int | None = None) -> None:
-        if self.ended:
+        if self.ended or self.quieting:
             return
-        if self.loop.time() >= self.expires:
+        if self.expired and not self.goes_on:
             self._expire()
             return
         body = {"lease": self.job.lease, "lease_ms": self.lease_ms}
@@ -120,12 +187,10 @@ class Run:
         asked = self.loop.time()
         delay = self.lease_ms / 3000
         try:
-            answer = await self.http.request(
-                "POST", self.path + "heartbeat", wire.encode(body), retries=0, timeout=delay
-            )
+            answer = await self._send("POST", self.path + "heartbeat", wire.encode(body), timeout=delay)
             if wire.read(answer, "cancelled", bool):
                 self.close(JobCancelledError("The job was cancelled"))
-            elif not self.ended and self.loop.time() < self.expires:
+            elif not self.ended and (self.goes_on or not self.expired):
                 self.expires = max(self.expires, asked + self.lease_ms / 1000)
         except SystoleError as error:
             if error.code in ("lease_lost", "not_found"):
@@ -135,36 +200,43 @@ class Run:
             elif progress is not None and not (error.outcome_unknown or error.code == "overloaded"):
                 raise
             delay = self.lease_ms / 10000
-        if progress is None and not self.ended:
+        if progress is None and not self.ended and not self.quieting:
             self._timer = self.loop.call_later(delay, self.check)
 
     async def progress(self, value: int) -> None:
         if type(value) is not int or not 0 <= value <= 100:
             raise ValueError("Progress must be an integer from 0 to 100")
+        if self.quieting:
+            raise LeaseLostError("The handler is already over")
         await self._heartbeat(value)
         self.ensure_lease()
 
     async def write(self, action: str, **values: object) -> dict[str, JSON]:
-        """A lease fences retries. Stop at its deadline even during an outage."""
+        """A lease fences retries. Stop at its deadline even during an outage.
+
+        How the job ended is tried once to its end even after that. The server may still count the lease,
+        and would otherwise not learn what happened.
+        """
         if action == "fail" and isinstance(text := values.get("error"), str):
             values["error"] = text.encode(errors="backslashreplace").decode()
         return await self._write(action, wire.encode({"lease": self.job.lease, **values}))
 
     async def _write(self, action: str, body: bytes) -> dict[str, JSON]:
         step = action.startswith("steps/")
+        last = action in ("complete", "fail")
         unsure = False
         failures = 0
         while True:
-            self.ensure_lease()
+            if not (last and failures == 0 and (self.ended is None or self.lapsed)):
+                self.ensure_lease()
+            if self.quieting and not last:
+                raise LeaseLostError("The handler is already over")
+            timeout = min(self.http.timeout, self.lease_ms / 2000)
+            if not last and not self.goes_on:
+                timeout = min(timeout, max(0.001, self.expires - self.loop.time()))
             try:
-                answer = await self.http.request(
-                    "PUT" if step else "POST",
-                    self.path + action,
-                    body,
-                    retries=0,
-                    timeout=min(
-                        self.http.timeout, self.lease_ms / 2000, max(0.001, self.expires - self.loop.time())
-                    ),
+                answer = await self._send(
+                    "PUT" if step else "POST", self.path + action, body, timeout=timeout
                 )
                 if step:
                     if "result" not in answer:
@@ -175,7 +247,8 @@ class Run:
             except SystoleError as error:
                 if error.code == "lease_lost" and unsure and not step:
                     # A successful wait or fail ends the lease. A lost reply can hide that success.
-                    self.ensure_lease()
+                    if not last:
+                        self.ensure_lease()
                     return {}
                 if error.code in ("lease_lost", "not_found"):
                     if not self.ended and step:
@@ -196,7 +269,7 @@ class Run:
     @contextmanager
     def step(self, key: str) -> Iterator[None]:
         _key(key)
-        if self.loop.time() >= self.expires:
+        if self.expired and not self.goes_on:
             raise LeaseLostError("The lease expired before starting this step")
         if self.reason:
             raise self.reason
@@ -223,7 +296,7 @@ class Run:
         try:
             answer = await self._write("steps/" + wire.segment(key), self.unsaved[key])
         except SystoleError as error:
-            if error.code in ("invalid", "too_large"):
+            if error._bad_request:
                 del self.unsaved[key]  # Never saved as it is. Other work may have a result that fits.
             raise
         self.ensure_lease()
@@ -293,6 +366,11 @@ class _Context:
         self.group = job.group
         self.attempt = job.attempt
         self.max_attempts = job.max_attempts
+        #: The jobs that this one waited for, with how each ended. None without any.
+        self.after = job.after
+        #: What happens to the job when its worker is lost: "hold" keeps it for a person instead of running
+        #: it again. None before server 0.3.
+        self.on_lost = job.on_lost
 
     @property
     def cancelled(self) -> bool:
@@ -315,6 +393,8 @@ class AsyncContext(_Context):
         await self._run.progress(value)
 
     async def step(self, key: str, fn: Callable[[], object]) -> JSON:
+        if self._run.goes_on:
+            await self._run.confirm()
         with self._run.step(key):
             if key in self._run.steps:
                 return self._run.steps[key]
@@ -383,6 +463,8 @@ class Context(_Context):
         self._call(lambda: self._run.progress(value))
 
     def step(self, key: str, fn: Callable[[], object]) -> JSON:
+        if self._run.goes_on and self._run.expired:
+            self._call(self._run.confirm)
         with self._run.step(key):
             if key in self._run.steps:
                 return self._run.steps[key]

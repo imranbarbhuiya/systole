@@ -88,6 +88,32 @@ export class JobError extends Error {
   }
 }
 
+/**
+ * Throw this from a handler when you can't tell whether its work happened. The job is then `held`
+ * until a person settles, retries or cancels it. If the server can't be reached until the lease is
+ * over, it doesn't hear of this, and only a job with `onLost: "hold"` is sure not to run again. A
+ * server before 0.3 can't hold jobs, so there it fails for good.
+ *
+ * Nothing else a handler throws holds its job, so look for these cases yourself: a request that
+ * timed out, lost its connection or was aborted after it was sent, an answer you can't read, a 5xx
+ * from something in between, or a `SystoleError` with `outcomeUnknown`.
+ */
+export class OutcomeUnknownError extends Error {
+  override readonly name = "OutcomeUnknownError";
+}
+
+/** Whether the handler asked to hold the job, also through errors that it wrapped around that. */
+export function asksToHold(error: unknown): boolean {
+  const errors = new Set([error]); // The loop also visits what it adds, and each error only once.
+  for (const one of errors) {
+    if (one instanceof OutcomeUnknownError) return true;
+    if (!(one instanceof Error) || one instanceof JobError) continue; // A `JobError` is a decision of its own.
+    errors.add(one.cause);
+    if (one instanceof AggregateError) for (const inner of one.errors) errors.add(inner);
+  }
+  return false;
+}
+
 /** `ctx.signal.reason` when somebody cancelled the job. */
 export class JobCancelledError extends Error {
   override readonly name = "JobCancelledError";
@@ -100,7 +126,8 @@ export class LeaseLostError extends Error {
 
 /**
  * `ctx.signal.reason` when `stop()` ran out of time. Throw it from the handler to put the job back
- * without using up an attempt.
+ * without using up an attempt. A job with `onLost: "hold"` is held instead, because it was cut off in
+ * the middle.
  */
 export class WorkerStoppedError extends Error {
   override readonly name = "WorkerStoppedError";

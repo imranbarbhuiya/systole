@@ -1,9 +1,10 @@
 export { Systole } from "./client.ts";
-export type { JobFilter, JobOptions, JobSettings, NewJob, NewSchedule, QueueSettings, SystoleOptions } from "./client.ts";
+export type { After, JobFilter, JobOptions, JobSettings, NewJob, NewSchedule, QueueSettings, SystoleOptions, When } from "./client.ts";
 export {
   JobCancelledError,
   JobError,
   LeaseLostError,
+  OutcomeUnknownError,
   SwallowedParkError,
   SystoleError,
   WorkerStoppedError,
@@ -19,4 +20,4 @@ export { WebhookVerificationError, verifyWebhook } from "./webhook.ts";
 export type { PushedJob, VerifyWebhookOptions } from "./webhook.ts";
 export { Worker } from "./worker.ts";
 export type { Handler, Handlers, WorkerOptions } from "./worker.ts";
-export type { Attempt, Backoff, Enqueued, JobDetail, JobState, JobSummary, Queue, Schedule } from "./wire.ts";
+export type { Attempt, AwaitedJob, Backoff, Enqueued, EnqueuedThen, JobDetail, JobState, JobSummary, OnLost, Queue, Schedule } from "./wire.ts";

@@ -5,5 +5,6 @@
 mod client;
 mod crash;
 mod harness;
+mod outcomes;
 mod worker;
 mod workflow;

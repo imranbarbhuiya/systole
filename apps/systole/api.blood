@@ -92,11 +92,11 @@ priv fn read_api(who: Who, route: u32, arg: str, pairs: Vec<(str,str)>) -> Answe
         let name = named(arg.clone())?
         if !who.scope.covers(name) { return no_queue(name) }
         let q = systole.core.find_queue(name)? ?? return missing()
-        return Answer { body: queue_json(q,oldest_in(q)?) }
+        return Answer { body: queue_json(seen_by(who,q),oldest_in(q)?) }
     }
     if route == QUEUES {
         let queues = systole.core.list_queues()?
-        return Answer { body: queues_json([(q.clone(),oldest_in(q)?) for q in queues if who.scope.covers(q.name)]) }
+        return Answer { body: queues_json([(seen_by(who,q),oldest_in(q)?) for q in queues if who.scope.covers(q.name)]) }
     }
     if route == SCHEDULES {
         let all = systole.core.list_schedules()?

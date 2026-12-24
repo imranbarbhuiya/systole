@@ -16,7 +16,9 @@ from ._http import Transport
 from ._wire import encode, segment
 from .errors import SystoleError
 from .models import (
+    JSON,
     Enqueued,
+    EnqueuedThen,
     Job,
     JobFilter,
     JobOptions,
@@ -28,6 +30,7 @@ from .models import (
     Schedule,
     ScheduleSettings,
     Validator,
+    When,
 )
 
 P = ParamSpec("P")
@@ -74,24 +77,60 @@ class AsyncClient:
         return body
 
     async def enqueue(self, queue: str, payload: object = None, **options: Unpack[JobOptions]) -> Enqueued:
-        """Add a job. Concurrent calls share requests and each gets its own answer."""
-        body = self._job({"queue": queue, "payload": payload, **options})
-        return await self._batches[body.get("unique_key") is not None].add(encode(body))
+        """Add a job. Concurrent calls share requests and each gets its own answer.
+
+        on_lost="hold" holds the job when its worker gets lost, for work that must not silently run
+        twice. on_duplicate="replace" puts the new values into the job that has the unique_key, as long
+        as no worker has had it. after keeps the job blocked until others are done. These need
+        server 0.3.
+        """
+        return await self._add(self._job({"queue": queue, "payload": payload, **options}))
 
     async def enqueue_many(self, jobs: Iterable[NewJob]) -> list[Enqueued]:
         """Add up to 1,000 jobs atomically and return their ids in order."""
         bodies = [self._job(job) for job in jobs]
         if not bodies:
             return []
+        return wire.enqueued_many(await self._add_many(bodies), len(bodies))
+
+    async def enqueue_many_then(
+        self, jobs: Iterable[NewJob], then: NewJob, *, when: When = "completed"
+    ) -> EnqueuedThen:
+        """Like enqueue_many, with one more job that runs after all of them.
+
+        With when="finished" it also runs if some of them fail or are cancelled. If a job of the batch
+        is a duplicate, it waits for the job that was already there. After an empty batch it can run at
+        once. Repeated after a lost answer only if every job has a unique_key, the last one too.
+        Needs server 0.3.
+        """
+        bodies = [self._job(job) for job in jobs]
+        last = self._job(then)
+        if not bodies:
+            return EnqueuedThen([], await self._add(last))
+        answer = await self._add_many(bodies, last, when)
+        return EnqueuedThen(
+            wire.enqueued_many(answer, len(bodies)), wire.enqueued(wire.fields(answer.get("then")))
+        )
+
+    async def _add(self, body: dict[str, object]) -> Enqueued:
+        return await self._batches[body.get("unique_key") is not None].add(encode(body))
+
+    async def _add_many(
+        self, bodies: list[dict[str, object]], then: dict[str, object] | None = None, when: str = "completed"
+    ) -> dict[str, JSON]:
         if len(bodies) > 1000:
             raise ValueError("At most 1,000 jobs per batch")
-        answer = await self._http.request(
+        batch: dict[str, object] = {"jobs": bodies}
+        if then is not None:
+            batch["then"] = {"job": then, "when": when}
+        return await self._http.request(
             "POST",
             "/v1/jobs/batch",
-            encode({"jobs": bodies}),
-            repeatable=all(job.get("unique_key") is not None for job in bodies),
+            encode(batch),
+            repeatable=all(
+                job.get("unique_key") is not None for job in (bodies if then is None else [*bodies, then])
+            ),
         )
-        return wire.enqueued_many(answer, len(bodies))
 
     async def get_job(self, job_id: str) -> Job | None:
         try:
@@ -105,6 +144,46 @@ class AsyncClient:
         """Newest first. Pass the last id as before to get the next page."""
         path = "/v1/jobs" + ("?" + urlencode(filters) if filters else "")
         return wire.items(await self._http.request("GET", path, repeatable=True), "jobs", wire.summary)
+
+    async def get_job_by_key(self, queue: str, unique_key: str) -> JobSummary | None:
+        """The job that has this key now. With unique_for_ms it can be a finished one. Needs server 0.3."""
+        path = "/v1/jobs?" + urlencode(self._key(queue, unique_key))
+        jobs = wire.items(await self._http.request("GET", path, repeatable=True), "jobs", wire.summary)
+        return jobs[0] if jobs else None
+
+    async def cancel_by_key(self, queue: str, unique_key: str) -> JobState:
+        """Cancel the job that has this key now. Needs server 0.3.
+
+        Not repeated after a lost answer, because another job may have the key by then.
+        """
+        body = encode(self._key(queue, unique_key))
+        return wire.state(await self._http.request("POST", "/v1/jobs/cancel", body))
+
+    async def run_by_key(self, queue: str, unique_key: str) -> JobState:
+        """run_job for the job that has this key now. Needs server 0.3."""
+        body = encode(self._key(queue, unique_key))
+        return wire.state(await self._http.request("POST", "/v1/jobs/run", body))
+
+    @staticmethod
+    def _key(queue: str, unique_key: str) -> dict[str, str]:
+        wire.check_controls(unique_key, "unique_key")
+        return {"queue": wire.check_name(queue), "unique_key": unique_key}
+
+    async def run_job(self, job_id: str) -> JobState:
+        """Let a scheduled job go now, also one that waits for its next attempt. Needs server 0.3.
+
+        Not repeated after a lost answer, because that could cut short the wait after another failure.
+        """
+        return wire.state(await self._http.request("POST", f"/v1/jobs/{segment(job_id)}/run"))
+
+    async def settle(self, job_id: str, result: object = None) -> JobState:
+        """Complete a held job, after you found out that it did its work. Needs server 0.3.
+
+        Use retry to run it again instead, or cancel. Not repeated after a lost answer, because the job
+        may have been retried and held again by then.
+        """
+        path = f"/v1/jobs/{segment(job_id)}/settle"
+        return wire.state(await self._http.request("POST", path, encode({"result": result})))
 
     async def cancel(self, job_id: str) -> JobState:
         return wire.state(await self._http.request("POST", f"/v1/jobs/{segment(job_id)}/cancel"))
@@ -244,10 +323,16 @@ class Client:
 
     enqueue = _blocking(AsyncClient.enqueue)
     enqueue_many = _blocking(AsyncClient.enqueue_many)
+    enqueue_many_then = _blocking(AsyncClient.enqueue_many_then)
     get_job = _blocking(AsyncClient.get_job)
+    get_job_by_key = _blocking(AsyncClient.get_job_by_key)
     list_jobs = _blocking(AsyncClient.list_jobs)
     cancel = _blocking(AsyncClient.cancel)
+    cancel_by_key = _blocking(AsyncClient.cancel_by_key)
     retry = _blocking(AsyncClient.retry)
+    run_job = _blocking(AsyncClient.run_job)
+    run_by_key = _blocking(AsyncClient.run_by_key)
+    settle = _blocking(AsyncClient.settle)
     signal = _blocking(AsyncClient.signal)
     get_queue = _blocking(AsyncClient.get_queue)
     list_queues = _blocking(AsyncClient.list_queues)

@@ -11,7 +11,8 @@ pub enum Right {
     Work,
     /// Jobs, queues, schedules and events.
     Read,
-    /// Cancel, retry, run, settle, redact and signal jobs, queue settings and schedules.
+    /// Cancel, retry, run, settle, redact and signal jobs, queue settings and schedules. A schedule that
+    /// adds jobs takes `Enqueue` too.
     Manage,
     /// The metrics, which cover all queues.
     Metrics,
@@ -170,8 +171,15 @@ priv fn permit(s: Scope, op: Op) fails { Refusal } {
             // It makes the server call an address.
             if !(patch.push is .Keep) { fail forbidden("only the main token may set push") }
         },
-        .PutSchedule { schedule } => need_on(s, .Manage, schedule.job.queue)?,
-        .DeleteSchedule { .. } | .RunSchedule { .. } => need(s, .Manage)?,
+        .PutSchedule { schedule } => {
+            need_on(s, .Manage, schedule.job.queue)?
+            need(s, .Enqueue)?
+        },
+        .RunSchedule { .. } => {
+            need(s, .Manage)?
+            need(s, .Enqueue)?
+        },
+        .DeleteSchedule { .. } => need(s, .Manage)?,
         .PutToken { .. } | .DeleteToken { .. } | .PutAlert { .. } | .DeleteAlert { .. } | .TakeAlert | .AlertSent { .. } => fail forbidden("only the main token may do this"),
     }
 }
@@ -202,22 +210,4 @@ priv fn delete_token(mut g: Group, name: str) -> Reply needs { sql.Db } fails { 
     if sql"DELETE FROM tokens WHERE name = $name".exec()? == 0 { fail Refusal.NotFound }
     g.scopes = std.BTreeMap.new()
     .Done
-}
-
-/// The part of a `WHERE` that leaves out other queues' rows. The plus keeps the planner from
-/// reading each queue's jobs one by one, which gives up the order by id.
-priv fn within_scope(s: Scope) -> sql.Query {
-    let .Only { rights } = s else { return sql.frag("") }
-    let any: Vec<sql.Query> = []
-    for q in rights.queues {
-        if q.ends_with("*") {
-            // `substr` counts characters. An empty beginning matches everything.
-            let start = q[0..q.len() - 1]
-            let n: i64 = 0
-            for _ in start.chars() { n += 1 }
-            any.push(sql"substr(queue, 1, $n) = $start")
-        } else { any.push(sql"+queue = $q") }
-    }
-    if any.is_empty() { any.push(sql.frag("0")) }
-    sql.or_all(any)
 }

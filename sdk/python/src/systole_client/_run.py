@@ -4,11 +4,12 @@ import asyncio
 import inspect
 import threading
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any, TypeVar, overload
 
 from . import _wire as wire
 from ._http import Transport, backoff
+from ._tracing import AttemptSpan, Outcome
 from .client import SyncCalls
 from .errors import JobCancelledError, JobError, LeaseLostError, SystoleError
 from .models import JSON, Claim, SignalResult, Validator
@@ -72,11 +73,16 @@ class Run:
         self._timer = self.loop.call_at(asked + lease_ms / 3000, self.check)
         self._deadline = self.loop.call_at(self.expires, self._expire)
         self.completion: asyncio.Future[None] | None = None
+        self.span: AttemptSpan | None = None
+        self.outcome: Outcome | None = None  # Once the server knows it, or the job is parked.
+        self.failure: BaseException | None = None
 
     def interrupt(self, reason: BaseException) -> None:
         if self.reason is None:
             self.reason = reason
             self.interrupted.set()
+            if self.span is not None:
+                self.span.stopped = reason
             if self.thread_event is not None:
                 self.thread_event.set()
 
@@ -159,16 +165,21 @@ class Run:
             self.silent.clear()
             await self.silent.wait()
 
-    async def hold(self, error: str) -> None:
-        """Leave the job for a person, because nobody knows whether its work happened."""
+    async def hold(self, error: str) -> bool:
+        """Leave the job for a person, because nobody knows whether its work happened.
+
+        False if the server can't, and the job failed instead.
+        """
         await self._quiet()
         try:
             await self.write("fail", error=error, hold=True)
+            return True
         except SystoleError as refusal:
             if refusal.code != "invalid":
                 raise
             note = "\n(Failed for good, because this server can't hold jobs)"
             await self.write("fail", error=error + note, retry=False)
+            return False
 
     def check(self) -> None:
         if not self.ended and not self.quieting and (not self._beat or self._beat.done()):
@@ -285,6 +296,9 @@ class Run:
         finally:
             self.running.remove(key)
 
+    def step_span(self, key: str) -> AbstractContextManager[None]:
+        return nullcontext() if self.span is None else self.span.step(key)
+
     def remember(self, key: str, result: object) -> None:
         # A cancelled save can be tried again with the same bytes, without repeating the work.
         try:
@@ -351,6 +365,7 @@ class Run:
                 await self.write("wait", timeout_ms=left)
             else:
                 return SignalResult(False)
+            self.outcome = "waiting" if signal else "sleeping"
             parked = Parked()
             self.close(parked)
             raise parked
@@ -371,6 +386,8 @@ class _Context:
         #: What happens to the job when its worker is lost: "hold" keeps it for a person instead of running
         #: it again. None before server 0.3.
         self.on_lost = job.on_lost
+        #: The W3C trace context the job was added with.
+        self.traceparent = job.traceparent
 
     @property
     def cancelled(self) -> bool:
@@ -399,11 +416,14 @@ class AsyncContext(_Context):
             if key in self._run.steps:
                 return self._run.steps[key]
             if key not in self._run.unsaved:
-                value = (
-                    fn() if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(call_blocking, fn)
-                )
-                if inspect.isawaitable(value):
-                    value = await value
+                with self._run.step_span(key):
+                    value = (
+                        fn()
+                        if inspect.iscoroutinefunction(fn)
+                        else await asyncio.to_thread(call_blocking, fn)
+                    )
+                    if inspect.isawaitable(value):
+                        value = await value
                 self._run.remember(key, value)
             return await self._run.save(key)
 
@@ -469,7 +489,9 @@ class Context(_Context):
             if key in self._run.steps:
                 return self._run.steps[key]
             if key not in self._run.unsaved:
-                self._run.remember(key, fn())
+                with self._run.step_span(key):
+                    value = fn()
+                self._run.remember(key, value)
             return self._call(lambda: self._run.save(key))
 
     def sleep(self, key: str, ms: int) -> None:

@@ -54,6 +54,10 @@ class JobError(Exception):
         self.retry_in_ms = retry_in_ms
 
 
+class InvalidPayloadError(JobError):
+    """A payload that its validator refused. The message may quote it, so it stays out of traces."""
+
+
 class OutcomeUnknownError(Exception):
     """Raise in a handler that can't tell whether its work happened.
 

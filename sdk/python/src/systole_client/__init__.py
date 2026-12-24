@@ -1,4 +1,5 @@
 from ._run import AsyncContext, Context
+from ._tracing import Tracing
 from .client import AsyncClient, Client
 from .errors import (
     ErrorCode,
@@ -87,6 +88,7 @@ __all__ = [
     "Step",
     "SwallowedParkError",
     "SystoleError",
+    "Tracing",
     "Validator",
     "WebhookVerificationError",
     "When",

@@ -860,6 +860,21 @@ class Units(unittest.IsolatedAsyncioTestCase):
             }
 
         self.assertEqual(verify_webhook(["whsec_b2xk", secret], sign(), body).payload, "é")
+        self.assertIsNone(verify_webhook(secret, sign(), body).traceparent)
+        trace = "4bf92f3577b34da6a3ce929d0e0e4736"
+        for sent, good in [
+            (f"00-{trace}-00f067aa0ba902b7-01", True),
+            (f"cc-{trace}-00f067aa0ba902b7-01-later~", True),
+            (f"00-{trace}-00f067aa0ba902b7-01-later", False),
+            (f"00-{trace}-00f067aa0ba902b7-01\n", False),
+            (f"00-{trace.upper()}-00f067aa0ba902b7-01", False),
+            (f"ff-{trace}-00f067aa0ba902b7-01", False),
+            (f"00-{'0' * 32}-00f067aa0ba902b7-01", False),
+            (f"00-{trace}-{'0' * 16}-01", False),
+            (f"cc-{trace}-00f067aa0ba902b7-01-{'x' * 145}", False),
+        ]:
+            job = verify_webhook(secret, {**sign(), "Traceparent": sent}, body)
+            self.assertEqual(job.traceparent, sent if good else None, sent)
         for headers, raw in [
             (sign(-500), body),
             (sign(500), body),

@@ -12,6 +12,9 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["aiohttp>=3.13,<4"]
 
+[project.optional-dependencies]
+otel = ["opentelemetry-api>=1.30,<2"]
+
 [project.urls]
 Repository = "https://github.com/imranbarbhuiya/systole"
 

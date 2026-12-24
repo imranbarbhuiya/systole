@@ -153,7 +153,7 @@ class Server(unittest.IsolatedAsyncioTestCase):
 
         async def receive(req: web.Request) -> web.Response:
             job = verify_webhook(secret, req.headers, await req.read())
-            return web.json_response([job.id, job.queue, job.name, job.attempt, job.payload])
+            return web.json_response([job.id, job.queue, job.name, job.attempt, job.payload, job.traceparent])
 
         app = web.Application()
         app.router.add_post("/deliver", receive)
@@ -161,8 +161,10 @@ class Server(unittest.IsolatedAsyncioTestCase):
         url = str(receiver.make_url("/deliver"))
         await self.client.update_queue(self.q, push={"url": url, "secret": secret})
         self.assertEqual((await self.client.get_queue(self.q)).push, {"url": url})
-        job = await self.client.enqueue(self.q, "é", name="delivery", max_attempts=1)
-        self.assertEqual((await until(self.client, job.id)).result, [job.id, self.q, "delivery", 1, "é"])
+        trace = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        job = await self.client.enqueue(self.q, "é", name="delivery", max_attempts=1, traceparent=trace)
+        expected = [job.id, self.q, "delivery", 1, "é", trace]
+        self.assertEqual((await until(self.client, job.id)).result, expected)
 
     async def test_signal_during_handler_and_checked_signal(self) -> None:
         c, q = self.client, self.q

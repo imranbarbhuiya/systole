@@ -49,6 +49,8 @@ class Transport:
             raise ValueError("Expected an HTTP or HTTPS server URL without credentials, query or fragment")
         if timeout <= 0 or retries < 0:
             raise ValueError("Expected a positive timeout and nonnegative retries")
+        #: Host and port, for a tracer.
+        self.server = (parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
         self.token = os.getenv("SYSTOLE_TOKEN") if token is None else token
         if self.token:
             check_controls(self.token, "Bearer token")

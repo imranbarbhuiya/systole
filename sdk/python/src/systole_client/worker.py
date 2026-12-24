@@ -113,6 +113,7 @@ class AsyncWorker:
         self._reports: set[asyncio.Task[None]] = set()
         self._http = client._http
         self._validators = client._validators
+        self._tracing = client._tracing
         self._handlers: dict[str, Handler | AsyncHandler] = {}
         self._pool = ThreadPoolExecutor(max_workers=self._concurrency, thread_name_prefix="systole-job")
         self._completer = completer(self._http, min(10, self._lease_ms / 2000))
@@ -348,6 +349,8 @@ class AsyncWorker:
             except WorkerStoppedError:
                 await run.write("wait", timeout_ms=1)  # The handler never started.
                 return
+            if self._tracing is not None:
+                run.span = self._tracing.attempt(run.job, self.name, self._http.server)
             await self._finish(run)
         except (Parked, JobCancelledError):
             pass
@@ -367,6 +370,9 @@ class AsyncWorker:
                 self._report(rest, run.job)
         finally:
             _active_worker.reset(token)
+            if run.span is not None:
+                cancelled = isinstance(run.ended, JobCancelledError)
+                run.span.end(run.outcome or ("cancelled" if cancelled else "lease_lost"), run.failure)
             run.close(LeaseLostError("The worker released the job"))
             del self._runs[run]
             self._wake.set()
@@ -375,7 +381,11 @@ class AsyncWorker:
         failure: Exception | None = None
         result: object = None
         try:
-            result = await self._handle(run)
+            if run.span is None:
+                result = await self._handle(run)
+            else:
+                with run.span.active():
+                    result = await self._handle(run)
         except (asyncio.CancelledError, SystemExit, KeyboardInterrupt) as cause:
             task = asyncio.current_task()
             if isinstance(cause, asyncio.CancelledError) and task and task.cancelling():
@@ -410,6 +420,7 @@ class AsyncWorker:
                 and (failure is run.reason or failure.__cause__ is run.reason)
             ):
                 await run.write("wait", timeout_ms=1)
+                run.outcome = "released"
                 return
             if (
                 isinstance(failure, JobError)
@@ -430,29 +441,36 @@ class AsyncWorker:
             elif isinstance(failure, SystoleError):
                 retry = not failure._bad_request
             self._report(failure, run.job)
+            run.failure = failure
             text = "".join(traceback.format_exception(failure))[-4000:]
             # Cut off in the middle. For a job that must not silently run twice, that is as good as lost.
             if hold or (told_to_stop and retry and run.goes_on):
-                await run.hold(text)
+                run.outcome = "held" if await run.hold(text) else "failed"
                 return
             await run.write("fail", error=text, retry=retry, **options)
+            run.outcome = "failed"
             return
 
         try:
-            body = wire.encode({"id": run.job.id, "lease": run.job.lease, "result": result})
-            if len(body) > 1024 * 1024:
+            encoded = wire.encode(result)
+            if len(encoded) > 1024 * 1024:
                 raise ValueError("Result larger than 1 MiB")
             if run.goes_on:
                 # Sent until the server answers, so it must not hold up the results of others.
                 await run.write("complete", result=result)
+                run.outcome = "completed"
                 return
+            head = wire.encode({"id": run.job.id, "lease": run.job.lease})
+            body = head[:-1] + b',"result":' + encoded + b"}"
             run.completion = self._completer.add(body, lambda: run.lapsed)
             await run.completion
+            run.outcome = "completed"
         except (ValueError, TypeError, RecursionError, SystoleError) as error:
             if isinstance(error, SystoleError) and not error._bad_request:
                 raise
             self._report(error, run.job)
             await run.write("fail", error=f"Can't save result: {error}", retry=False)
+            run.outcome, run.failure = "failed", error
 
 
 class Worker:

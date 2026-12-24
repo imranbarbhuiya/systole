@@ -3,16 +3,17 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
-from collections.abc import Callable, Coroutine, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from concurrent.futures import CancelledError
 from datetime import datetime
 from functools import wraps
-from typing import Any, Concatenate, ParamSpec, Self, TypeVar, Unpack
+from typing import Any, Concatenate, Literal, ParamSpec, Self, TypeVar, Unpack
 from urllib.parse import urlencode
 
 from . import _wire as wire
 from ._batch import enqueuer
 from ._http import Transport
+from ._tracing import Tracing
 from ._wire import encode, segment
 from .errors import SystoleError
 from .models import (
@@ -46,10 +47,12 @@ class AsyncClient:
         timeout: float = 10,
         retries: int = 3,
         validators: Mapping[str, Validator[object]] | None = None,
+        tracing: Tracing | None = None,
     ):
         self._http = Transport(url, token, timeout, retries)
         self._batches = (enqueuer(self._http, False), enqueuer(self._http, True))
         self._validators = dict(validators or {})
+        self._tracing = tracing
 
     async def __aenter__(self) -> Self:
         return self
@@ -70,6 +73,8 @@ class AsyncClient:
                 wire.check_controls(value, field)
         if isinstance(at := job.get("run_at"), datetime):
             body["run_at"] = int(at.timestamp() * 1000)
+        if "traceparent" in body and body["traceparent"] is None:
+            del body["traceparent"]  # So that ctx.traceparent can be passed on as it is.
         validator = self._validators.get(job.get("name", ""))
         if validator is not None:
             # Check the same value the worker will see. Only the handler gets the transformed value.
@@ -81,8 +86,9 @@ class AsyncClient:
 
         on_lost="hold" holds the job when its worker gets lost, for work that must not silently run
         twice. on_duplicate="replace" puts the new values into the job that has the unique_key, as long
-        as no worker has had it. after keeps the job blocked until others are done. These need
-        server 0.3.
+        as no worker has had it. after keeps the job blocked until others are done. traceparent is the
+        W3C trace context the job belongs to. With tracing it is set for you, and one that you give wins.
+        These need server 0.3.
         """
         return await self._add(self._job({"queue": queue, "payload": payload, **options}))
 
@@ -91,7 +97,7 @@ class AsyncClient:
         bodies = [self._job(job) for job in jobs]
         if not bodies:
             return []
-        return wire.enqueued_many(await self._add_many(bodies), len(bodies))
+        return (await self._add_many(bodies))[0]
 
     async def enqueue_many_then(
         self, jobs: Iterable[NewJob], then: NewJob, *, when: When = "completed"
@@ -107,29 +113,63 @@ class AsyncClient:
         last = self._job(then)
         if not bodies:
             return EnqueuedThen([], await self._add(last))
-        answer = await self._add_many(bodies, last, when)
-        return EnqueuedThen(
-            wire.enqueued_many(answer, len(bodies)), wire.enqueued(wire.fields(answer.get("then")))
-        )
+        added, waiting = await self._add_many(bodies, last, when)
+        assert waiting is not None
+        return EnqueuedThen(added, waiting)
 
     async def _add(self, body: dict[str, object]) -> Enqueued:
-        return await self._batches[body.get("unique_key") is not None].add(encode(body))
+        batch = self._batches[body.get("unique_key") is not None]
+        if self._tracing is None:
+            return await batch.add(encode(body))
+        return await self._traced("one", [body], lambda: batch.add(encode(body)), lambda job: [job])
+
+    async def _traced(
+        self,
+        kind: Literal["one", "batch"],
+        bodies: list[dict[str, object]],
+        send: Callable[[], Awaitable[T]],
+        answers: Callable[[T], list[Enqueued]],
+    ) -> T:
+        """Send jobs inside their spans, each with its own traceparent."""
+        assert self._tracing is not None
+        span = self._tracing.add(kind, bodies, self._http.server)
+        if span is None:
+            return await send()
+        for body, traceparent in zip(bodies, span.traceparents, strict=True):
+            if traceparent is not None and body.get("traceparent") is None:
+                body["traceparent"] = traceparent
+        try:
+            answer = await send()
+        except BaseException as error:
+            span.failed(error)
+            raise
+        span.added(answers(answer))
+        return answer
 
     async def _add_many(
         self, bodies: list[dict[str, object]], then: dict[str, object] | None = None, when: str = "completed"
-    ) -> dict[str, JSON]:
+    ) -> tuple[list[Enqueued], Enqueued | None]:
         if len(bodies) > 1000:
             raise ValueError("At most 1,000 jobs per batch")
         batch: dict[str, object] = {"jobs": bodies}
         if then is not None:
             batch["then"] = {"job": then, "when": when}
-        return await self._http.request(
-            "POST",
-            "/v1/jobs/batch",
-            encode(batch),
-            repeatable=all(
-                job.get("unique_key") is not None for job in (bodies if then is None else [*bodies, then])
-            ),
+        every = bodies if then is None else [*bodies, then]
+
+        async def send() -> tuple[list[Enqueued], Enqueued | None]:
+            answer = await self._http.request(
+                "POST",
+                "/v1/jobs/batch",
+                encode(batch),
+                repeatable=all(job.get("unique_key") is not None for job in every),
+            )
+            jobs = wire.enqueued_many(answer, len(bodies))
+            return jobs, None if then is None else wire.enqueued(wire.fields(answer.get("then")))
+
+        if self._tracing is None:
+            return await send()
+        return await self._traced(
+            "batch", every, send, lambda added: added[0] if added[1] is None else [*added[0], added[1]]
         )
 
     async def get_job(self, job_id: str) -> Job | None:
@@ -191,6 +231,15 @@ class AsyncClient:
     async def retry(self, job_id: str) -> JobState:
         return wire.state(await self._http.request("POST", f"/v1/jobs/{segment(job_id)}/retry"))
 
+    async def redact(self, job_id: str) -> JobState:
+        """Remove the payload, result, errors, steps and signals of a finished job for good.
+
+        The rest of the job stays, with redacted=True, but it can't be retried any more. A second time
+        changes nothing. Needs server 0.3.
+        """
+        path = f"/v1/jobs/{segment(job_id)}/redact"
+        return wire.state(await self._http.request("POST", path, repeatable=True))
+
     async def signal(self, job_id: str, name: str, payload: object = None) -> JobState:
         path = f"/v1/jobs/{segment(job_id)}/signals/{segment(name)}"
         return wire.state(await self._http.request("POST", path, encode(payload), repeatable=True))
@@ -204,6 +253,12 @@ class AsyncClient:
         )
 
     async def update_queue(self, name: str, **settings: Unpack[QueueSettings]) -> None:
+        """Change only what you name.
+
+        keep_done_ms and keep_failed_ms say when completed or cancelled and failed jobs are deleted, and
+        None is the server's own time. redact_after_ms redacts finished jobs that long after they ended, 0
+        at once and None never. These three need server 0.3.
+        """
         path = f"/v1/queues/{segment(name)}"
         wire.ok(await self._http.request("PUT", path, encode(settings), repeatable=True))
 
@@ -289,8 +344,11 @@ class Client:
         timeout: float = 10,
         retries: int = 3,
         validators: Mapping[str, Validator[object]] | None = None,
+        tracing: Tracing | None = None,
     ):
-        self._client = AsyncClient(url, token=token, timeout=timeout, retries=retries, validators=validators)
+        self._client = AsyncClient(
+            url, token=token, timeout=timeout, retries=retries, validators=validators, tracing=tracing
+        )
         self._loop = asyncio.new_event_loop()
         self._calls = SyncCalls(self._loop)
         self._shutdown = asyncio.Event()
@@ -330,6 +388,7 @@ class Client:
     cancel = _blocking(AsyncClient.cancel)
     cancel_by_key = _blocking(AsyncClient.cancel_by_key)
     retry = _blocking(AsyncClient.retry)
+    redact = _blocking(AsyncClient.redact)
     run_job = _blocking(AsyncClient.run_job)
     run_by_key = _blocking(AsyncClient.run_by_key)
     settle = _blocking(AsyncClient.settle)

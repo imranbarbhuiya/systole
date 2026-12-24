@@ -41,6 +41,7 @@ class JobOptions(TypedDict, total=False):
     on_duplicate: Literal["keep", "replace"]
     on_lost: OnLost
     after: After
+    traceparent: str | None
 
 
 class NewJob(JobOptions, total=False):
@@ -73,6 +74,9 @@ class QueueSettings(TypedDict, total=False):
     max_active_per_group: int
     rate_limit: RateLimit | None
     push: Push | None
+    keep_done_ms: int | None
+    keep_failed_ms: int | None
+    redact_after_ms: int | None
 
 
 class ScheduleSettings(TypedDict, total=False):
@@ -137,6 +141,10 @@ class JobSummary(JobInfo):
     finished_at: int | None
     progress: int
     error: str | None
+    #: The W3C trace context it was added with.
+    traceparent: str | None
+    #: Its payload, result, errors, steps and signals were removed.
+    redacted: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +153,7 @@ class Attempt:
     worker: str
     started_at: int
     ended_at: int
+    #: Empty once the job is redacted.
     error: str
 
 
@@ -179,6 +188,7 @@ class Claim(JobInfo):
     signals: list[Signal]
     after: list[AwaitedJob] | None
     on_lost: OnLost | Literal["unknown"] | None
+    traceparent: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +220,12 @@ class Queue:
     counts: Counts
     #: Since when the oldest job that could run has been able to. None without one, and before server 0.2.
     oldest_ready_at: int | None = None
+    #: When completed and cancelled jobs are deleted. None is the server's own time.
+    keep_done_ms: int | None = None
+    #: The same for failed jobs.
+    keep_failed_ms: int | None = None
+    #: When finished jobs are redacted. 0 is at once, None never.
+    redact_after_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,3 +248,6 @@ class PushedJob:
     name: str
     attempt: int
     payload: JSON
+    #: The W3C trace context the job was added with. It comes from a header that the signature doesn't cover,
+    #: so use it for tracing only. None if it is missing or malformed.
+    traceparent: str | None = None

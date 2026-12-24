@@ -5,7 +5,7 @@ from dataclasses import fields as attributes
 from typing import Literal, TypeVar, cast, get_args
 from urllib.parse import quote
 
-from .errors import ErrorCode, JobError, SystoleError
+from .errors import ErrorCode, InvalidPayloadError, SystoleError
 from .models import (
     JSON,
     Attempt,
@@ -56,6 +56,20 @@ def check_name(value: str, limit: int = 200) -> str:
     return value
 
 
+# Version, trace, span and flags. A later version than 00 may have more after them.
+_TRACEPARENT = re.compile(
+    "(?!ff)([0-9a-f]{2})-(?!0{32})([0-9a-f]{32})-(?!0{16})([0-9a-f]{16})-([0-9a-f]{2})(-[!-~]{0,144})?"
+)
+
+
+def parse_traceparent(value: str) -> tuple[int, int, int] | None:
+    """The trace id, span id and flags, by the rules of the server."""
+    match = _TRACEPARENT.fullmatch(value)
+    if match is None or (match[1] == "00" and match[5] is not None):
+        return None
+    return int(match[2], 16), int(match[3], 16), int(match[4], 16)
+
+
 def valid_duration(value: int) -> bool:
     return type(value) is int and 0 <= value <= MAX_DELAY_MS
 
@@ -86,7 +100,7 @@ def validate(validator: Validator[T], value: JSON) -> T:
     try:
         return validator(value)
     except Exception as error:
-        raise JobError(f"Invalid payload: {error}", retry=False) from error
+        raise InvalidPayloadError(f"Invalid payload: {error}", retry=False) from error
 
 
 def unexpected(what: str) -> SystoleError:
@@ -206,6 +220,7 @@ def claim(obj: dict[str, JSON]) -> Claim:
         items(obj, "signals", _signal),
         _after(obj),
         _on_lost(obj),
+        optional(obj, "traceparent", str),
     )
 
 
@@ -237,6 +252,8 @@ def summary(obj: dict[str, JSON]) -> JobSummary:
         optional(obj, "finished_at", int),
         read(obj, "progress", int),
         optional(obj, "error", str),
+        optional(obj, "traceparent", str),
+        optional(obj, "redacted", bool) or False,
     )
 
 
@@ -276,6 +293,9 @@ def queue(obj: dict[str, JSON]) -> Queue:
             optional(counts, "blocked", int) or 0,
         ),
         optional(obj, "oldest_ready_at", int),
+        optional(obj, "keep_done_ms", int),
+        optional(obj, "keep_failed_ms", int),
+        optional(obj, "redact_after_ms", int),
     )
 
 

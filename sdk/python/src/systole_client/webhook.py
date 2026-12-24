@@ -3,8 +3,9 @@ import hmac
 import re
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 
-from ._wire import decode, fields, pushed
+from ._wire import decode, fields, parse_traceparent, pushed
 from .errors import SystoleError, WebhookVerificationError
 from .models import PushedJob
 
@@ -47,5 +48,6 @@ def verify_webhook(
                 raise WebhookVerificationError("The signed body is not a job") from exc
             if job.id != job_id:
                 raise WebhookVerificationError("The signed job id differs from webhook-id")
-            return job
+            header = values.get("traceparent")
+            return replace(job, traceparent=header) if header and parse_traceparent(header) else job
     raise WebhookVerificationError("No signature matches")

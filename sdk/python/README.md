@@ -68,7 +68,8 @@ In a web app, use `async with worker:` around the lifespan's `yield`. In a plain
 | `run_job(id)` | Start a delayed job now, or one that waits for its next retry |
 | `settle(id, result)` | Complete a held job by hand |
 | `get_job_by_key(queue, key)`, `run_by_key(queue, key)`, `cancel_by_key(queue, key)` | The same for the job that has a `unique_key` now |
-| `list_queues()`, `get_queue(name)`, `update_queue(name, ...)` | Pause, limit or push |
+| `redact(id)` | Remove a finished job's private data |
+| `list_queues()`, `get_queue(name)`, `update_queue(name, ...)` | Pause, limit, push, or how long jobs are kept |
 | `list_schedules()`, `put_schedule(name, job, cron=...)`, `delete_schedule(name)`, `run_schedule(name)` | Cron or `every_ms` |
 
 A missing job gives `None`. Failed requests raise `SystoleError`. Check `code`, `status` and `outcome_unknown`. A write may have gone through if a reply was lost or unreadable. Even if the next try is refused, `outcome_unknown` stays true.
@@ -102,6 +103,19 @@ print(added.then.id)
 ```
 
 The job is `blocked` until all of them have completed. If one fails or is cancelled, it stays blocked, because a retry can still complete that one. With `when="finished"` it runs however they ended, and its handler sees that in `ctx.after`. `after` can't go with a delay or in a schedule. `enqueue_many_then` is repeated after a lost reply only if every job and the last one have a `unique_key`.
+
+### Remove private data
+
+This needs server 0.3 too.
+
+```python
+client.redact(job.id)
+client.update_queue("mail", redact_after_ms=0, keep_done_ms=86_400_000, keep_failed_ms=7 * 86_400_000)
+```
+
+Redacting removes the payload, result, errors, steps and signals of a finished job for good. The job stays in lists and counts, with `redacted=True`, and can't be retried. With `redact_after_ms` a queue does it by itself, that long after a job finished. With `0` it happens at once, so whoever reads the result of such a job gets `None`. Return nothing from its handler, or save the result somewhere else.
+
+`keep_done_ms` and `keep_failed_ms` say when the queue deletes its jobs. `None` turns any of the three off again.
 
 ## Workers and workflows
 
@@ -146,14 +160,48 @@ For a worker that dies in the middle, add the job with `on_lost="hold"`. It is t
 
 [examples/payout.py](examples/payout.py) shows all of this.
 
-For push queues, `verify_webhook(secret, headers, raw_body)` checks the signature and timestamp before returning a job. Give it the original bytes. The default tolerance is five minutes. Use the id and attempt to spot repeats.
+For push queues, `verify_webhook(secret, headers, raw_body)` checks the signature and timestamp before returning a job. Give it the original bytes. The default tolerance is five minutes. Use the id and attempt to spot repeats. `job.traceparent` comes from a header that the signature doesn't cover, so use it for tracing only.
+
+## Tracing
+
+With [OpenTelemetry](https://opentelemetry.io), one trace shows the request that added a job and every attempt that ran it. Needs server 0.3, since older ones refuse a job with a `traceparent`.
+
+```sh
+pip install "systole-client[otel]"
+```
+
+```python
+from systole_client import Client
+from systole_client.otel import OpenTelemetry
+
+client = Client(tracing=OpenTelemetry())
+```
+
+Its workers are traced too. It uses the tracer provider that your app has set, or the one you pass as `OpenTelemetry(tracer_provider)`. Without this option, nothing of OpenTelemetry is imported.
+
+| Span | Kind | Around |
+|---|---|---|
+| `send {queue}` | producer | One `enqueue` |
+| `create {queue}` | producer | Each job of an `enqueue_many` or `enqueue_many_then` |
+| `send {queue}` | client | The request of such a batch. It links to its jobs |
+| `process {queue}` | consumer | One attempt, as a child of the span that added the job |
+| `step {key}` | internal | A step that really runs, not one that was saved |
+
+In a handler, the attempt is the current span, also in the thread of a plain `def`, so your own spans go under it. Its `systole.job.outcome` says how it ended. `failed` is the only one that is an error, and it has the exception. The others are `completed`, `sleeping`, `waiting`, `held`, `cancelled`, `released` when a worker that stops gave the job back, and `lease_lost`. A workflow that wakes up is a new span in the same trace.
+
+- **What is in a span:** the queue, the job's id and name, the attempt, the worker, step keys and the text of errors. Never payloads, results, groups or unique keys. So keep private data out of names and error messages.
+- **Your own `traceparent=`** wins. That job gets no producer span. A handler reads it as `ctx.traceparent`, also without `tracing`.
+- **`tracestate` is dropped**, because the server doesn't store it. Baggage isn't sent either.
+- **Sampling** follows the span that added the job, with the usual parent-based sampler.
+- **A tracer that raises** never fails or repeats a job. The error goes to the `systole_client.otel` logger.
+- **Names may still change.** They follow the [messaging conventions](https://opentelemetry.io/docs/specs/semconv/messaging/messaging-spans/) of version 1.46, which aren't stable yet.
 
 ## Tests
 
-From this directory, with the package installed, run `python -m unittest` for the fake server. To test a local build as well, run `SYSTOLE_BIN=../../systole python -m unittest`. Each test starts its own server with temporary data. `SYSTOLE_OLD_BINS`, with commas between the paths, adds a test against older versions.
+From this directory, with the package installed, run `python -m unittest` for the fake server. To test a local build as well, run `SYSTOLE_BIN=../../systole python -m unittest`. Each test starts its own server with temporary data. `SYSTOLE_OLD_BINS`, with commas between the paths, adds a test against older versions. The tracing tests need `opentelemetry-sdk` and skip without it.
 
 ```sh
-python -m pip install mypy build
+python -m pip install mypy build opentelemetry-sdk
 python -m mypy
 python -m build
 python bench.py ../../systole --count 512

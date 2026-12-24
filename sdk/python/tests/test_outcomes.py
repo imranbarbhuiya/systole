@@ -5,12 +5,14 @@ import re
 import time
 import unittest
 from collections import Counter
+from typing import cast
 from uuid import uuid4
 
 from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer
 
 from systole_client import (
+    JSON,
     AsyncClient,
     AsyncContext,
     AsyncWorker,
@@ -34,6 +36,7 @@ from tests.relay import Fault, Late, Relay, Reply
 from tests.server import TOKEN, server
 from tests.test_server import BINARY, until
 
+TRACE = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 REFUSED = Reply(409, json.dumps({"error": {"code": "lease_lost", "message": "over"}}))
 OLDER = [path for path in os.getenv("SYSTOLE_OLD_BINS", "").split(",") if path]
 
@@ -794,6 +797,115 @@ class Outcomes(unittest.IsolatedAsyncioTestCase):
             await self.eventually("the handler stops", stopped)
         self.assertIsInstance(self.errors[-1][1], LeaseLostError)
 
+    async def test_a_traceparent_goes_with_a_job(self) -> None:
+        c, q = self.client, self.q
+        other = TRACE[:-1] + "0"
+        first = await c.enqueue(q, traceparent=TRACE, unique_key="k", delay_ms=60000)
+        job = await c.get_job(first.id)
+        self.assertEqual(job and job.traceparent, TRACE)
+        await c.enqueue(q, traceparent=other, unique_key="k", on_duplicate="replace")
+        added = await c.enqueue_many_then(
+            [{"queue": q, "traceparent": TRACE}, {"queue": q, "traceparent": None}],
+            {"queue": q, "traceparent": other},
+        )
+        seen: dict[str, str | None] = {}
+        done = asyncio.Event()
+        worker = self.worker()
+
+        @worker.handler()
+        async def handle(payload: object, ctx: AsyncContext) -> None:
+            seen[ctx.id] = ctx.traceparent
+            if len(seen) == 4:
+                done.set()
+
+        async with worker:
+            await self.eventually("all ran", done)
+        ids = [job.id for job in [first, *added.jobs, added.then]]
+        self.assertEqual([seen[job_id] for job_id in ids], [other, TRACE, None, other])
+        self.assertEqual({job.traceparent for job in await c.list_jobs(queue=q)}, {other, TRACE, None})
+        for call in (
+            c.enqueue(q, traceparent="nonsense"),
+            c.put_schedule("s", {"queue": q, "traceparent": TRACE}, every_ms=60000),
+        ):
+            with self.assertRaises(SystoleError) as refused:
+                await call
+            self.assertEqual(refused.exception.code, "invalid")
+
+    async def test_a_redacted_job_keeps_its_place_but_not_its_content(self) -> None:
+        c, q = self.client, self.q
+        job_id = (await c.enqueue(q, "private", backoff={"kind": "fixed", "base_ms": 1})).id
+        with self.assertRaises(SystoleError) as early:
+            await c.redact(job_id)
+        self.assertEqual(early.exception.code, "conflict")
+        worker = self.worker()
+
+        @worker.handler()
+        async def handle(payload: object, ctx: AsyncContext) -> str:
+            await ctx.step("s", lambda: "private")
+            if ctx.attempt == 1:
+                raise ValueError("private")
+            return "private"
+
+        async with worker:
+            self.assertFalse((await until(c, job_id)).redacted)
+        lost = ["unanswered"]
+        self.relay.fault = lambda path, body: cast(Fault, lost.pop()) if lost else None
+        # The first try worked, and the second changes nothing.
+        self.assertEqual(await c.redact(job_id), "completed")
+        job = await c.get_job(job_id)
+        assert job
+        self.assertEqual((job.redacted, job.state), (True, "completed"))
+        self.assertEqual((job.payload, job.result, job.error, job.steps), (None, None, None, []))
+        self.assertEqual([attempt.error for attempt in job.attempts], [""])
+        self.assertEqual([job.redacted for job in await c.list_jobs(queue=q)], [True])
+        for call, code in ((c.retry(job_id), "conflict"), (c.redact("999999"), "not_found")):
+            with self.assertRaises(SystoleError) as refused:
+                await call
+            self.assertEqual(refused.exception.code, code)
+
+    async def test_a_queue_keeps_and_redacts_its_jobs(self) -> None:
+        c, q = self.client, self.q
+        await c.update_queue(q, keep_done_ms=1_000_000, keep_failed_ms=2_000_000, redact_after_ms=0)
+        await c.update_queue(q, max_active=3)  # What isn't named stays.
+        [queue] = await c.list_queues()
+        self.assertEqual(
+            (queue.keep_done_ms, queue.keep_failed_ms, queue.redact_after_ms), (1_000_000, 2_000_000, 0)
+        )
+        job_id = (await c.enqueue(q, 1)).id
+        ran: list[object] = []
+        worker = self.worker()
+
+        @worker.handler()
+        async def handle(payload: object, ctx: AsyncContext) -> str:
+            ran.append(payload)
+            return "gone"
+
+        async with worker:
+            job = await until(c, job_id)
+        self.assertEqual((job.result, job.payload, job.redacted), (None, None, True))
+        self.assertEqual((ran, self.errors), ([1], []))
+        await c.update_queue(q, keep_done_ms=None, keep_failed_ms=None, redact_after_ms=None)
+        queue = await c.get_queue(q)
+        self.assertEqual((queue.keep_done_ms, queue.keep_failed_ms, queue.redact_after_ms), (None,) * 3)
+
+    async def test_exactly_1_mib_fits(self) -> None:
+        c, q = self.direct, self.q
+        text = "x" * (1024 * 1024 - 2)
+        ids = [job.id for job in await asyncio.gather(c.enqueue(q, text), c.enqueue(q, text))]
+        ids += [job.id for job in await c.enqueue_many([{"queue": q, "payload": text}])]
+        ids += [(await c.enqueue(q, text, on_lost="hold")).id]
+        with self.assertRaises(SystoleError):
+            await c.enqueue(q, text + "x")
+        worker = AsyncWorker(c, [q])
+
+        @worker.handler()
+        async def handle(payload: object, ctx: AsyncContext) -> JSON:
+            return await ctx.step("s", lambda: payload)
+
+        async with worker:
+            for job_id in ids:
+                self.assertEqual((await until(c, job_id)).result, text)
+
     async def test_states_of_a_newer_server(self) -> None:
         c, q = self.client, self.q
         first = await c.enqueue(q)
@@ -845,12 +957,22 @@ class Older(unittest.IsolatedAsyncioTestCase):
             job = await until(c, unsure.id, "failed")
         self.assertRegex(job.error or "", "(?s)no answer.*can't hold jobs")
         self.assertEqual((runs, job.on_lost, job.after), ([1], None, None))
+        self.assertEqual((job.traceparent, job.redacted), (None, False))
         self.assertEqual(len(await c.list_jobs(queue="q")), 2)
         queue = await c.get_queue("q")
         self.assertIsNone(queue.oldest_ready_at)
         counts = queue.counts
         self.assertEqual((counts.completed, counts.held, counts.blocked), (1, 0, 0))
+        self.assertEqual((queue.keep_done_ms, queue.keep_failed_ms, queue.redact_after_ms), (None,) * 3)
+        with self.assertRaises(SystoleError) as large:
+            await c.enqueue("q", "x" * 1024 * 1024)
+        self.assertEqual(large.exception.status, 413)
+        with self.assertRaises(SystoleError) as missing:
+            await c.redact(good.id)
+        self.assertEqual(missing.exception.code, "not_found")
         for call in (
+            c.enqueue("q", traceparent=TRACE),
+            c.update_queue("q", redact_after_ms=0),
             c.enqueue("q", on_lost="hold"),
             c.enqueue("q", unique_key="k", on_duplicate="replace"),
             c.enqueue("q", after={"jobs": [good.id]}),

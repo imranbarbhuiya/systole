@@ -32,3 +32,5 @@ try {
   await pool.end();
   await shared.remove();
 }
+// The harness also starts a server that only the test runner would close.
+process.exit();

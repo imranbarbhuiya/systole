@@ -222,4 +222,6 @@ The outbox tests need a Postgres database and the server program. They skip with
 SYSTOLE_TEST_POSTGRES=postgres://postgres:postgres@127.0.0.1:5432/outbox_test SYSTOLE_TEST_SERVER=../../systole npm test
 ```
 
+With the same two variables, `node test/outbox-load.ts` measures how fast one relay empties 50,000 waiting rows.
+
 `SYSTOLE_TEST_TOKEN` is that server's token, if it has one. For Bun, run one file at a time: `bun test ./test/worker.test.ts`.

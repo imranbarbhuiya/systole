@@ -32,6 +32,8 @@ The client reads `SYSTOLE_URL` (default `http://127.0.0.1:7717`) and `SYSTOLE_TO
 Use `AsyncClient`, `AsyncWorker` and `await` the same calls. Keep one client per event loop.
 
 ```python
+import asyncio
+
 from systole_client import AsyncClient, AsyncContext, AsyncWorker
 
 async def main() -> None:
@@ -46,6 +48,8 @@ async def main() -> None:
         job = await client.enqueue("orders", name="approve")
         await client.signal(job.id, "approval", True)
         await worker.run()
+
+asyncio.run(main())
 ```
 
 In a web app, use `async with worker:` around the lifespan's `yield`. In a plain script, `with worker:` starts it in the background and stops it on exit. Both workers run plain `def` handlers in threads with a `Context`. Use `async def` with `AsyncWorker` and `AsyncContext`. Keep blocking calls out of async functions.
@@ -71,7 +75,9 @@ Pass `validators={"welcome": Welcome.model_validate}` to the client, or use any 
 
 ## Workers and workflows
 
-`worker.run()` listens for SIGTERM and SIGINT in the main thread. `stop(timeout=25)` stops claiming and gives running jobs that many seconds to finish. After that, `ctx.check_cancelled()` raises `WorkerStoppedError`. Let it through to give the job back without spending an attempt. After one more second the worker releases outstanding leases to expire. Python can't interrupt a running thread, so use timeouts and check `ctx.cancelled` in long loops.
+`worker.run()` listens for SIGTERM and SIGINT in the main thread. `stop(timeout=25)` stops claiming and gives running jobs that many seconds to finish. After that, `ctx.check_cancelled()` raises `WorkerStoppedError`. Let it through to give the job back without spending an attempt. After one more second the worker releases outstanding leases to expire. Calling `stop()` from a handler requests shutdown and lets that handler finish.
+
+Python waits for handler threads to exit even after `run()` returns. A stuck thread can keep the process alive. Use timeouts and check `ctx.cancelled` in long loops.
 
 The worker listens for events, takes up to `concurrency` jobs (default 10) and renews each lease every third of `lease_ms` (default 30,000). `ctx.wait_cancelled()` wakes on cancellation, lease loss or shutdown. `ctx.reason` says why. Use `ctx.progress(40)` to report progress. Raise `JobError("bad address", retry=False)` to stop retries or set `retry_in_ms` for a delay.
 

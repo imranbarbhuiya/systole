@@ -1,6 +1,6 @@
 import asyncio
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
@@ -22,6 +22,12 @@ def _body(items: list[Item[T]]) -> bytes:
     return b'{"jobs":[' + b",".join(item.body for item in items) + b"]}"
 
 
+def _reject(items: Iterable[Item[T]], error: Exception) -> None:
+    for item in items:
+        if not item.future.done():
+            item.future.set_exception(error)
+
+
 class Batch(Generic[T]):
     """Take what is ready on the next loop turn, without a timer to fill a batch."""
 
@@ -29,10 +35,13 @@ class Batch(Generic[T]):
         self.send = send
         self.parallel = parallel
         self.pending: deque[Item[T]] = deque()
-        self.tasks: set[asyncio.Task[None]] = set()
+        self.tasks: dict[asyncio.Task[None], list[Item[T]]] = {}
+        self.closed = False
         self.scheduled = False
 
     def add(self, body: bytes) -> asyncio.Future[T]:
+        if self.closed:
+            raise RuntimeError("Client closed")
         loop = asyncio.get_running_loop()
         future: asyncio.Future[T] = loop.create_future()
         self.pending.append(Item(body, future))
@@ -55,11 +64,11 @@ class Batch(Generic[T]):
                     batch.append(item)
             if batch:
                 task = asyncio.create_task(self._flush(batch))
-                self.tasks.add(task)
+                self.tasks[task] = batch
                 task.add_done_callback(self._finished)
 
     def _finished(self, task: asyncio.Task[None]) -> None:
-        self.tasks.remove(task)
+        del self.tasks[task]
         self._start()
 
     async def _flush(self, batch: list[Item[T]]) -> None:
@@ -70,15 +79,16 @@ class Batch(Generic[T]):
                 item.future.cancel()
             raise
         except Exception as exc:
-            for item in batch:
-                if not item.future.done():
-                    item.future.set_exception(exc)
+            _reject(batch, exc)
 
     async def close(self) -> None:
-        for item in self.pending:
-            item.future.cancel()
+        self.closed = True
+        error = SystoleError("network", "Client closed before receiving a reply")
+        _reject(self.pending, error)
         self.pending.clear()
-        for task in self.tasks:
+        for task, batch in self.tasks.items():
+            # A task cancelled before its first turn never reaches the cleanup in _flush.
+            _reject(batch, error)
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
 
@@ -99,9 +109,7 @@ def enqueuer(http: Transport, keyed: bool) -> Batch[Enqueued]:
                 await send(batch[:half])
                 await send(batch[half:])
                 return
-            for item in batch:
-                if not item.future.done():
-                    item.future.set_exception(exc)
+            _reject(batch, exc)
             return
         for item, job in zip(batch, jobs, strict=True):
             if not item.future.done():
@@ -111,8 +119,7 @@ def enqueuer(http: Transport, keyed: bool) -> Batch[Enqueued]:
 
 
 def completer(http: Transport, timeout: float) -> Batch[None]:
-    async def send(batch: list[Item[None]]) -> None:
-        unsure = False
+    async def send(batch: list[Item[None]], unsure: bool = False) -> None:
         failures = 0
         while batch:
             try:
@@ -134,7 +141,13 @@ def completer(http: Transport, timeout: float) -> Batch[None]:
                 return
             except SystoleError as exc:
                 if not exc.outcome_unknown and exc.code != "overloaded":
-                    raise
+                    if len(batch) > 1 and exc.code in ("invalid", "too_large"):
+                        half = len(batch) // 2
+                        await send(batch[:half], unsure)
+                        await send([item for item in batch[half:] if not item.future.done()], unsure)
+                    else:
+                        _reject(batch, exc)
+                    return
                 unsure |= exc.outcome_unknown
                 await asyncio.sleep(backoff(failures, 0.1, 2))
                 failures += 1

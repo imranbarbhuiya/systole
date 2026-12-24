@@ -9,15 +9,17 @@ import traceback
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar, copy_context
+from functools import partial
 from types import FrameType
 from typing import Any, Self, TypedDict, TypeVar, Unpack, cast
 
 from . import _wire as wire
 from ._batch import completer
 from ._http import backoff
-from ._run import AsyncContext, Context, Parked, Run
-from .client import AsyncClient, Client, run_sync
+from ._run import AsyncContext, Context, Parked, Run, call_blocking
+from .client import AsyncClient, Client
 from .errors import (
     JobCancelledError,
     JobError,
@@ -33,6 +35,9 @@ AsyncHandler = Callable[[Any, AsyncContext], Awaitable[object]]
 H = TypeVar("H", bound=Handler | AsyncHandler)
 F = TypeVar("F", bound=Handler)
 _log = logging.getLogger(__name__)
+_active_worker: ContextVar[AsyncWorker | None] = ContextVar("active_worker", default=None)
+_stops: set[Callable[[], object]] = set()
+_restore = ExitStack()
 
 
 class WorkerOptions(TypedDict, total=False):
@@ -43,20 +48,30 @@ class WorkerOptions(TypedDict, total=False):
     on_error: Callable[[Exception, JobInfo | None], None]
 
 
-@contextmanager
-def _signals(stop: Callable[[], object]) -> Iterator[None]:
-    def handle(signum: int, frame: FrameType | None) -> None:
+def _stop_all(signum: int, frame: FrameType | None) -> None:
+    for stop in tuple(_stops):
         stop()
 
+
+@contextmanager
+def _signals(stop: Callable[[], object]) -> Iterator[None]:
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    previous = {sig: signal.signal(sig, handle) for sig in (signal.SIGINT, signal.SIGTERM)}
+    _stops.add(stop)
     try:
+        if len(_stops) == 1:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                old = signal.getsignal(sig)
+                # A native handler has no Python value we could restore.
+                if old is not None:
+                    signal.signal(sig, _stop_all)
+                    _restore.callback(signal.signal, sig, old)
         yield
     finally:
-        for sig, old in previous.items():
-            signal.signal(sig, old)
+        _stops.remove(stop)
+        if not _stops:
+            _restore.close()
 
 
 def _positive(value: int, name: str, minimum: int = 1, maximum: int = 3600000) -> int:
@@ -75,6 +90,8 @@ class AsyncWorker:
         self._lease_ms = _positive(options.get("lease_ms", 30000), "lease_ms", 1000)
         self._poll = _positive(options.get("poll_interval_ms", 15000), "poll_interval_ms") / 1000
         self._on_error = options.get("on_error")
+        self._blocking_callback = False
+        self._reports: set[asyncio.Task[None]] = set()
         self._http = client._http
         self._validators = client._validators
         self._handlers: dict[str, Handler | AsyncHandler] = {}
@@ -132,7 +149,9 @@ class AsyncWorker:
             self._stopping.set()
             self._wake.set()
             self._shutdown = asyncio.create_task(self._drain(timeout))
-        await asyncio.shield(self._shutdown)
+        # A handler requesting shutdown must return before the drain can finish.
+        if _active_worker.get() is not self:
+            await asyncio.shield(self._shutdown)
 
     async def _drain(self, timeout: float) -> None:
         if self._stream:
@@ -144,6 +163,8 @@ class AsyncWorker:
                 await self._claiming
             if self._runs:
                 await asyncio.wait(self._runs.values())
+            if self._reports:
+                await asyncio.wait(self._reports)
 
         done = asyncio.create_task(idle())
         finished, _ = await asyncio.wait([done], timeout=timeout)
@@ -169,14 +190,25 @@ class AsyncWorker:
             self._pool.shutdown(wait=False, cancel_futures=True)
 
     def _report(self, error: Exception, job: JobInfo | None = None) -> None:
-        if self._on_error:
-            try:
-                self._on_error(error, job)
-            except Exception:
-                _log.exception("The worker's error callback raised an exception")
-        else:
+        if not self._on_error:
             about = f"Job {job.id}" if job else "Worker"
             _log.error("%s: %s", about, error, exc_info=error)
+        elif self._blocking_callback:
+            task = asyncio.create_task(asyncio.to_thread(self._notify, error, job))
+            self._reports.add(task)
+            task.add_done_callback(self._reports.discard)
+        else:
+            self._notify(error, job)
+
+    def _notify(self, error: Exception, job: JobInfo | None) -> None:
+        assert self._on_error
+        token = _active_worker.set(self)
+        try:
+            self._on_error(error, job)
+        except (Exception, SystemExit, KeyboardInterrupt, asyncio.CancelledError):
+            _log.exception("The worker's error callback raised an exception")
+        finally:
+            _active_worker.reset(token)
 
     async def _listen(self) -> None:
         failures = 0
@@ -256,10 +288,20 @@ class AsyncWorker:
         payload = wire.validate(validator, job.payload) if validator is not None else job.payload
         if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None)):
             return await cast(AsyncHandler, fn)(payload, AsyncContext(run))
-        context = Context(run)
-        return await run.loop.run_in_executor(self._pool, cast(Handler, fn), payload, context)
+        # A plain decorator can return a coroutine while hiding the async function.
+        invoke: Callable[[], object]
+        if inspect.iscoroutinefunction(inspect.unwrap(fn)):
+            invoke = partial(cast(AsyncHandler, fn), payload, AsyncContext(run))
+        else:
+            invoke = partial(cast(Handler, fn), payload, Context(run))
+        context = copy_context()
+        result = await run.loop.run_in_executor(self._pool, lambda: context.run(call_blocking, invoke))
+        if inspect.isawaitable(result):
+            return await result
+        return result
 
     async def _execute(self, run: Run) -> None:
+        token = _active_worker.set(self)
         try:
             run.ensure_lease()
             if self._stopping.is_set():
@@ -271,9 +313,19 @@ class AsyncWorker:
         except asyncio.CancelledError:
             if isinstance(run.ended, LeaseLostError):
                 self._report(run.ended, run.job)
+            elif run.ended is None:
+                raise
         except Exception as error:
             self._report(error, run.job)
+        except BaseExceptionGroup as group:
+            # TaskGroup wraps the internal exception that parks the job.
+            _, rest = group.split(Parked)
+            if rest is not None:
+                if not isinstance(rest, Exception):
+                    raise rest
+                self._report(rest, run.job)
         finally:
+            _active_worker.reset(token)
             run.close(LeaseLostError("The worker released the job"))
             del self._runs[run]
             self._wake.set()
@@ -283,6 +335,12 @@ class AsyncWorker:
         result: object = None
         try:
             result = await self._handle(run)
+        except (asyncio.CancelledError, SystemExit, KeyboardInterrupt) as cause:
+            task = asyncio.current_task()
+            if isinstance(cause, asyncio.CancelledError) and task and task.cancelling():
+                raise
+            failure = RuntimeError(f"Handler raised {type(cause).__name__}: {cause}")
+            failure.__cause__ = cause
         except Exception as error:
             failure = error
 
@@ -314,18 +372,20 @@ class AsyncWorker:
             body = wire.encode({"id": run.job.id, "lease": run.job.lease, "result": result})
             if len(body) > 1024 * 1024:
                 raise ValueError("Result larger than 1 MiB")
-        except (ValueError, TypeError, RecursionError) as error:
+            run.completion = self._completer.add(body)
+            await run.completion
+        except (ValueError, TypeError, RecursionError, SystoleError) as error:
+            if isinstance(error, SystoleError) and error.code not in ("invalid", "too_large"):
+                raise
             self._report(error, run.job)
             await run.write("fail", error=f"Can't save result: {error}", retry=False)
-            return
-        run.completion = self._completer.add(body)
-        await run.completion
 
 
 class Worker:
     def __init__(self, client: Client, queues: Sequence[str], **options: Unpack[WorkerOptions]):
-        self._loop = client._loop
+        self._calls = client._calls
         self._worker = AsyncWorker(client._client, queues, **options)
+        self._worker._blocking_callback = True
         self.name = self._worker.name
 
     def handler(self, name: str = "") -> Callable[[F], F]:
@@ -342,12 +402,12 @@ class Worker:
         self.stop()
 
     def start(self) -> Self:
-        run_sync(self._loop, self._worker.start())
+        self._calls.call(self._worker.start())
         return self
 
     def run(self) -> None:
-        with _signals(lambda: self._loop.call_soon_threadsafe(self._worker._stopping.set)):
-            run_sync(self._loop, self._worker.run())
+        with _signals(lambda: self._calls.loop.call_soon_threadsafe(self._worker._stopping.set)):
+            self._calls.call(self._worker.run())
 
     def stop(self, timeout: float = 25) -> None:
-        run_sync(self._loop, self._worker.stop(timeout))
+        self._calls.call(self._worker.stop(timeout))

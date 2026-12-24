@@ -9,11 +9,19 @@ from typing import TypeVar, overload
 
 from . import _wire as wire
 from ._http import Transport, backoff
-from .client import run_sync
+from .client import SyncCalls
 from .errors import JobCancelledError, JobError, LeaseLostError, SystoleError
 from .models import JSON, Claim, SignalResult, Validator
 
 T = TypeVar("T")
+
+
+def call_blocking(fn: Callable[[], T]) -> T:
+    # A Future cannot carry StopIteration on Python 3.11. Exit exceptions can stop the loop.
+    try:
+        return fn()
+    except (StopIteration, SystemExit, KeyboardInterrupt) as error:
+        raise RuntimeError(f"{type(error).__name__}: {error}") from error
 
 
 class Parked(BaseException):
@@ -48,6 +56,7 @@ class Run:
         self.reason: BaseException | None = None
         self.interrupted = asyncio.Event()
         self.thread_event: threading.Event | None = None
+        self.calls: SyncCalls | None = None
         self.thread_calls: set[asyncio.Task[object]] = set()
         self._beat: asyncio.Task[None] | None = None
         self._timer = self.loop.call_at(asked + lease_ms / 3000, self.check)
@@ -72,6 +81,8 @@ class Run:
             if self.completion:
                 self.completion.cancel()
             # A thread blocked on the loop must be released before the client closes.
+            if self.calls:
+                self.calls.close()
             for task in self.thread_calls:
                 if task is not asyncio.current_task(self.loop):
                     task.cancel()
@@ -132,7 +143,10 @@ class Run:
     async def write(self, action: str, **values: object) -> dict[str, JSON]:
         """A lease fences retries. Stop at its deadline even during an outage."""
         step = action.startswith("steps/")
+        if action == "fail" and isinstance(text := values.get("error"), str):
+            values["error"] = text.encode(errors="backslashreplace").decode()
         body = wire.encode({"lease": self.job.lease, **values})
+        unsure = False
         failures = 0
         while True:
             self.ensure_lease()
@@ -153,6 +167,10 @@ class Run:
                     wire.state(answer)
                 return answer
             except SystoleError as error:
+                if error.code == "lease_lost" and unsure and not step:
+                    # A successful wait or fail ends the lease. A lost reply can hide that success.
+                    self.ensure_lease()
+                    return {}
                 if error.code in ("lease_lost", "not_found"):
                     if not self.ended and step:
                         await self._heartbeat()
@@ -160,6 +178,7 @@ class Run:
                     self.ensure_lease()
                 if not (error.outcome_unknown or error.code == "overloaded"):
                     raise
+                unsure |= error.outcome_unknown
                 await asyncio.sleep(min(backoff(failures), self.lease_ms / 4000))
                 failures += 1
 
@@ -188,7 +207,10 @@ class Run:
             self.running.remove(key)
 
     async def save(self, key: str, result: object) -> JSON:
-        answer = await self.write("steps/" + wire.segment(key), result=result)
+        try:
+            answer = await self.write("steps/" + wire.segment(key), result=result)
+        except (TypeError, ValueError, RecursionError) as error:
+            raise JobError(f"Can't save step {key!r}: {error}", retry=False) from error
         self.ensure_lease()
         self.steps[key] = answer["result"]
         return self.steps[key]
@@ -273,7 +295,7 @@ class AsyncContext(_Context):
         with self._run.step(key):
             if key in self._run.steps:
                 return self._run.steps[key]
-            value = fn() if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(fn)
+            value = fn() if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(call_blocking, fn)
             if inspect.isawaitable(value):
                 value = await value
             return await self._run.save(key, value)
@@ -302,6 +324,7 @@ class Context(_Context):
     def __init__(self, run: Run):
         super().__init__(run)
         self._async = AsyncContext(run)
+        self._calls = run.calls = SyncCalls(run.loop)
         self._event = run.thread_event = threading.Event()
         if self.cancelled:
             self._event.set()
@@ -322,7 +345,9 @@ class Context(_Context):
             finally:
                 run.thread_calls.remove(task)
 
-        return run_sync(run.loop, invoke())
+        if run.ended is not None:
+            raise run.ended
+        return self._calls.call(invoke())
 
     def wait_cancelled(self, timeout: float | None = None) -> bool:
         return self._event.wait(timeout)

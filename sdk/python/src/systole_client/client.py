@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 from collections.abc import Callable, Coroutine, Iterable, Mapping
+from concurrent.futures import CancelledError
 from datetime import datetime
 from functools import wraps
 from typing import Any, Concatenate, ParamSpec, Self, TypeVar, Unpack
@@ -139,18 +141,47 @@ class AsyncClient:
         wire.ok(await self._http.request("POST", f"/v1/schedules/{segment(name)}/run"))
 
 
-def run_sync(loop: asyncio.AbstractEventLoop, operation: Coroutine[Any, Any, T]) -> T:
-    if loop.is_closed():
-        operation.close()
-        raise RuntimeError("Client closed")
-    try:
-        current = asyncio.get_running_loop()
-    except RuntimeError:
-        current = None
-    if current is loop:
-        operation.close()
-        raise RuntimeError("A blocking call would stop the client's event loop")
-    return asyncio.run_coroutine_threadsafe(operation, loop).result()
+class SyncCalls:
+    """Serialize the last submission from another thread with shutting down the loop."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop):
+        self.loop = loop
+        self._lock = threading.Lock()
+        self._pid = os.getpid()
+        self._closed = False
+
+    def _check_process(self) -> None:
+        if os.getpid() != self._pid:
+            raise RuntimeError("Create a new client after fork")
+
+    def close(self) -> bool:
+        self._check_process()
+        with self._lock:
+            if self._closed:
+                return False
+            self._closed = True
+            return True
+
+    def call(self, operation: Coroutine[Any, Any, T]) -> T:
+        try:
+            self._check_process()
+            try:
+                current = asyncio.get_running_loop()
+            except RuntimeError:
+                current = None
+            if current is self.loop:
+                raise RuntimeError("A blocking call would stop the client's event loop")
+            with self._lock:
+                if self._closed or self.loop.is_closed():
+                    raise RuntimeError("Client closed")
+                future = asyncio.run_coroutine_threadsafe(operation, self.loop)
+        except BaseException:
+            operation.close()
+            raise
+        try:
+            return future.result()
+        except CancelledError as error:
+            raise SystoleError("network", "Client closed before receiving a reply") from error
 
 
 def _blocking(
@@ -158,7 +189,7 @@ def _blocking(
 ) -> Callable[Concatenate[Client, P], T]:
     @wraps(method)
     def call(self: Client, /, *args: P.args, **kwargs: P.kwargs) -> T:
-        return run_sync(self._loop, method(self._client, *args, **kwargs))
+        return self._calls.call(method(self._client, *args, **kwargs))
 
     return call
 
@@ -177,6 +208,7 @@ class Client:
     ):
         self._client = AsyncClient(url, token=token, timeout=timeout, retries=retries, validators=validators)
         self._loop = asyncio.new_event_loop()
+        self._calls = SyncCalls(self._loop)
         self._shutdown = asyncio.Event()
         self._thread = threading.Thread(target=self._serve, name="systole", daemon=True)
         self._thread.start()
@@ -184,7 +216,11 @@ class Client:
     def _serve(self) -> None:
         # Runner cancels unfinished requests so their callers can leave other threads.
         with asyncio.Runner(loop_factory=lambda: self._loop) as runner:
-            runner.run(self._shutdown.wait())
+            try:
+                runner.run(self._shutdown.wait())
+            finally:
+                self._calls.close()
+                runner.run(self._client.close())
 
     def __enter__(self) -> Self:
         return self
@@ -193,12 +229,11 @@ class Client:
         self.close()
 
     def close(self) -> None:
-        if not self._loop.is_closed():
-            try:
-                run_sync(self._loop, self._client.close())
-            finally:
-                self._loop.call_soon_threadsafe(self._shutdown.set)
-                self._thread.join()
+        if threading.current_thread() is self._thread:
+            raise RuntimeError("Cannot close a client from its event loop")
+        if self._calls.close():
+            self._loop.call_soon_threadsafe(self._shutdown.set)
+        self._thread.join()
 
     enqueue = _blocking(AsyncClient.enqueue)
     enqueue_many = _blocking(AsyncClient.enqueue_many)

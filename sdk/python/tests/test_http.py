@@ -261,6 +261,40 @@ class Fake(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(answers), 3)
         self.assertEqual(self.errors, [])
 
+    async def test_lease_refusal_after_overload_or_lost_step_is_still_a_loss(self) -> None:
+        async def reply(req: web.Request) -> web.Response:
+            if req.path == "/v1/claim":
+                jobs = [claim(1), claim(2)] if self.calls[req.path] == 1 else []
+                return web.json_response({"jobs": jobs})
+            if req.path.endswith("/heartbeat"):
+                return web.json_response({"cancelled": False})
+            if req.path.endswith("/steps/time"):
+                return cut(req) if self.calls[req.path] == 1 else refused("lease_lost", 409)
+            if "/steps/" in req.path:
+                return web.json_response({"result": self.bodies[-1]["result"]})
+            if req.path.endswith("/wait") and self.calls[req.path] == 1:
+                return refused("overloaded", 503)
+            return refused("lease_lost", 409)
+
+        self.reply = reply
+        worker = self.worker(2)
+
+        @worker.handler("test")
+        async def handle(value: int, ctx: AsyncContext) -> None:
+            if value == 1:
+                await ctx.sleep("pause", 60000)
+            else:
+                await ctx.step("time", lambda: 42)
+
+        await worker.start()
+        async with asyncio.timeout(5):
+            while len(self.errors) < 2:
+                await asyncio.sleep(0.01)
+        await worker.stop()
+        self.assertEqual([type(error) for error in self.errors], [LeaseLostError, LeaseLostError])
+        self.assertEqual(self.calls["/v1/jobs/1/wait"], 2)
+        self.assertEqual(self.calls["/v1/jobs/2/steps/time"], 2)
+
     async def test_lease_lost_stops_writes(self) -> None:
         reason: list[BaseException | None] = []
         done = asyncio.Event()
@@ -390,6 +424,39 @@ class Fake(unittest.IsolatedAsyncioTestCase):
             release.set()
         await asyncio.wait_for(returned.wait(), 4)
         self.assertEqual(self.calls["/v1/complete"] + self.calls["/v1/jobs/1/fail"], 0)
+
+    async def test_close_before_the_enqueue_batch_runs(self) -> None:
+        call = asyncio.create_task(self.client.enqueue("test"))
+        await asyncio.sleep(0)
+        await self.client.close()
+        with self.assertRaises(SystoleError) as caught:
+            await asyncio.wait_for(call, 2)
+        self.assertTrue(caught.exception.outcome_unknown)
+        self.assertFalse(self.calls)
+
+    async def test_client_close_reports_unknown_enqueue_outcome(self) -> None:
+        sent = asyncio.Event()
+
+        async def reply(req: web.Request) -> web.Response:
+            sent.set()
+            await self.closed.wait()
+            return web.Response()
+
+        self.reply = reply
+        call = asyncio.create_task(self.client.enqueue("test"))
+        await asyncio.wait_for(sent.wait(), 3)
+        await self.client.close()
+        with self.assertRaises(SystoleError) as caught:
+            await asyncio.wait_for(call, 2)
+        self.assertTrue(caught.exception.outcome_unknown)
+
+        sent.clear()
+        with Client(self.url, token="test") as client:
+            sync_call = asyncio.create_task(asyncio.to_thread(client.enqueue, "test"))
+            await asyncio.wait_for(sent.wait(), 3)
+        with self.assertRaises(SystoleError) as caught:
+            await asyncio.wait_for(sync_call, 2)
+        self.assertTrue(caught.exception.outcome_unknown)
 
     async def test_close_does_not_strand_another_thread(self) -> None:
         reading = asyncio.Event()

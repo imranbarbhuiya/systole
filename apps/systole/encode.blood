@@ -49,6 +49,18 @@ priv fn workflow(mut out: str, steps: Vec<systole.core.StepResult>, signals: Vec
     out.push("]")
 }
 
+priv fn awaited(jobs: Option<Vec<systole.core.Awaited>>) -> str {
+    let .Some(list) = jobs else { return "null" }
+    let out = "["
+    for i in 0..list.len() {
+        separator(mut out,i)
+        let state = if list[i].state is .Some(s) { "\"${state_name(s)}\"" } else { "null" }
+        out.push("{\"id\":\"${list[i].id}\",\"state\":$state,\"waiting\":${list[i].waiting}}")
+    }
+    out.push("]")
+    out
+}
+
 priv fn claimed(jobs: Vec<systole.core.Claimed>) -> str {
     let out = "{\"jobs\":["
     for i in 0..jobs.len() {
@@ -59,6 +71,7 @@ priv fn claimed(jobs: Vec<systole.core.Claimed>) -> str {
         out.push("\"attempt\":${j.attempt},\"max_attempts\":${j.max_attempts},\"lease_until\":${j.lease_until},\"payload\":")
         out.push(j.payload)
         workflow(mut out,j.steps,j.signals)
+        out.push(",\"after\":${awaited(j.after)}")
         out.push("}")
     }
     out.push("]}")
@@ -66,7 +79,17 @@ priv fn claimed(jobs: Vec<systole.core.Claimed>) -> str {
 }
 
 priv fn enqueued(j: systole.core.Enqueued) -> str {
-    "{\"id\":\"${j.id}\",\"duplicate\":${j.duplicate}}"
+    "{\"id\":\"${j.id}\",\"duplicate\":${j.duplicate},\"replaced\":${j.replaced}}"
+}
+
+priv fn enqueued_all(jobs: Vec<systole.core.Enqueued>) -> str {
+    let out = "{\"jobs\":["
+    for i in 0..jobs.len() {
+        separator(mut out,i)
+        out.push(enqueued(jobs[i]))
+    }
+    out.push("]")
+    out
 }
 
 priv fn answer(reply: systole.core.Reply, route: u32) -> Answer {
@@ -78,14 +101,9 @@ priv fn answer(reply: systole.core.Reply, route: u32) -> Answer {
                 let j = jobs.get_view(0) ?? return overloaded()
                 return Answer { status: if j.duplicate { 200 } else { 201 }, body: enqueued(j) }
             }
-            let out = "{\"jobs\":["
-            for i in 0..jobs.len() {
-                separator(mut out,i)
-                out.push(enqueued(jobs[i]))
-            }
-            out.push("]}")
-            Answer { body: out }
+            Answer { body: "${enqueued_all(jobs)}}" }
         },
+        .EnqueuedThen { jobs, then } => Answer { body: "${enqueued_all(jobs)},\"then\":${enqueued(then)}}" },
         .Claimed(jobs) => Answer { body: claimed(jobs) },
         .Completed(items) => {
             if route == COMPLETE {
@@ -113,12 +131,14 @@ priv fn backoff_json(b: systole.core.Backoff) -> str {
     "{\"kind\":\"$kind\",\"base_ms\":${b.base_ms},\"max_ms\":${b.max_ms}}"
 }
 
+priv fn on_lost_name(v: systole.core.OnLost) -> str { if v is .Hold { "hold" } else { "retry" } }
+
 priv fn job_fields(mut out: str, j: systole.core.Job) {
     out.push("{\"id\":\"${j.id}\",\"queue\":${json(j.queue)},\"group\":${json(j.group)},\"name\":${json(j.name)},\"state\":\"${state_name(j.state)}\",")
     out.push("\"priority\":${j.priority},\"run_at\":${j.run_at},\"attempt\":${j.attempt},\"max_attempts\":${j.max_attempts},")
     let worker = if j.worker.is_empty() && j.started_at.is_none() { "null" } else { json(j.worker) }
     let lease = if j.state is .Active { json(j.lease_until) } else { "null" }
-    out.push("\"worker\":$worker,\"lease_until\":$lease,\"backoff\":${backoff_json(j.backoff)},")
+    out.push("\"worker\":$worker,\"lease_until\":$lease,\"backoff\":${backoff_json(j.backoff)},\"on_lost\":\"${on_lost_name(j.on_lost)}\",")
     out.push("\"unique_key\":${json(j.unique_key)},\"schedule\":${json(j.schedule)},\"created_at\":${j.created_at},")
     out.push("\"started_at\":${json(j.started_at)},\"finished_at\":${json(j.finished_at)},\"progress\":${j.progress},\"error\":${json(j.error)}")
 }
@@ -138,6 +158,7 @@ priv fn job_json(detail: systole.core.JobDetail) -> str {
     }
     out.push("]")
     workflow(mut out,detail.steps,detail.signals)
+    out.push(",\"after\":${awaited(detail.after)}")
     out.push("}")
     out
 }
@@ -158,7 +179,7 @@ priv fn queue_json(q: systole.core.Queue, oldest: Option<i64>) -> str {
     let rate = if q.rate is .Some(r) { "{\"limit\":${r.limit},\"per_ms\":${r.per_ms}}" } else { "null" }
     let push = if q.push is .Some(p) { "{\"url\":${json(p.url)}}" } else { "null" }
     let out = "{\"name\":${json(q.name)},\"paused\":${q.paused},\"max_active\":${q.max_active},\"max_active_per_group\":${q.max_active_per_group},\"rate_limit\":$rate,\"push\":$push,"
-    out.push("\"counts\":{\"ready\":${c.ready},\"active\":${c.active},\"waiting\":${c.waiting},\"completed\":${c.completed},\"failed\":${c.failed},\"cancelled\":${c.cancelled}},\"oldest_ready_at\":${json(oldest)}}")
+    out.push("\"counts\":{\"ready\":${c.ready},\"active\":${c.active},\"waiting\":${c.waiting},\"completed\":${c.completed},\"failed\":${c.failed},\"cancelled\":${c.cancelled},\"held\":${c.held},\"blocked\":${c.blocked}},\"oldest_ready_at\":${json(oldest)}}")
     out
 }
 
@@ -179,7 +200,7 @@ priv fn template_json(mut out: str, job: systole.core.NewJob) {
     if !job.name.is_empty() { out.push(",\"name\":${json(job.name)}") }
     out.push(",\"priority\":${job.priority},\"payload\":")
     out.push(job.payload)
-    out.push(",\"max_attempts\":${job.max_attempts},\"backoff\":${backoff_json(job.backoff)}")
+    out.push(",\"max_attempts\":${job.max_attempts},\"backoff\":${backoff_json(job.backoff)},\"on_lost\":\"${on_lost_name(job.on_lost)}\"")
     match job.start {
         .Now => (),
         .After(ms) => out.push(",\"delay_ms\":$ms"),
@@ -188,6 +209,7 @@ priv fn template_json(mut out: str, job: systole.core.NewJob) {
     if job.unique is .Some(u) {
         out.push(",\"unique_key\":${json(u.key)}")
         if u.for_ms is .Some(ms) { out.push(",\"unique_for_ms\":$ms") }
+        out.push(",\"on_duplicate\":\"${if job.replace { "replace" } else { "keep" }}\"")
     }
     out.push("}")
 }

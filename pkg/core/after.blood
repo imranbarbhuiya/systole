@@ -1,0 +1,277 @@
+namespace systole.core
+
+// Jobs that wait for others. A link leads from a job to one it waits for. It is open until the
+// other's ending counts for it, so a job with an open link is blocked, and only such a job has one.
+//
+// A job that ends can have a thousand others waiting for it, so its ending is written down first.
+// `tell_endings` then works through what is written down, as far as one transaction may go. The
+// next transactions do the rest, also after a crash. A link that is made later has a higher id than
+// the ending knows, so a job that ended, was retried and is waited for again isn't confused.
+
+/// Another job, as somebody who wants to wait for it sees it.
+@derive(sql.Row, Copy)
+priv struct Target {
+    priv state: i64,
+    priv awaited: bool,
+}
+
+priv fn find_target(id: i64) -> Option<Target> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT state, awaited FROM jobs WHERE id = $id".query_opt<Target>()?
+}
+
+/// Whether a job in this state is no longer waited for.
+priv fn counts_as_ended(state: i64, when: When) -> bool {
+    state == COMPLETED || (when is .Finished && is_finished(state))
+}
+
+/// The job in `then`, before any of the jobs it waits for exist.
+priv struct Follower {
+    priv queue: str,
+    priv key: Option<str>,
+    priv when: When,
+}
+
+/// Checks what the jobs of one request wait for. Most requests have nothing of the kind.
+priv fn check_after(jobs: Vec<NewJob>, then: Option<Follower>, now: i64) needs { sql.Db } fails { sql.Error, Refusal } {
+    if then is .None {
+        for j in jobs { if j.after is .Some(_) { break } } else { return }
+    }
+    // Jobs with a unique key that is taken, by an older job or by one before them, link nothing.
+    let keys: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    let older: Vec<i64> = []
+    let added: std.BTreeMap<i64, i64> = std.BTreeMap.new()
+    let total: u64 = 0
+    for j in jobs {
+        let taken = false
+        if j.unique is .Some(u) {
+            taken = key_taken(mut keys, j.queue, u.key, now)?
+            if taken && keys.get_cloned("${j.queue}\n${u.key}") is .Some(id) && id > 0 { older.push(id) }
+        }
+        if j.after is .Some(a) {
+            let ids = distinct(a.jobs)
+            total += ids.len()
+            if total > MAX_LINKS { fail invalid("the jobs of a batch must name at most $MAX_LINKS jobs in after together") }
+            for id in ids {
+                let .Some(t) = find_target(id)? else { fail invalid("after names job $id, which doesn't exist") }
+                if !taken { reserve(mut added, id, t.state, a.when)? }
+            }
+        }
+    }
+    if then is .Some(f) {
+        if f.key is .Some(key) && key_taken(mut keys, f.queue, key, now)? { return }
+        for id in distinct(older) {
+            // Its key had a window that outlasted it, and how it ended is forgotten.
+            let .Some(t) = find_target(id)? else { fail Refusal.Conflict { message: "job $id has a unique key of this batch but was deleted, so nothing can wait for it" } }
+            reserve(mut added, id, t.state, f.when)?
+        }
+    }
+}
+
+/// Whether a unique key is taken, given the keys seen before in the same request. Notes the job
+/// that has it, or 0 for one that this request adds. No name contains a newline.
+priv fn key_taken(mut keys: std.BTreeMap<str, i64>, queue: str, key: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let place = "$queue\n$key"
+    if keys.contains(place) { return true }
+    let old = holder(queue, key, now)?
+    keys.insert(place, old ?? 0)
+    old is .Some(_)
+}
+
+/// Counts one more job that waits for this one, and refuses one too many.
+priv fn reserve(mut added: std.BTreeMap<i64, i64>, id: i64, state: i64, when: When) needs { sql.Db } fails { sql.Error, Refusal } {
+    if counts_as_ended(state, when) { return }
+    let n = (added.get_cloned(id) ?? 0) + 1
+    if waiters_of(id)? + n > MAX_AFTER { fail Refusal.Conflict { message: "$MAX_AFTER jobs already wait for job $id" } }
+    added.insert(id, n)
+}
+
+priv fn waiters_of(id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let open = sql"SELECT open FROM waiters WHERE job_id = $id".scalar_opt<i64>()? ?? 0
+    sane(within(open, 0, std.i64.MAX / 2))?
+    open
+}
+
+/// Whether any of the jobs has yet to end.
+priv fn must_wait(a: After) -> bool needs { sql.Db } fails { sql.Error } {
+    for id in distinct(a.jobs) {
+        let .Some(t) = find_target(id)? else { fail .Internal }
+        if !counts_as_ended(t.state, a.when) { return true }
+    }
+    false
+}
+
+/// Links a new job to those it waits for. One that has already ended counts at once.
+priv fn link_jobs(job: i64, a: After) needs { sql.Db } fails { sql.Error } {
+    let finished = a.when is .Finished
+    for id in distinct(a.jobs) {
+        let .Some(t) = find_target(id)? else { fail .Internal }
+        let open = !counts_as_ended(t.state, a.when)
+        let state: Option<i64> = if open { .None } else { .Some(t.state) }
+        let _ = sql"INSERT INTO links(job_id, on_id, finished, open, state) VALUES($job, $id, $finished, $open, $state)".exec()?
+        if open { add_waiter(id, t.awaited)? }
+    }
+}
+
+priv fn add_waiter(id: i64, awaited: bool) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO waiters(job_id, open) VALUES($id, 1) ON CONFLICT(job_id) DO UPDATE SET open = open + 1".exec()?
+    if !awaited { let _ = sql"UPDATE jobs SET awaited = 1 WHERE id = $id".exec()? }
+}
+
+priv fn drop_waiters(id: i64, n: i64) needs { sql.Db } fails { sql.Error } {
+    let left = waiters_of(id)? - n
+    sane(left >= 0)?
+    if left == 0 { let _ = sql"DELETE FROM waiters WHERE job_id = $id".exec()? }
+    else { let _ = sql"UPDATE waiters SET open = $left WHERE job_id = $id".exec()? }
+}
+
+/// Closes the open links of a job that ends while it is blocked.
+priv fn close_links(mut g: Group, job: i64) needs { sql.Db } fails { sql.Error } {
+    let open = sql"SELECT on_id AS id FROM links INDEXED BY links_job WHERE job_id = $job AND open = 1".query_as<IdRow>()?
+    if open.is_empty() { return }
+    let _ = sql"UPDATE links SET open = 0 WHERE job_id = $job AND open = 1".exec()?
+    for r in open { drop_waiters(r.id, 1)? }
+    g.links_left -= open.len().to_i64()
+}
+
+/// Writes down that a job which others have waited for has ended, and tells them.
+priv fn ended(mut g: Group, id: i64, state: i64, gone: bool = false) needs { sql.Db } fails { sql.Error } {
+    if waiters_of(id)? == 0 { return }
+    let last = sql"SELECT id FROM links ORDER BY id DESC LIMIT 1".scalar<i64>()?
+    let _ = sql"INSERT INTO endings(job_id, state, gone, last_link) VALUES($id, $state, $gone, $last)".exec()?
+    tell_endings(mut g)?
+}
+
+@derive(sql.Row, Copy)
+priv struct Ending {
+    priv id: i64,
+    priv job_id: i64,
+    priv state: i64,
+    /// Retention deleted the job, and it had not completed.
+    priv gone: bool,
+    priv last_link: i64,
+}
+
+@derive(sql.Row, Copy)
+priv struct Link {
+    priv id: i64,
+    priv job_id: i64,
+}
+
+/// Settles links in the order the jobs ended, and stops when this transaction has done its share.
+/// A job that fails here can end the wait of others, which this same loop then gets to.
+priv fn tell_endings(mut g: Group) needs { sql.Db } fails { sql.Error } {
+    if g.telling { return }
+    g.telling = true
+    while sql"SELECT id, job_id, state, gone, last_link FROM endings ORDER BY id LIMIT 1".query_opt<Ending>()? is .Some(e) {
+        if g.links_left <= 0 {
+            g.behind = true
+            break
+        }
+        sane(is_finished(e.state))?
+        // Those that need it completed go on waiting after any other ending, until it is deleted.
+        let first: i64 = if e.state == COMPLETED || e.gone { 0 } else { 1 }
+        let done: i64 = 0
+        let rest = false
+        for finished in first..2 {
+            while !rest {
+                let want = std.num.min(g.links_left, CHUNK)
+                if want <= 0 {
+                    rest = true
+                    break
+                }
+                let links = sql"SELECT id, job_id FROM links INDEXED BY links_on WHERE on_id = ${e.job_id} AND open = 1 AND finished = $finished AND id <= ${e.last_link} LIMIT $want".query_as<Link>()?
+                for l in links { settle_link(mut g, l, e, finished == 1)? }
+                done += links.len().to_i64()
+                g.links_left -= links.len().to_i64()
+                if links.len().to_i64() < want { break }
+            }
+        }
+        if done > 0 { drop_waiters(e.job_id, done)? }
+        if !rest { let _ = sql"DELETE FROM endings WHERE id = ${e.id}".exec()? }
+    }
+    g.telling = false
+}
+
+priv fn settle_link(mut g: Group, l: Link, e: Ending, any_end: bool) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE links SET open = 0, state = ${e.state} WHERE id = ${l.id}".exec()?
+    let found = sql"SELECT ${sql.frag(STORED)} FROM jobs WHERE id = ${l.job_id}".query_opt<Stored>()?
+    let .Some(h) = found else { fail .Decode }
+    check_stored(h)?
+    sane(h.state == BLOCKED)?
+    if e.state != COMPLETED && !any_end {
+        let how = if e.state == FAILED { "failed" } else { "was cancelled" }
+        let error = "job ${e.job_id}, which this one waited for, $how and has been deleted"
+        let _ = sql"UPDATE jobs SET error = $error WHERE id = ${h.id}".exec()?
+        end_job(mut g, h, FAILED)?
+        return
+    }
+    let more = sql"SELECT id FROM links INDEXED BY links_job WHERE job_id = ${h.id} AND open = 1 LIMIT 1".scalar_opt<i64>()?
+    if more is .None { let _ = release_job(mut g, h, g.now_ms, h.attempt)? }
+}
+
+@derive(sql.Row, Copy)
+priv struct OldLink {
+    priv id: i64,
+    priv on_id: i64,
+    priv finished: bool,
+}
+
+/// What a retried job never saw the end of, with the state each of those jobs is in now. The ones
+/// that were deleted are left out: waiting for them would never end.
+priv fn unsettled_links(job: i64) -> Vec<(OldLink, Target)> needs { sql.Db } fails { sql.Error, Refusal } {
+    let out: Vec<(OldLink, Target)> = []
+    for l in sql"SELECT id, on_id, finished FROM links INDEXED BY links_job WHERE job_id = $job AND open = 0 AND state IS NULL".query_as<OldLink>()? {
+        let .Some(t) = find_target(l.on_id)? else { continue }
+        if !counts_as_ended(t.state, when_of(l)) && waiters_of(l.on_id)? >= MAX_AFTER {
+            fail Refusal.Conflict { message: "$MAX_AFTER jobs already wait for job ${l.on_id}" }
+        }
+        out.push((l, t))
+    }
+    out
+}
+
+priv fn when_of(l: OldLink) -> When { if l.finished { .Finished } else { .Completed } }
+
+/// Waits again for the jobs that still haven't ended. Returns whether there are any.
+priv fn relink(job: i64, links: Vec<(OldLink, Target)>) -> bool needs { sql.Db } fails { sql.Error } {
+    let waits = false
+    for pair in links {
+        let l = pair.0
+        let t = pair.1
+        if counts_as_ended(t.state, when_of(l)) {
+            let _ = sql"UPDATE links SET state = ${t.state} WHERE id = ${l.id}".exec()?
+        } else {
+            // A new id: an ending from before the retry may still have to be told, and must not count.
+            let _ = sql"DELETE FROM links WHERE id = ${l.id}".exec()?
+            let _ = sql"INSERT INTO links(job_id, on_id, finished, open) VALUES($job, ${l.on_id}, ${l.finished}, 1)".exec()?
+            add_waiter(l.on_id, t.awaited)?
+            waits = true
+        }
+    }
+    waits
+}
+
+@derive(sql.Row, Copy)
+priv struct AwaitedRow {
+    priv id: i64,
+    priv state: Option<i64>,
+    priv open: bool,
+}
+
+priv fn after_of(id: i64) -> sql.Query {
+    sql"SELECT links.on_id AS id, coalesce(links.state, jobs.state) AS state, links.open AS open FROM links LEFT JOIN jobs ON jobs.id = links.on_id WHERE links.job_id = $id ORDER BY links.on_id"
+}
+
+priv fn find_after(id: i64, count: i64) -> Vec<Awaited> needs { sql.Db } fails { sql.Error } {
+    awaited_of(after_of(id).query_as<AwaitedRow>()?, count)?
+}
+
+priv fn awaited_of(rows: Vec<AwaitedRow>, count: i64) -> Vec<Awaited> fails { sql.Error } {
+    sane(rows.len().to_i64() == count)?
+    let out: Vec<Awaited> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let state: Option<State> = match r.state { .Some(s) => .Some(state_of(s)?), .None => .None }
+        out.push(Awaited { id: r.id, state, waiting: r.open })
+    }
+    out
+}

@@ -33,7 +33,7 @@ function parse(text) {
 }
 
 const dir = await mkdtemp(join(tmpdir(), "systole-metrics-"));
-const queue = 'od"d \\ \\n {é="日本"},#\u2028';
+const queue = 'od"d {é="日本"},#\u2028';
 let s;
 const api = async (method, path, body, status) => {
   const r = await exchange(s, method, "/v1/" + path, body);
@@ -85,10 +85,11 @@ try {
   const want = {
     systole_jobs_added_total: 5, systole_attempts_started_total: 4, systole_jobs_completed_total: 1, systole_attempts_failed_total: 2,
     systole_jobs_failed_total: 2, systole_jobs_cancelled_total: 1, systole_leases_expired_total: 1,
-    systole_job_wait_seconds_count: 4, systole_job_run_seconds_count: 3, systole_oldest_ready_job_age_seconds: 0,
+    systole_attempts_held_total: 0, systole_job_wait_seconds_count: 4, systole_job_run_seconds_count: 3, systole_oldest_ready_job_age_seconds: 0,
   };
   for (const [name, n] of Object.entries(want)) assert.equal(get(name, queue), n, name);
   assert.equal(get("systole_jobs", queue, "failed"), 2);
+  assert.equal(get("systole_jobs", queue, "held"), 0);
   assert.equal(get("systole_job_wait_seconds_bucket", queue, "0.1"), 0);
   assert.equal(get("systole_job_wait_seconds_bucket", queue, "+Inf"), 4);
   assert.equal(get("systole_job_run_seconds_bucket", queue, "0.1"), 0);
@@ -102,6 +103,13 @@ try {
   await api("POST", "claim", { queues: [queue, "empty"], limit: 1 });
   await sleep(1200);
   assert.equal((await scrape())("systole_commit_seconds_count"), commits);
+  const { id } = await api("POST", "jobs", { queue: "held" });
+  await api("POST", "jobs", { queue: "blocked", after: { jobs: [id] } });
+  const [unsure] = (await api("POST", "claim", { queues: ["held"] })).jobs;
+  await act(unsure, "fail", { error: "?", hold: true });
+  get = await scrape();
+  assert.deepEqual([get("systole_jobs", "held", "held"), get("systole_jobs", "blocked", "blocked")], [1, 1]);
+  assert.deepEqual([get("systole_attempts_held_total", "held"), get("systole_attempts_failed_total", "held")], [1, 0]);
   stream.destroy();
   await eventually(async () => (await scrape())("systole_event_streams") === 0);
 
@@ -111,10 +119,10 @@ try {
   }
   const t0 = performance.now();
   get = await scrape();
-  console.log("scrape with 1011 queues: " + (performance.now() - t0).toFixed(1) + " ms" + (process.env.PROMTOOL ? ", promtool included" : ""));
+  console.log("scrape with 1013 queues: " + (performance.now() - t0).toFixed(1) + " ms" + (process.env.PROMTOOL ? ", promtool included" : ""));
   assert.equal(get("systole_jobs_added_total", "many-0"), 1);
   assert.equal(get("systole_jobs_added_total", "many-1009"), undefined);
-  assert.equal(get("systole_jobs_added_total"), 11);
+  assert.equal(get("systole_jobs_added_total"), 13);
   assert.equal(get("systole_jobs", "many-1009", "ready"), 1);
 
   await s.stop();

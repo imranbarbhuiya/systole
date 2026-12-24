@@ -3,7 +3,7 @@ namespace systole.app
 priv const VERSION: str = "0.2.0"
 
 priv fn usage() -> Stop {
-    Stop { message: "Usage: systole serve | enqueue <queue> [json] [--group G] | queues | jobs [--queue Q] [--group G] | job <id> | retry <id> | cancel <id> | mcp | version" }
+    Stop { message: "Usage: systole serve | enqueue <queue> [json] [--group G] [--name N] [--key K] [--on-duplicate keep|replace] [--delay 5m] [--on-lost retry|hold] [--after ID,ID] [--when completed|finished] | queues | jobs [--queue Q] [--group G] [--key K] [--state S] | job <id> | run <id> | retry <id> | cancel <id> | settle <id> [json] | mcp | version" }
 }
 
 priv fn duration(s: str) -> i64 fails { Stop } {
@@ -83,9 +83,9 @@ priv fn client_request(args: Vec<str>, base: str) -> http.ClientRequest fails { 
         while i < args.len() {
             let flag = args.get_view(i) ?? fail usage()
             let value = args.get_view(i+1) ?? fail usage()
-            if flag != "--queue" && flag != "--group" && flag != "--state" { fail usage() }
+            let filter = match flag { "--queue" | "--group" | "--state" => flag[2..], "--key" => "unique_key", _ => fail usage() }
             if i > 1 { url.push("&") }
-            url.push("${flag[2..]}=")
+            url.push("$filter=")
             std.enc.push_percent(mut url,value,.Component)
             i += 2
         }
@@ -101,6 +101,8 @@ priv fn client_request(args: Vec<str>, base: str) -> http.ClientRequest fails { 
             body.push(v)
             i += 1
         }
+        let after: Option<str> = .None
+        let when: Option<str> = .None
         while i < args.len() {
             let flag = args.get_view(i) ?? fail usage()
             let v = args.get_view(i+1) ?? fail usage()
@@ -108,6 +110,10 @@ priv fn client_request(args: Vec<str>, base: str) -> http.ClientRequest fails { 
                 "--group" => body.push(",\"group\":${json(v)}"),
                 "--name" => body.push(",\"name\":${json(v)}"),
                 "--key" => body.push(",\"unique_key\":${json(v)}"),
+                "--on-duplicate" => body.push(",\"on_duplicate\":${json(v)}"),
+                "--on-lost" => body.push(",\"on_lost\":${json(v)}"),
+                "--after" => after = .Some("[${json(v).replace(",","\",\"")}]"),
+                "--when" => when = .Some(json(v)),
                 "--delay" => {
                     let ms = duration(v)?
                     body.push(",\"delay_ms\":$ms")
@@ -116,12 +122,23 @@ priv fn client_request(args: Vec<str>, base: str) -> http.ClientRequest fails { 
             }
             i += 2
         }
+        if after is .Some(ids) {
+            body.push(",\"after\":{\"jobs\":$ids")
+            if when is .Some(w) { body.push(",\"when\":$w") }
+            body.push("}")
+        } else if when.is_some() { fail Stop { message: "--when needs --after" } }
         body.push("}")
         return http.ClientRequest.post("$base/v1/jobs").with_json_body(body)
     }
-    if args.len() != 2 || (try positive(arg)).is_err() { fail usage() }
+    if (try positive(arg)).is_err() { fail usage() }
+    if cmd == "settle" && args.len() == 3 {
+        let result = args.get_view(2) ?? fail usage()
+        if (try document(result)).is_err() { fail Stop { message: "Invalid JSON result" } }
+        return http.ClientRequest.post("$base/v1/jobs/$arg/settle").with_json_body("{\"result\":$result}")
+    }
+    if args.len() != 2 { fail usage() }
     if cmd == "job" { return http.ClientRequest.get("$base/v1/jobs/$arg") }
-    if cmd == "retry" || cmd == "cancel" { return http.ClientRequest.post("$base/v1/jobs/$arg/$cmd").with_json_body("{}") }
+    if cmd == "retry" || cmd == "cancel" || cmd == "run" || cmd == "settle" { return http.ClientRequest.post("$base/v1/jobs/$arg/$cmd").with_json_body("{}") }
     fail usage()
 }
 

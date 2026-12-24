@@ -6,6 +6,8 @@ pub const MAX_LIST: i64 = 200
 pub const MAX_TEXT_BYTES: u64 = 1_048_576
 pub const MIN_LEASE_MS: i64 = 1_000
 pub const MAX_LEASE_MS: i64 = 3_600_000
+/// How many jobs one job may wait for, and how many may wait for the same one.
+pub const MAX_AFTER: i64 = 1_000
 
 /// The year 2200. Later times would overflow the nanosecond clocks that cron and rate limits use.
 pub const MAX_TIME_MS: i64 = 7_258_118_400_000
@@ -15,6 +17,12 @@ pub const MAX_DELAY_MS: i64 = 315_360_000_000
 priv const MAX_NAME_BYTES: u64 = 200
 priv const MAX_ERROR_BYTES: u64 = 65_536
 priv const MAX_CLAIM_BYTES: i64 = 16_777_216
+/// In the `after` lists of one request together. Each costs a row.
+priv const MAX_LINKS: u64 = 10_000
+/// Room in a claim for the id and state of a job that this one waited for.
+priv const AFTER_BYTES: i64 = 64
+/// What a held job gets when its worker comes back, since how long its lease was isn't known.
+priv const BACK_LEASE_MS: i64 = 30_000
 priv const MAX_PARTS: i64 = 10_000
 /// Room in a claim for what the server's JSON puts around each step or signal.
 priv const PART_FRAME_BYTES: i64 = 32
@@ -82,6 +90,11 @@ priv fn check_job(j: NewJob, now: i64) -> i64 fails { Refusal } {
         check_name("unique_key", u.key)?
         if u.for_ms is .Some(ms) { check_delay("unique_for_ms", ms, 1, now)? }
     }
+    if j.replace && j.unique is .None { fail invalid("on_duplicate needs a unique_key") }
+    if j.after is .Some(a) {
+        check_range("the number of jobs in after", distinct(a.jobs).len().to_i64(), 1, MAX_AFTER)?
+        if !(j.start is .Now) { fail invalid("a job with after can't have delay_ms or run_at") }
+    }
     match j.start {
         .Now => now,
         .After { delay_ms } => {
@@ -93,6 +106,18 @@ priv fn check_job(j: NewJob, now: i64) -> i64 fails { Refusal } {
             unix_ms
         },
     }
+}
+
+priv fn distinct(ids: Vec<i64>) -> Vec<i64> {
+    let out = ids.clone()
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// The HTTP library refuses a backslash in a path, so a new queue or schedule can't have one.
+priv fn check_new_name(what: str, name: str) fails { Refusal } {
+    if name.contains("\\") { fail invalid("the name of a new $what can't have a backslash") }
 }
 
 /// `now` plus a checked delay, kept inside the times core can store.

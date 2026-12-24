@@ -76,7 +76,8 @@ async function locked(dir) {
     const routes = ["GET /v1/jobs", "GET /v1/jobs/1", "GET /v1/queues", "GET /v1/queues/q", "GET /v1/schedules", "GET /v1/events", "GET /readyz", "GET /metrics",
       "POST /v1/jobs", "POST /v1/jobs/batch", "POST /v1/claim", "POST /v1/complete", "POST /v1/schedules/s/run", "POST /mcp",
       "PUT /v1/queues/q", "PUT /v1/schedules/s", "DELETE /v1/schedules/s", "PUT /v1/jobs/1/steps/a", "POST /v1/jobs/1/signals/a",
-      ...["cancel", "retry", "complete", "fail", "heartbeat", "wait"].map(action => "POST /v1/jobs/1/" + action)];
+      ...["cancel", "retry", "complete", "fail", "heartbeat", "wait", "run", "settle"].map(action => "POST /v1/jobs/1/" + action),
+      "POST /v1/jobs/cancel", "POST /v1/jobs/run"];
     for (const route of routes) {
       const [method, path] = route.split(" ");
       for (const Authorization of ["", "secret", "Bearer secre", "Bearer secrets"]) {
@@ -99,7 +100,7 @@ async function workflow() {
   const first = await enqueue(q, spec);
   assert.equal(typeof first.id, "string");
   assert.equal(first.duplicate, false);
-  assert.deepEqual(await post("/v1/jobs", { queue: q, ...spec }), { id: first.id, duplicate: true });
+  assert.deepEqual(await post("/v1/jobs", { queue: q, ...spec }), { id: first.id, duplicate: true, replaced: false });
   assert.deepEqual(await claim(q), []);
   assert.equal((await get(path)).counts.ready, 1);
   await put(path, { paused: false, rate_limit: null });

@@ -32,14 +32,21 @@ jobs:
       - run: node apps/systole/tests/http.mjs ./systole
       - run: node apps/systole/tests/metrics.mjs ./systole
       - run: node apps/systole/tests/failures.mjs ./systole
-      - name: Upgrade the database of the last release
+      - run: node apps/systole/tests/push.mjs ./systole
+      - run: node apps/systole/tests/outcomes.mjs ./systole
+      - name: Upgrade the databases of earlier releases
         if: matrix.os == 'ubuntu-24.04'
         run: |
-          mkdir "$RUNNER_TEMP/old"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/old.tar.gz" https://github.com/imranbarbhuiya/systole/releases/download/v0.1.0/systole-linux-amd64.tar.gz
-          echo "e8648f6e3ae7f1fc8ceafaf2cf93bd1ab8cc5210e747fbf0806605e7bd244f8f  $RUNNER_TEMP/old.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/old.tar.gz" -C "$RUNNER_TEMP/old"
-          node apps/systole/tests/upgrade.mjs ./systole "$RUNNER_TEMP/old/systole"
+          while read -r version sum; do
+            old="$RUNNER_TEMP/$version" && mkdir "$old"
+            curl -fsSL --retry 3 -o "$old.tar.gz" "https://github.com/imranbarbhuiya/systole/releases/download/$version/systole-linux-amd64.tar.gz"
+            echo "$sum  $old.tar.gz" | sha256sum -c -
+            tar -xzf "$old.tar.gz" -C "$old"
+            node apps/systole/tests/upgrade.mjs ./systole "$old/systole"
+          done <<'END'
+          v0.1.0 e8648f6e3ae7f1fc8ceafaf2cf93bd1ab8cc5210e747fbf0806605e7bd244f8f
+          v0.2.0 9fe965459eab923fa8256db3b43c104efc958f7e62bbdcd7316337f21b8cd284
+          END
   sdk:
     strategy:
       matrix:

@@ -26,10 +26,12 @@ priv struct ScheduleRow {
     priv backoff_max_ms: i64,
     priv unique_key: Option<str>,
     priv unique_for: Option<i64>,
+    priv on_lost: i64,
+    priv replaces: bool,
     priv payload: str,
 }
 
-priv const SCHEDULE: str = "id, name, cron, every_ms, timezone, paused, next_at, last_at, last_job, queue, job_name, group_name, priority, delay_ms, max_attempts, backoff, backoff_base_ms, backoff_max_ms, unique_key, unique_for, payload"
+priv const SCHEDULE: str = "id, name, cron, every_ms, timezone, paused, next_at, last_at, last_job, queue, job_name, group_name, priority, delay_ms, max_attempts, backoff, backoff_base_ms, backoff_max_ms, unique_key, unique_for, on_lost, replaces, payload"
 
 priv fn backoff_of(kind: i64, base_ms: i64, max_ms: i64) -> Backoff {
     Backoff { kind: if kind == 0 { .Fixed } else { .Exponential }, base_ms, max_ms }
@@ -57,13 +59,15 @@ priv fn schedule_of(r: ScheduleRow) -> Schedule fails { sql.Error } {
             max_attempts: r.max_attempts,
             backoff: backoff_of(r.backoff, r.backoff_base_ms, r.backoff_max_ms),
             unique,
+            replace: r.replaces,
+            on_lost: on_lost_of(r.on_lost),
         },
         paused: r.paused,
         next_at: r.next_at,
         last_at: r.last_at,
         last_job: r.last_job,
     }
-    sane((try check_job(s.job, 0)).is_ok() && within(s.next_at, 0, MAX_STORED_MS))?
+    sane((try check_job(s.job, 0)).is_ok() && within(r.on_lost, 0, 1) && within(s.next_at, 0, MAX_STORED_MS))?
     if s.timing is .Every(ms) { sane(within(ms, MIN_EVERY_MS, MAX_DELAY_MS))? }
     s
 }
@@ -107,6 +111,10 @@ priv fn put_schedule(mut g: Group, s: NewSchedule) -> Reply needs { sql.Db, Zone
     let _ = check_job(s.job, g.now_ms)?
     let next_at = next_run(s.timing, g.now_ms, g.now_ms)?
     let old = find_schedule(s.name)?
+    if s.job.after is .Some(_) { fail invalid("a schedule's job can't have after") }
+    if old is .None { check_new_name("schedule", s.name)? }
+    // An older version may have saved such a queue. Saving that schedule again still works.
+    if !(old is .Some(r) && r.queue == s.job.queue) { check_queue_name(mut g, s.job.queue)? }
     if old is .Some(r) {
         let was = schedule_of(r)?
         if was.timing == s.timing && was.paused == s.paused { next_at = was.next_at }
@@ -120,9 +128,9 @@ priv fn put_schedule(mut g: Group, s: NewSchedule) -> Reply needs { sql.Db, Zone
     let key: Option<str> = match j.unique { .Some(u) => .Some(u.key.clone()), .None => .None }
     let unique_for: Option<i64> = match j.unique { .Some(u) => u.for_ms, .None => .None }
     if old is .Some(r) {
-        let _ = sql"UPDATE schedules SET cron = $cron, every_ms = $every, timezone = $timezone, paused = ${s.paused}, next_at = $next_at, queue = ${j.queue}, job_name = ${j.name}, group_name = ${j.group}, priority = ${j.priority}, delay_ms = $delay, max_attempts = ${j.max_attempts}, backoff = $backoff, backoff_base_ms = ${j.backoff.base_ms}, backoff_max_ms = ${j.backoff.max_ms}, unique_key = $key, unique_for = $unique_for, payload = ${j.payload} WHERE id = ${r.id}".exec()?
+        let _ = sql"UPDATE schedules SET cron = $cron, every_ms = $every, timezone = $timezone, paused = ${s.paused}, next_at = $next_at, queue = ${j.queue}, job_name = ${j.name}, group_name = ${j.group}, priority = ${j.priority}, delay_ms = $delay, max_attempts = ${j.max_attempts}, backoff = $backoff, backoff_base_ms = ${j.backoff.base_ms}, backoff_max_ms = ${j.backoff.max_ms}, unique_key = $key, unique_for = $unique_for, on_lost = ${on_lost_code(j.on_lost)}, replaces = ${j.replace}, payload = ${j.payload} WHERE id = ${r.id}".exec()?
     } else {
-        let _ = sql"INSERT INTO schedules(name, cron, every_ms, timezone, paused, next_at, queue, job_name, group_name, priority, delay_ms, max_attempts, backoff, backoff_base_ms, backoff_max_ms, unique_key, unique_for, payload) VALUES(${s.name}, $cron, $every, $timezone, ${s.paused}, $next_at, ${j.queue}, ${j.name}, ${j.group}, ${j.priority}, $delay, ${j.max_attempts}, $backoff, ${j.backoff.base_ms}, ${j.backoff.max_ms}, $key, $unique_for, ${j.payload})".exec()?
+        let _ = sql"INSERT INTO schedules(name, cron, every_ms, timezone, paused, next_at, queue, job_name, group_name, priority, delay_ms, max_attempts, backoff, backoff_base_ms, backoff_max_ms, unique_key, unique_for, on_lost, replaces, payload) VALUES(${s.name}, $cron, $every, $timezone, ${s.paused}, $next_at, ${j.queue}, ${j.name}, ${j.group}, ${j.priority}, $delay, ${j.max_attempts}, $backoff, ${j.backoff.base_ms}, ${j.backoff.max_ms}, $key, $unique_for, ${on_lost_code(j.on_lost)}, ${j.replace}, ${j.payload})".exec()?
     }
     .Done
 }

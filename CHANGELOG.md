@@ -2,6 +2,16 @@
 
 ## 0.3.0 (not released)
 
+**Before you upgrade:** stop the server and copy the database with the files beside it (`systole.db*`). The first start of 0.3.0 changes the database, and older versions can't open it afterwards. Older servers refuse the new fields, so upgrade the server first. TypeScript clients before 0.3.0 can't read jobs that are `held` or `blocked`, so upgrade them before you use what makes such jobs.
+
+- **Hold instead of retry.** For work that must not silently run twice, such as a payment: with `on_lost: "hold"`, a job whose worker or webhook got lost is `held` until a person settles, retries or cancels it. A worker can hold any job it is unsure about. If the lost worker comes back, it simply goes on.
+- **Replace a waiting job.** `on_duplicate: "replace"` puts new values into the job that has the `unique_key`, as long as no worker has had it. Jobs can also be found, cancelled and started by their key.
+- **Run a delayed job now**, also one that waits for its next retry.
+- **Run a job when others are done.** `after` names up to 1,000 jobs, and `then` adds one job after a whole batch.
+- The dashboard shows held and blocked jobs and what a blocked job waits for. It can start a delayed job, and settle a held one.
+- The command line has `run` and `settle`, agents have `run_job` and `settle_job`, and metrics count held attempts and held and blocked jobs.
+- Answers to an enqueue say whether a job was `replaced`. `counts` has `held` and `blocked`, and jobs have `on_lost` and `after`.
+- New queues and schedules can't have a backslash in their name: no path could reach them. Existing ones keep working.
 - **[Python client and worker](sdk/python/README.md)** for plain functions and asyncio. Install with `pip install systole-client`.
 - **Postgres outbox** for the TypeScript client, `systole/outbox`: add a job in the same transaction as your own data. [How it works](sdk/typescript/README.md#postgres-outbox).
 - **TypeScript client**: a finished result is always sent, even when the lease seems over, so work that still counts isn't repeated. A slow answer to a claim no longer costs the lease. A sleep or a retry delay of more than ten years is an error that says so. Results may be exactly 1 MiB.

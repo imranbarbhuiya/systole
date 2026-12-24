@@ -47,7 +47,8 @@ priv fn move_group(mut lane: Lane, group: str, id: i64, from: Option<i64>, to: i
         next.active -= 1
     }
     if to == ACTIVE {
-        sane(lane.max_active_per_group == 0 || next.active < lane.max_active_per_group)?
+        // A worker that comes back to a held job may exceed the cap.
+        sane(from == .Some(HELD) || lane.max_active_per_group == 0 || next.active < lane.max_active_per_group)?
         next.active += 1
     }
     if to == GROUPED {
@@ -58,7 +59,7 @@ priv fn move_group(mut lane: Lane, group: str, id: i64, from: Option<i64>, to: i
     } else if from == .Some(GROUPED) && next.id == id {
         let first = sql"SELECT job_id AS id, rank FROM group_jobs WHERE queue = $q AND group_name = $group AND rank >= 0 ORDER BY rank LIMIT 1".query_opt<Candidate>()?
         // An active group with no ready job keeps the last head's id. Job ids
-        // never change groups or get reused, even after retention.
+        // are never reused, and `change_group` gives the row another id.
         next.rank = -1
         if first is .Some(c) {
             next.id = c.id
@@ -70,6 +71,27 @@ priv fn move_group(mut lane: Lane, group: str, id: i64, from: Option<i64>, to: i
     if next.rank >= 0 || next.active > 0 {
         let _ = sql"INSERT INTO group_heads(id, queue, group_name, active, ready, rank) VALUES(${next.id}, $q, $group, ${next.active}, ${next.rank >= 0}, ${next.rank})".exec()?
     }
+}
+
+/// For a job that is rewritten before its first claim, with a new place in line or a new group.
+priv fn change_group(mut lane: Lane, id: i64, old: Option<str>, from: i64, new: Option<str>, to: i64, rank: i64)
+    needs { sql.Db } fails { sql.Error }
+{
+    if old is .Some(group) { move_group(mut lane, group, id, .Some(from), SCHEDULED, -1)? }
+    if old == new {
+        if new is .Some(group) { move_group(mut lane, group, id, .Some(SCHEDULED), to, rank)? }
+        return
+    }
+    if old is .Some(_) {
+        let _ = sql"DELETE FROM group_jobs WHERE job_id = $id".exec()?
+        // The old group may still go by this job's id, which the new one can need. No job has a
+        // negative id.
+        if sql"SELECT id FROM group_heads WHERE id = $id".scalar_opt<i64>()? is .Some(_) {
+            let least = sql"SELECT id FROM group_heads ORDER BY id LIMIT 1".scalar<i64>()?
+            let _ = sql"UPDATE group_heads SET id = ${std.num.min(least, 0) - 1} WHERE id = $id".exec()?
+        }
+    }
+    if new is .Some(group) { move_group(mut lane, group, id, .None, to, rank)? }
 }
 
 /// Each seek skips an entire active count. Never visit a full group's jobs.

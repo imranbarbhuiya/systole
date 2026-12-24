@@ -40,6 +40,7 @@ priv fn add_work(mut to: systole.core.Work, w: systole.core.Work) {
     to.started = to.started.saturating_add(w.started)
     to.completed = to.completed.saturating_add(w.completed)
     to.attempts_failed = to.attempts_failed.saturating_add(w.attempts_failed)
+    to.attempts_held = to.attempts_held.saturating_add(w.attempts_held)
     to.failed = to.failed.saturating_add(w.failed)
     to.cancelled = to.cancelled.saturating_add(w.cancelled)
     to.expired = to.expired.saturating_add(w.expired)
@@ -127,14 +128,15 @@ priv fn histogram(mut out: str, name: str, tags: str, bounds: [str], counts: [u6
 priv fn work_metrics(mut out: str, names: Vec<str>, work: Vec<systole.core.Work>) {
     // An empty label is the same as none in Prometheus. Leave it out.
     let tags = [if n.is_empty() { "" } else { "queue=\"${label(n)}\"," } for n in names]
-    for kind in 0..7 {
+    for kind in 0..8 {
         let (name,help) = match kind {
             0 => ("systole_jobs_added_total","Jobs added, without duplicates."),
             1 => ("systole_attempts_started_total","Claims, including the ones that resume a job after a wait."),
             2 => ("systole_jobs_completed_total","Jobs completed."),
-            3 => ("systole_attempts_failed_total","Attempts that failed, including expired leases."),
+            3 => ("systole_attempts_failed_total","Attempts that failed, including expired leases, but not the held ones."),
             4 => ("systole_jobs_failed_total","Jobs that failed with no attempts left."),
             5 => ("systole_jobs_cancelled_total","Jobs cancelled."),
+            6 => ("systole_attempts_held_total","Attempts that ended without anyone knowing whether they did their work."),
             _ => ("systole_leases_expired_total","Leases that ran out before the worker answered."),
         }
         family(mut out,name,"counter",help)
@@ -142,7 +144,7 @@ priv fn work_metrics(mut out: str, names: Vec<str>, work: Vec<systole.core.Work>
             let w = work[i]
             let n = match kind {
                 0 => w.added, 1 => w.started, 2 => w.completed, 3 => w.attempts_failed,
-                4 => w.failed, 5 => w.cancelled, _ => w.expired,
+                4 => w.failed, 5 => w.cancelled, 6 => w.attempts_held, _ => w.expired,
             }
             let t = tags[i]
             if t.is_empty() { out.push("$name $n\n") } else { out.push("$name{${t[..t.len()-1]}} $n\n") }
@@ -165,7 +167,7 @@ priv fn queue_metrics(mut out: str, now: i64) needs { sql.Db } fails { sql.Error
     for q in queues {
         let name = label(q.name)
         let c = q.counts
-        for pair in [("ready",c.ready),("active",c.active),("waiting",c.waiting),("completed",c.completed),("failed",c.failed),("cancelled",c.cancelled)] {
+        for pair in [("ready",c.ready),("active",c.active),("waiting",c.waiting),("completed",c.completed),("failed",c.failed),("cancelled",c.cancelled),("held",c.held),("blocked",c.blocked)] {
             out.push("systole_jobs{queue=\"$name\",state=\"${pair.0}\"} ${pair.1}\n")
         }
     }

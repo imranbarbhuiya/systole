@@ -8,6 +8,8 @@ const BASE: i64 = 1_700_000_000_000
 priv fn check_work(before: Vec<(i64, State)>, g: Group) needs { std.test.Asserts } {
     let now: Vec<(i64, State)> = before.clone()
     let want: Vec<Tally> = []
+    // Jobs that failed because one they waited for was deleted. They had no attempt.
+    let unmet: u64 = 0
     for e in g.changes.jobs {
         let at: Option<u64> = .None
         for i in 0..now.len() { if now[i].0 == e.id { at = .Some(i) } }
@@ -19,13 +21,16 @@ priv fn check_work(before: Vec<(i64, State)>, g: Group) needs { std.test.Asserts
         let w = want[slot ?? want.len() - 1].work
         if was is .None { w.added += 1 }
         match e.state {
-            .Active => { w.started += 1; w.wait.counts[0] += 1 },
+            // A worker that comes back to a held job goes on with the same attempt.
+            .Active => if was != .Some(.Held) { w.started += 1; w.wait.counts[0] += 1 },
+            .Held => w.attempts_held += 1,
             .Completed => w.completed += 1,
             .Failed => w.failed += 1,
             .Cancelled => w.cancelled += 1,
             _ => (),
         }
-        if was == .Some(.Active) && e.state != .Cancelled { w.run.counts[0] += 1 }
+        if was == .Some(.Blocked) && e.state is .Failed { unmet += 1 }
+        if was == .Some(.Active) && e.state != .Cancelled && e.state != .Held { w.run.counts[0] += 1 }
         want[slot ?? want.len() - 1].work = w
     }
     let got = Group.work(g)
@@ -35,7 +40,8 @@ priv fn check_work(before: Vec<(i64, State)>, g: Group) needs { std.test.Asserts
         assert t.work.added == w.added && t.work.started == w.started && t.work.completed == w.completed
         assert t.work.failed == w.failed && t.work.cancelled == w.cancelled
         assert total(t.work.wait) == total(w.wait) && total(t.work.run) == total(w.run)
-        assert t.work.attempts_failed >= t.work.failed && t.work.attempts_failed >= t.work.expired
+        assert t.work.attempts_held == w.attempts_held
+        assert t.work.attempts_failed + unmet >= t.work.failed && t.work.attempts_failed + t.work.attempts_held >= t.work.expired
     }
     for x in want { if x.work != (Work {}) { assert tallied(got, x.queue) != (Work {}) } }
 }
@@ -113,6 +119,23 @@ test "wait and run times start over with each attempt" {
         assert does(BASE + 50_000, .Retry { id })? == (Work {})
         assert does(BASE + 50_000, claim.clone())?.wait == once(0, 1)
         assert does(BASE + 50_010, .Cancel { id })? == (Work { cancelled: 1 })
+    }
+}
+
+test "a held attempt is counted apart, and has no run time unless its worker comes back" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(BASE, NewJob { queue: "q", on_lost: .Hold })?
+        let lease = take(BASE, "q")?.lease
+        let late = Group.new(BASE + 30_000)
+        let _ = late.tick(.{})?
+        let lost = tallied(Group.work(late), "q")
+        let _ = Group.finish(move late)?
+        assert lost == (Work { attempts_held: 1, expired: 1 })
+        assert does(BASE + 30_500, .Complete { items: [Completion { lease }] })? == (Work { completed: 1, run: once(30_500, 120_000) })
+        assert does(BASE + 31_000, .Retry { id })? == (Work {})
+        assert does(BASE + 31_000, .Fail { lease: take(BASE + 31_000, "q")?.lease, error: "x", retry: .Hold })? == (Work { attempts_held: 1 })
+        assert does(BASE + 32_000, .Settle { id, result: .None })? == (Work { completed: 1 })
     }
 }
 

@@ -18,6 +18,10 @@ pub struct Group {
     priv work: Vec<Work>,
     /// Whether jobs that came due were already made claimable.
     priv promoted: bool,
+    /// How many more links this transaction may settle.
+    priv links_left: i64,
+    priv telling: bool,
+    priv behind: bool,
 }
 
 /// `now_ms` is Unix time. It is held between 1970 and 2200, so that no later sum can overflow.
@@ -29,8 +33,15 @@ pub fn Group.new(now_ms: i64) -> Group {
         lane_of: std.BTreeMap.new(),
         work: [],
         promoted: false,
+        links_left: TICK_ROWS,
+        telling: false,
+        behind: false,
     }
 }
+
+/// Whether jobs that waited for others are left to wake, which the next `tick` goes on with. Ask
+/// before `finish`.
+pub fn Group.is_behind(g: Group) -> bool { g.behind }
 
 /// Applies one op. A refusal has written nothing, so the group can go on. A `sql.Error` means the
 /// whole transaction must be dropped.
@@ -46,7 +57,8 @@ pub fn Group.apply(mut g: Group, move op: Op) -> Reply needs { sql.Db, Zones } f
 
 priv fn apply_op(mut g: Group, move op: Op) -> Reply needs { sql.Db, Zones } fails { sql.Error, Refusal } {
     match op {
-        .Enqueue { jobs } => enqueue(mut g, jobs)?,
+        .Enqueue { jobs } => .Enqueued { jobs: enqueue(mut g, jobs)? },
+        .EnqueueThen { jobs, then, when } => enqueue_then(mut g, jobs, then, when)?,
         .Claim { queues, limit, worker, lease_ms } => claim(mut g, queues, limit, worker, lease_ms)?,
         .Complete { items } => complete(mut g, items)?,
         .Fail { lease, error, retry } => fail_job(mut g, lease, error, retry)?,
@@ -55,7 +67,11 @@ priv fn apply_op(mut g: Group, move op: Op) -> Reply needs { sql.Db, Zones } fai
         .Wait { lease, signal, timeout_ms } => wait(mut g, lease, signal, timeout_ms)?,
         .SendSignal { id, name, payload } => send_signal(mut g, id, name, payload)?,
         .Cancel { id } => cancel(mut g, id)?,
+        .CancelKey { queue, key } => cancel(mut g, key_holder(queue, key, g.now_ms)?)?,
         .Retry { id } => retry_job(mut g, id)?,
+        .Run { id } => run_now(mut g, id)?,
+        .RunKey { queue, key } => run_now(mut g, key_holder(queue, key, g.now_ms)?)?,
+        .Settle { id, result } => settle(mut g, id, result)?,
         .PatchQueue { name, patch } => patch_queue(mut g, name, patch)?,
         .PutSchedule { schedule } => put_schedule(mut g, schedule)?,
         .DeleteSchedule { name } => delete_schedule(name)?,

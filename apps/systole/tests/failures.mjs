@@ -1,5 +1,6 @@
 // node apps/systole/tests/failures.mjs ./systole
-// Why did a webhook fail? Each receiver breaks in its own way. Takes 35 seconds, for the timeout.
+// Why did a webhook fail, and may the receiver have seen it? Each breaks in its own way. Takes 35
+// seconds, for the timeout.
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -37,6 +38,8 @@ const cases = {
   plain: [await reply("HTTP/1.1 400 Bad Request\r\n\r\n"), "TLS failed", "tls", "https"],
   moved: [await reply("HTTP/1.1 302 Found\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n"), null, "http_error"],
 };
+// The rest got nothing, or answered with a status. Only these may have done their work.
+const unknown = ["silent", "large", "short", "garbage", "reset"];
 const s = await start(dir, "", ["--allow-unaudited-tls"]);
 try {
   const api = async (method, path, body) => {
@@ -44,10 +47,11 @@ try {
     assert.ok(r.status < 300, r.body);
     return JSON.parse(r.body);
   };
-  const ids = {};
+  const ids = {}, holding = {};
   for (const [name, [host, , , scheme = "http"]] of Object.entries(cases)) {
     await api("PUT", "queues/" + name, { push: { url: scheme + "://" + host + "/hook?token=hidden", secret: "whsec_YWJj" } });
     ids[name] = (await api("POST", "jobs", { queue: name, max_attempts: 1 })).id;
+    holding[name] = (await api("POST", "jobs", { queue: name, max_attempts: 1, on_lost: "hold" })).id;
   }
   const wrong = [], want = {};
   for (const [name, [, why, result]] of Object.entries(cases)) {
@@ -56,7 +60,11 @@ try {
     console.log(name + ": " + job.error);
     const error = why ? "Webhook delivery failed: " + why : "HTTP 302 (redirects are not followed)";
     if (job.error !== error || JSON.stringify(job).includes("hidden")) wrong.push([name, job.state, job.error]);
-    want[result] = (want[result] ?? 0) + 1;
+    let other;
+    for (let i = 0; i < 400 && !["failed", "held"].includes((other = await api("GET", "jobs/" + holding[name])).state); i++) await sleep(100);
+    if (other.state !== (unknown.includes(name) ? "held" : "failed") || other.error !== error) wrong.push([name, "hold", other.state, other.error]);
+    if (other.attempts.length !== 1 || other.attempts[0].error !== error) wrong.push([name, "attempts", other.attempts]);
+    want[result] = (want[result] ?? 0) + 2;
   }
   assert.deepEqual(wrong, []);
   const metrics = (await exchange(s, "GET", "/metrics")).body;

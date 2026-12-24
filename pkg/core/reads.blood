@@ -7,6 +7,9 @@ pub struct JobFilter {
     pub name: Option<str> = .None,
     /// `Ready` includes scheduled jobs.
     pub state: Option<State> = .None,
+    /// Only the job that holds this key at `now_ms`. Needs a queue.
+    pub unique_key: Option<str> = .None,
+    pub now_ms: i64 = 0,
     /// Only jobs with a smaller id, for the next page.
     pub before: Option<i64> = .None,
     pub limit: i64 = 50,
@@ -30,6 +33,8 @@ priv struct JobRow {
     priv backoff: i64,
     priv backoff_base_ms: i64,
     priv backoff_max_ms: i64,
+    priv on_lost: i64,
+    priv after_count: i64,
     priv unique_key: Option<str>,
     priv schedule: Option<str>,
     priv created_at: i64,
@@ -42,9 +47,9 @@ priv struct JobRow {
     priv payload: str,
 }
 
-priv const JOB: str = "id, queue, group_name, name, state, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, unique_key, schedule, created_at, started_at, progress"
-/// The same in a join with `group_jobs`, which has a queue and a group too.
-priv const MEMBER: str = "jobs.id AS id, jobs.queue AS queue, jobs.group_name AS group_name, name, state, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, unique_key, schedule, created_at, started_at, progress"
+priv const JOB: str = "id, queue, group_name, name, state, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, on_lost, after_count, unique_key, schedule, created_at, started_at, progress"
+/// The same in a join with `group_jobs` or `uniques`, which have some of the names too.
+priv const MEMBER: str = "jobs.id AS id, jobs.queue AS queue, jobs.group_name AS group_name, name, state, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, on_lost, after_count, unique_key, schedule, created_at, started_at, progress"
 
 priv fn job_of(move r: JobRow) -> Job fails { sql.Error } {
     let finished_at: Option<i64> = if is_finished(r.state) { r.wake_at } else { .None }
@@ -62,6 +67,7 @@ priv fn job_of(move r: JobRow) -> Job fails { sql.Error } {
         lease_until: if r.state == ACTIVE { r.wake_at ?? 0 } else { 0 },
         worker: r.worker,
         backoff: backoff_of(r.backoff, r.backoff_base_ms, r.backoff_max_ms),
+        on_lost: on_lost_of(r.on_lost),
         unique_key: r.unique_key,
         schedule: r.schedule,
         created_at: r.created_at,
@@ -96,14 +102,17 @@ pub fn find_job(id: i64) -> Option<JobDetail> needs { sql.Db } fails { sql.Error
     let attempts_at = b.query_all<Attempt>(sql"SELECT attempt, worker, started_at, ended_at, error FROM attempts WHERE job_id = $id ORDER BY claim_no")
     let steps_at = b.query_all<StepResult>(steps_of(id))
     let signals_at = b.query_all<Signal>(signals_of(id))
+    let after_at = b.query_all<AwaitedRow>(after_of(id))
     let _ = b.query_all<IdRow>(sql"COMMIT")
     let found = sql.Batch.run(move b)?
     let .Some(row) = found.opt(row_at)? else { return .None }
+    let after: Option<Vec<Awaited>> = if row.after_count > 0 { .Some(awaited_of(found.rows(after_at)?, row.after_count)?) } else { .None }
     .Some(JobDetail {
         job: job_of(move row)?,
         attempts: found.rows(attempts_at)?,
         steps: found.rows(steps_at)?,
         signals: found.rows(signals_at)?,
+        after,
     })
 }
 
@@ -138,7 +147,13 @@ pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Err
             .Failed => [FAILED],
             .Cancelled => [CANCELLED],
             .Scheduled => [SCHEDULED],
+            .Held => [HELD],
+            .Blocked => [BLOCKED],
         },
+    }
+    if filter.unique_key is .Some(key) {
+        let .Some(queue) = filter.queue else { fail .Usage }
+        return list_holder(queue, key, filter, states)?
     }
     if filter.group is .Some(group) {
         let .Some(queue) = filter.queue else { fail .Usage }
@@ -153,6 +168,21 @@ pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Err
     ])
     let rows = sql"SELECT ${sql.frag(JOB)}, NULL AS error, substr(CAST(error AS BLOB), 1, ${LIST_ERROR_CHARS * 4}) AS error_head, NULL AS result, '' AS payload FROM jobs $only ORDER BY id DESC LIMIT $limit".query_as<JobRow>()?
     let jobs: Vec<Job> = Vec.with_capacity(rows.len())
+    for r in move rows { jobs.push(job_of(move r)?) }
+    jobs
+}
+
+/// The job that holds a unique key, if the other filters match it too.
+priv fn list_holder(queue: str, key: str, f: JobFilter, states: Vec<i64>) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
+    let only = sql.where_all([
+        sql"uniques.queue = $queue", sql"uniques.key = $key", sql"(expires_at IS NULL OR expires_at > ${f.now_ms})",
+        if states.is_empty() { sql.frag("") } else { sql.in_list(sql.frag("+state"), states.view_of()) },
+        sql.opt(f.group, { g => sql.eq(sql.frag("+group_name"), g) }),
+        sql.opt(f.name, { n => sql.eq(sql.frag("name"), n) }),
+        sql.opt(f.before, { id => sql.lt(sql.frag("job_id"), id) }),
+    ])
+    let rows = sql"SELECT ${sql.frag(MEMBER)}, NULL AS error, substr(CAST(error AS BLOB), 1, ${LIST_ERROR_CHARS * 4}) AS error_head, NULL AS result, '' AS payload FROM uniques CROSS JOIN jobs ON jobs.id = uniques.job_id $only".query_as<JobRow>()?
+    let jobs: Vec<Job> = []
     for r in move rows { jobs.push(job_of(move r)?) }
     jobs
 }
@@ -206,12 +236,14 @@ priv struct QueueRow {
     priv failed: i64,
     priv cancelled: i64,
     priv scheduled: i64,
+    priv held: i64,
+    priv blocked: i64,
 }
 
-priv const QUEUE: str = "name, paused, max_active, max_active_per_group, grouped, rate_limit, rate_per_ms, push_url, push_secret, ready, active, waiting, completed, failed, cancelled, scheduled"
+priv const QUEUE: str = "name, paused, max_active, max_active_per_group, grouped, rate_limit, rate_per_ms, push_url, push_secret, ready, active, waiting, completed, failed, cancelled, scheduled, held, blocked"
 
 priv fn queue_of(r: QueueRow) -> Queue fails { sql.Error } {
-    check_queue(r.max_active, r.max_active_per_group, r.rate_limit, r.rate_per_ms, [r.ready, r.active, r.waiting, r.completed, r.failed, r.cancelled, r.scheduled, r.grouped])?
+    check_queue(r.max_active, r.max_active_per_group, r.rate_limit, r.rate_per_ms, [r.ready, r.active, r.waiting, r.completed, r.failed, r.cancelled, r.scheduled, r.grouped, r.held, r.blocked])?
     let push: Option<Push> = .None
     if r.push_url is .Some(url) && r.push_secret is .Some(secret) { push = .Some(Push { url: url.clone(), secret: secret.clone() }) }
     Queue {
@@ -229,6 +261,8 @@ priv fn queue_of(r: QueueRow) -> Queue fails { sql.Error } {
             completed: r.completed,
             failed: r.failed,
             cancelled: r.cancelled,
+            held: r.held,
+            blocked: r.blocked,
         },
     }
 }

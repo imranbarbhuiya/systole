@@ -27,6 +27,10 @@ priv const PUT_SCHEDULE: u32 = 24
 priv const DELETE_SCHEDULE: u32 = 25
 priv const RUN_SCHEDULE: u32 = 26
 priv const MCP: u32 = 27
+priv const RUN: u32 = 28
+priv const RUN_KEY: u32 = 29
+priv const CANCEL_KEY: u32 = 30
+priv const SETTLE: u32 = 31
 
 priv fn register(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add_with_plan(.Get, "/", ROOT, .Discard)?
@@ -40,6 +44,10 @@ priv fn register(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/v1/jobs/{id}", JOB, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
     b.add(.Post, "/v1/jobs/{id}/cancel", CANCEL, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
     b.add(.Post, "/v1/jobs/{id}/retry", RETRY, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add(.Post, "/v1/jobs/{id}/run", RUN, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add(.Post, "/v1/jobs/{id}/settle", SETTLE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
+    b.add_with_plan(.Post, "/v1/jobs/cancel", CANCEL_KEY, .Worker {})?
+    b.add_with_plan(.Post, "/v1/jobs/run", RUN_KEY, .Worker {})?
     b.add_with_plan(.Post, "/v1/claim", CLAIM, .Worker {})?
     b.add(.Post, "/v1/jobs/{id}/complete", COMPLETE, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} })?
     b.add(.Post, "/v1/complete", COMPLETE_MANY, http.RoutePolicy { max_body: .Some(BATCH_LIMIT + 1), body_plan: .Worker {} })?

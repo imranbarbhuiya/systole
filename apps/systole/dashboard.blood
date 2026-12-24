@@ -16,7 +16,7 @@ priv fn dashboard() -> http.Response {
 --line:light-dark(#e3dfd8,#2e2c29);--edge:light-dark(#c4bdb3,#4a4742);--acc:light-dark(#008574,#2fae9f);--acct:light-dark(#00695c,#5ccdbf);
 --on:light-dark(#fff,#06201d);--bad:light-dark(#cf3a36,#f0706b);--badt:light-dark(#b3261e,#f58b86);--warn:light-dark(#b8860b,#d9a441);
 --warnt:light-dark(#7d5a00,#e3b65c);--idle:light-dark(#8d867d,#7d776f);--wash:light-dark(#00857414,#2fae9f1f);--badwash:light-dark(#cf3a3612,#f0706b1c);
---warnwash:light-dark(#b8860b1a,#d9a44122);--hover:light-dark(#1c1a180a,#efece80d);--focus:light-dark(#0b57d0,#8ab4ff);
+--warnwash:light-dark(#b8860b1a,#d9a44122);--hover:light-dark(#1c1a180a,#efece80d);--held:light-dark(#7446ad,#bd9bf0);--heldwash:light-dark(#7446ad14,#bd9bf01f);--blk:light-dark(#4f7396,#8db1d3);--focus:light-dark(#0b57d0,#8ab4ff);
 --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *,::before,::after{box-sizing:border-box}
@@ -95,6 +95,8 @@ main{max-width:76rem;margin:0 auto;padding:1.4rem 1rem 4rem;display:block}
 .st-completed{color:var(--ink)}.st-completed::before{content:"✓"}
 .st-failed{color:var(--badt);border-color:var(--bad);background:var(--badwash)}.st-failed::before{content:"✕"}
 .st-cancelled::before{content:"⊘"}
+.st-held{color:var(--held);border-color:var(--held);background:var(--heldwash)}.st-held::before{content:"?";font-weight:800}
+.st-blocked{color:var(--blk);border-color:var(--blk)}.st-blocked::before{content:"⋯"}
 .st-push::before{content:"→"}
 
 .verdict{display:flex;align-items:baseline;flex-wrap:wrap;gap:.3rem .8rem}
@@ -117,16 +119,16 @@ main{max-width:76rem;margin:0 auto;padding:1.4rem 1rem 4rem;display:block}
 .l-bad{fill:none;stroke:var(--bad);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
 .cross{stroke:var(--mute)}
 .gap{fill:var(--hover)}
-.f-ready{fill:var(--idle);background:var(--idle)}.f-active{fill:var(--acc);background:var(--acc)}.f-waiting{fill:var(--warn);background:var(--warn)}.f-failed{fill:var(--bad);background:var(--bad)}
+.f-ready{fill:var(--idle);background:var(--idle)}.f-active{fill:var(--acc);background:var(--acc)}.f-waiting{fill:var(--warn);background:var(--warn)}.f-failed{fill:var(--bad);background:var(--bad)}.f-held{fill:var(--held);background:var(--held)}.f-blocked{fill:var(--blk);background:var(--blk)}
 details.tbl{margin-top:.4rem;font-size:.82rem;color:var(--mute)}
 summary{cursor:pointer;width:fit-content}
 
-.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:.7rem}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(9.5rem,1fr));gap:.7rem}
 .tile{padding:.7rem .9rem;text-decoration:none;display:block;border-left-width:3px}
 .tile:hover{border-color:var(--edge)}
 .tile b{display:block;font-size:1.6rem;font-weight:650;line-height:1.15;letter-spacing:-.02em}
 .tile span{font-size:.82rem;color:var(--mute)}
-.tile.t-active{border-left-color:var(--acc)}.tile.t-waiting{border-left-color:var(--warn)}.tile.t-failed{border-left-color:var(--bad)}.tile.t-ready{border-left-color:var(--idle)}
+.tile.t-active{border-left-color:var(--acc)}.tile.t-waiting{border-left-color:var(--warn)}.tile.t-failed{border-left-color:var(--bad)}.tile.t-ready{border-left-color:var(--idle)}.tile.t-held{border-left-color:var(--held)}.tile.t-blocked{border-left-color:var(--blk)}
 .tile.zero{border-left-color:var(--line)}
 
 table{border-collapse:collapse;width:100%}
@@ -288,7 +290,7 @@ const stamp = (t) => (okTime(t) ? [df.format(t), ' ', h('span.mute', '(', time(t
 // JSON for display. Direction marks are written as escapes so they cannot reorder what is shown.
 const json = (v) => (JSON.stringify(v, null, 2) ?? 'null').replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
 const bdi = (text, cls) => h('bdi', { class: cls }, text);
-const STATES = ['scheduled', 'ready', 'active', 'waiting', 'completed', 'failed', 'cancelled'];
+const STATES = ['scheduled', 'ready', 'active', 'waiting', 'held', 'blocked', 'completed', 'failed', 'cancelled'];
 const badge = (state) => h('span', { class: 'st' + (STATES.includes(state) || state === 'paused' || state === 'push' ? ' st-' + state : '') }, String(state));
 
 // ---- storage, theme
@@ -534,7 +536,10 @@ async function loadQueues() {
 	queues = (await api('GET', '/v1/queues')).queues;
 	return queues;
 }
-const SHOWN = ['ready', 'active', 'waiting', 'failed'];
+const SHOWN = ['ready', 'active', 'waiting', 'held', 'blocked', 'failed'];
+// Most servers never have a held or blocked job, so these two only show up with their first one.
+const seen = (counts) => SHOWN.filter((k) => (k !== 'held' && k !== 'blocked') || counts.some((c) => c[k]));
+const RETRY = ['failed', 'cancelled', 'completed', 'held'], CANCEL = ['scheduled', 'ready', 'waiting', 'active', 'held', 'blocked'];
 
 function mix(c) {
 	const parts = SHOWN.filter((k) => c[k] > 0), total = parts.reduce((n, k) => n + c[k], 0), W = 120 - 2 * (parts.length - 1);
@@ -551,24 +556,25 @@ const limitsText = (q) => [q.max_active ? `at most ${num(q.max_active)} running`
 const waited = (q) => (okTime(q.oldest_ready_at) ? dur(Math.max(0, Date.now() - q.oldest_ready_at)) : h('span.mute', '–'));
 
 function queueTable(list, full) {
+	const cols = seen(list.map((q) => q.counts));
 	const cell = (q, k) => h('td.r.num', { 'data-l': k[0].toUpperCase() + k.slice(1) },
 		q.counts[k] ? h('a', { href: jobsLink({ queue: q.name, state: k }) }, num(q.counts[k])) : h('span.mute', '0'));
-	return table(['Queue', ...SHOWN.map((k) => '>' + k), '>Oldest', 'Open jobs', ...(full ? ['Limits', ''] : [])], list.map((q) => h('tr.q',
+	return table(['Queue', ...cols.map((k) => '>' + k), '>Oldest', 'Open jobs', ...(full ? ['Limits', ''] : [])], list.map((q) => h('tr.q',
 		h('td', h('a', { href: link('queues', q.name), 'data-k': 'q:' + q.name }, bdi(q.name)), ' ', q.paused && badge('paused'), ' ', q.push && badge('push')),
-		SHOWN.map((k) => cell(q, k)), h('td.r.num', { 'data-l': 'Oldest', title: 'How long the oldest job that could run has waited' }, waited(q)), h('td', mix(q.counts)),
+		cols.map((k) => cell(q, k)), h('td.r.num', { 'data-l': 'Oldest', title: 'How long the oldest job that could run has waited' }, waited(q)), h('td', mix(q.counts)),
 		full && [h('td', { 'data-l': 'Limits', class: 'mute lim' }, limitsText(q)), h('td.act', queueButtons(q))])));
 }
 const queueButtons = (q) => [
 	btn(q.paused ? 'Resume' : 'Pause', act(() => pauseQueue(q)), 'sm', 'pause:' + q.name),
 	btn('Limits', act(() => editLimits(q)), 'sm', 'limits:' + q.name)];
-const LABEL = { ready: 'Ready or scheduled', active: 'Running', waiting: 'Waiting for a signal or timer', failed: 'Failed for good' };
-const tiles = (c, queue) => h('div.tiles', SHOWN.map((k) => h('a', { class: `card tile t-${k}${c[k] ? '' : ' zero'}`, href: jobsLink({ queue, state: k }), 'data-k': 't:' + k }, h('b', big(c[k])), h('span', LABEL[k]))));
-const mixLegend = () => h('p.legend', SHOWN.map((k) => h('span', h('i', { class: 'sw f-' + k }), k)));
+const LABEL = { ready: 'Ready or scheduled', active: 'Running', waiting: 'Waiting for a signal or timer', held: 'Held, need a decision', blocked: 'Waiting for other jobs', failed: 'Failed for good' };
+const tiles = (c, queue) => h('div.tiles', seen([c]).map((k) => h('a', { class: `card tile t-${k}${c[k] ? '' : ' zero'}`, href: jobsLink({ queue, state: k }), 'data-k': 't:' + k }, h('b', big(c[k])), h('span', LABEL[k]))));
+const mixLegend = (list) => h('p.legend', seen(list.map((q) => q.counts)).map((k) => h('span', h('i', { class: 'sw f-' + k }), k)));
 
 function whenCell(j) {
 	const st = j.state;
 	return st === 'scheduled' ? ['runs ', time(j.run_at)] : st === 'active' ? ['started ', time(j.started_at)]
-		: st === 'ready' || st === 'waiting' ? ['created ', time(j.created_at)] : [time(j.finished_at ?? j.created_at)];
+		: ['ready', 'waiting', 'held', 'blocked'].includes(st) ? ['created ', time(j.created_at)] : [time(j.finished_at ?? j.created_at)];
 }
 function jobRow(j, pick) {
 	return h('tr.job',
@@ -576,7 +582,7 @@ function jobRow(j, pick) {
 			onchange(e) { e.target.checked ? pick.add(j.id) : pick.delete(j.id); pick.changed(); } })),
 		h('td.id', h('a.num', { href: link('jobs', j.id), 'data-k': 'j:' + j.id }, j.id)),
 		h('td.w', j.name ? bdi(j.name, 'one') : h('span.mute', 'unnamed'),
-			j.error != null && j.error !== '' && h('span', { class: 'one errline' + (j.state === 'failed' ? '' : ' mute'), dir: 'auto' }, String(j.error).slice(0, 300))),
+			j.error != null && j.error !== '' && h('span', { class: 'one errline' + (j.state === 'failed' || j.state === 'held' ? '' : ' mute'), dir: 'auto' }, String(j.error).slice(0, 300))),
 		h('td.meta.c-q', h('a', { href: link('queues', j.queue) }, bdi(j.queue, 'one'))),
 		h('td', badge(j.state)),
 		h('td.meta.num', `${num(j.attempt)}/${num(j.max_attempts)}`),
@@ -665,12 +671,14 @@ function enqueueForm() {
 	const prio = h('input', { type: 'number', min: -100, max: 100, step: 1, value: 0 });
 	const tries = h('input', { type: 'number', min: 1, step: 1, value: 5 });
 	const key = h('input', { maxlength: 200, autocomplete: 'off' });
+	const hold = h('input', { type: 'checkbox' });
 	return dialog({
 		title: 'Enqueue a job', ok: 'Enqueue',
 		body: [h('datalist', { id: 'qs' }, queues.map((x) => h('option', { value: x.name }))),
 			h('div.two', field('Queue', q), field('Name (optional)', name)), field('Group (optional)', group), field('Payload, as JSON', payload),
 			h('div.two', field('Start after', h('span.pair', delay, unit)), field('Priority, -100 to 100', prio)),
-			h('div.two', field('Attempts allowed', tries), field('Unique key (optional)', key))],
+			h('div.two', field('Attempts allowed', tries), field('Unique key (optional)', key)),
+			h('label.check', hold, "If its worker is lost, hold the job for a person and don't try again")],
 		async run() {
 			const body = { queue: q.value, payload: parseJson(payload.value, 'The payload') };
 			if (name.value) body.name = name.value;
@@ -679,6 +687,7 @@ function enqueueForm() {
 			if (Number(prio.value)) body.priority = Number(prio.value);
 			if (Number(tries.value) !== 5) body.max_attempts = Number(tries.value);
 			if (key.value) body.unique_key = key.value;
+			if (hold.checked) body.on_lost = 'hold';
 			const r = await api('POST', '/v1/jobs', body);
 			toast(r.duplicate ? 'A job with that key already exists:' : 'Enqueued', { link: ['job ' + r.id, link('jobs', r.id)] });
 			poke(true);
@@ -779,10 +788,10 @@ function overview() {
 				: ready ? ['Work is waiting', `${plural(ready, 'job')} ready or scheduled, and none running.`]
 				: ['All quiet', 'Nothing is queued or running.'];
 			$('#verdict', el).textContent = title;
-			$('#because', el).textContent = why + (stuck.length ? ` ${plural(stuck.length, 'paused queue')} ${stuck.length === 1 ? 'is' : 'are'} holding jobs.` : '');
+			$('#because', el).textContent = why + (stuck.length ? ` ${plural(stuck.length, 'paused queue')} ${stuck.length === 1 ? 'is' : 'are'} holding jobs.` : '') + (sum('held') ? ` ${plural(sum('held'), 'held job')} ${sum('held') === 1 ? 'needs' : 'need'} a decision.` : '');
 			swap(body,
 				tiles(Object.fromEntries(SHOWN.map((k) => [k, sum(k)]))),
-				h('section.sec', h('div.row', h('h2.grow', 'Queues'), qs.length ? mixLegend() : null),
+				h('section.sec', h('div.row', h('h2.grow', 'Queues'), qs.length ? mixLegend(qs) : null),
 					h('div.card', qs.length ? queueTable(qs) : empty('No queues yet', 'A queue appears when its first job is enqueued.', btn('Enqueue a test job', enqueueForm, 'go', 'add')))),
 				h('section.sec', h('div.row', h('h2.grow', 'Latest failures'), failed.jobs.length ? h('a', { href: jobsLink({ state: 'failed' }) }, 'All failed jobs') : null),
 					h('div.card', failed.jobs.length ? jobTable(failed.jobs) : empty('No failed jobs', 'Jobs that run out of attempts are listed here.'))));
@@ -824,11 +833,11 @@ function jobsView(_, q) {
 		pick.all.checked = rows.length > 0 && ids.length === rows.length;
 		pick.all.indeterminate = ids.length > 0 && ids.length < rows.length;
 		const can = (states) => ids.filter((j) => states.includes(j.state)).map((j) => j.id);
-		const again = can(['failed', 'cancelled', 'completed']), stop = can(['scheduled', 'ready', 'waiting', 'active']);
+		const again = can(RETRY), stop = can(CANCEL);
 		bulk.hidden = !ids.length;
 		swap(bulk, h('span.grow', `${num(ids.length)} selected`),
 			btn(`Retry ${num(again.length)}`, act(async () => {
-				if (await confirmBox(`Retry ${plural(again.length, 'job')}?`, 'Each one goes back to its queue and runs again from its first attempt.', 'Retry', false)) { pick.clear(); many('Retrying', [again], (id) => post(id, 'retry')); }
+				if (await confirmBox(`Retry ${plural(again.length, 'job')}?`, 'Each one goes back to its queue and runs again from its first attempt.' + (ids.some((j) => j.state === 'held') ? ' The work of a held job may already be done, and would then be done twice.' : ''), 'Retry', false)) { pick.clear(); many('Retrying', [again], (id) => post(id, 'retry')); }
 			}), '', 'b:retry'),
 			btn(`Cancel ${num(stop.length)}`, act(async () => {
 				if (await confirmBox(`Cancel ${plural(stop.length, 'job')}?`, 'Cancelled jobs do not run. A job that is running is told to stop at its next heartbeat.', 'Cancel jobs')) { pick.clear(); many('Cancelling', [stop], (id) => post(id, 'cancel')); }
@@ -905,6 +914,18 @@ function jobsView(_, q) {
 }
 
 // ---- one job
+function settle(j) {
+	const result = h('textarea', { rows: 3, spellcheck: 'false', placeholder: '{"receipt": 7}' });
+	return dialog({
+		title: `Mark job ${j.id} as done?`, ok: 'Mark as done',
+		body: [h('p', 'It becomes completed and does not run again. Its worker can no longer change it.'), field('Result, as JSON (optional)', result)],
+		async run() {
+			await api('POST', path('jobs', j.id, 'settle'), result.value.trim() ? { result: parseJson(result.value, 'The result') } : {});
+			toast(`Job ${j.id} completed`);
+			poke(true);
+		},
+	});
+}
 function jobView(id) {
 	const parts = new Map(), el = h('div.view', loading()), cols = h('div.cols'), side = h('div.view');
 	// Each part is rebuilt only when its own data changed, so an expanded payload stays expanded.
@@ -940,14 +961,16 @@ function jobView(id) {
 			// The client library records what a parked workflow is waiting for in steps named `$wait:` and `$sleep:`.
 			const awaited = steps.filter((x) => x.key.startsWith('$wait:')).map((x) => ({ name: x.key.slice(6), until: x.result }))
 				.filter((w) => !has(w.name) && !steps.some((x) => x.key === '$timeout:' + w.name));
-			const can = { retry: ['failed', 'cancelled', 'completed'].includes(j.state), cancel: ['scheduled', 'ready', 'waiting', 'active'].includes(j.state) };
+			const can = { retry: RETRY.includes(j.state), cancel: CANCEL.includes(j.state), run: j.state === 'scheduled', settle: j.state === 'held' };
+			const after = j.after || [], waiting = after.filter((x) => x.waiting);
+			const failed = waiting.filter((x) => x.state === 'failed' || x.state === 'cancelled');
 			const open = can.cancel;
 			swap(side,
 				part('payload', j.payload, () => h('section.sec', h('h2', 'Payload'), block('Payload', json(j.payload)))),
 				part('result', [j.result, j.state], () => (j.result != null || j.state === 'completed') && h('section.sec', h('h2', 'Result'),
 					j.result == null ? h('p.mute', 'Completed without a result.') : block('Result', json(j.result)))));
 			swap(cols,
-				part('facts', { ...j, payload: 0, result: 0, steps: 0, signals: 0, attempts: 0 }, () => h('section.sec', h('h2', 'Timing'),
+				part('facts', { ...j, payload: 0, result: 0, steps: 0, signals: 0, attempts: 0, after: 0 }, () => h('section.sec', h('h2', 'Timing'),
 					h('dl.card.pad.kv',
 						dd('Created', stamp(j.created_at)),
 						dd('Runs at', j.state === 'scheduled' ? stamp(j.run_at) : null),
@@ -959,6 +982,7 @@ function jobView(id) {
 						dd('Attempt', `${num(j.attempt)} of ${num(j.max_attempts)}`),
 						dd('Priority', num(j.priority)),
 						dd('Retry delay', j.backoff ? (j.backoff.kind === 'fixed' ? `fixed, ${dur(j.backoff.base_ms)}` : `doubling from ${dur(j.backoff.base_ms)} up to ${dur(j.backoff.max_ms)}`) : null),
+						dd('If its worker is lost', j.on_lost === 'hold' ? 'held for a person, not tried again' : null),
 						dd('Group', j.group != null ? bdi(j.group, 'mono') : null),
 						dd('Unique key', j.unique_key != null ? bdi(j.unique_key, 'mono') : null),
 						dd('Schedule', j.schedule != null ? h('a', { href: '#/schedules' }, bdi(j.schedule)) : null)))),
@@ -967,9 +991,11 @@ function jobView(id) {
 				part('head', [j.id, j.name, j.queue, j.state], () => h('div',
 					h('p.crumb', h('a', { href: '#/jobs' }, 'Jobs'), ' / ', h('a', { href: link('queues', j.queue) }, bdi(j.queue))),
 					h('div.head', h('h1', h('span.num', j.id), ' ', j.name ? bdi(j.name) : h('span.mute', 'unnamed')), badge(j.state),
+						can.run && btn('Run now', act(async () => { await post(j.id, 'run'); toast(`Job ${j.id} is ready`); poke(true); }), 'go', 'run'),
+						can.settle && btn('Mark as done', act(() => settle(j)), 'go', 'settle'),
 						can.retry && btn('Retry', act(async () => {
-							if (await confirmBox(`Retry job ${j.id}?`, 'It goes back to its queue and runs again from its first attempt.', 'Retry', false)) { await post(j.id, 'retry'); toast(`Job ${j.id} is ready again`); poke(true); }
-						}), 'go', 'retry'),
+							if (await confirmBox(`Retry job ${j.id}?`, 'It goes back to its queue and runs again from its first attempt.' + (can.settle ? ' If its work was already done, it is done twice.' : ''), 'Retry', false)) { const r = await post(j.id, 'retry'); toast(`Job ${j.id} is ${r.state} again`); poke(true); }
+						}), can.settle ? '' : 'go', 'retry'),
 						can.cancel && btn('Cancel job', act(async () => {
 							if (await confirmBox(`Cancel job ${j.id}?`, j.state === 'active' ? 'It is running now. Its worker is told to stop at the next heartbeat.' : 'It will not run.', 'Cancel job')) { await post(j.id, 'cancel'); toast(`Job ${j.id} cancelled`); poke(true); }
 						}), 'danger', 'cancel')))),
@@ -978,9 +1004,18 @@ function jobView(id) {
 					h('p.mute', awaited.length && okTime(awaited[0].until) ? ['It gives up ', time(awaited[0].until), '. '] : '',
 						'Send the signal to let the workflow continue. No worker is held while it waits.'),
 					signalForm(j, awaited))),
-				part('error', j.error, () => j.error != null && j.error !== '' && h('section.sec', h('h2', j.state === 'failed' ? 'Why it failed' : 'Last error'), block('Error', String(j.error), 'err'))),
+				part('held', j.state, () => can.settle && h('section.card.pad.callout.stack',
+					h('h3', 'Was its work done?'),
+					h('p.mute', 'The last attempt ended without an answer, so nobody knows. Look where the job does its work. If it was done, mark it as done. If not, retry it. If its worker comes back, it goes on by itself.'))),
+				part('after', [j.state, after], () => after.length > 0 && h('section.sec', h('h2', j.state === 'blocked' ? `Waiting for ${plural(waiting.length, 'job')} of ${num(after.length)}` : `Waited for ${plural(after.length, 'job')}`),
+					j.state === 'blocked' && failed.length > 0 && h('p.notice', failed.length === 1 ? `Job ${failed[0].id} ${failed[0].state === 'failed' ? 'failed' : 'was cancelled'}. Retry it to let this job run.` : `${num(failed.length)} of them failed or were cancelled. Retry them to let this job run.`),
+					// The ones that hold it up come first. There can be a thousand.
+					h('div.card', table(['Job', 'State'], [...after].sort((a, b) => b.waiting - a.waiting).slice(0, 100).map((x) => h('tr',
+						h('td.id', h('a.num', { href: link('jobs', x.id), 'data-k': 'a:' + x.id }, x.id)), h('td', { 'data-l': 'State' }, x.state ? badge(x.state) : h('span.mute', 'deleted'))))),
+						after.length > 100 && h('p.more.mute', `and ${num(after.length - 100)} more`)))),
+				part('error', [j.error, j.state], () => j.error != null && j.error !== '' && h('section.sec', h('h2', j.state === 'failed' ? 'Why it failed' : j.state === 'held' ? 'Why it is held' : 'Last error'), block('Error', String(j.error), 'err'))),
 				cols,
-				part('attempts', attempts, () => attempts.length > 0 && h('section.sec', h('h2', `Failed attempts (${num(attempts.length)})`),
+				part('attempts', attempts, () => attempts.length > 0 && h('section.sec', h('h2', `Attempts that didn't complete (${num(attempts.length)})`),
 					h('div.card', table(['#', 'Worker', 'Started', 'Took', 'Error'], attempts.map((a) => h('tr', h('td.num', { 'data-l': 'Attempt' }, num(a.attempt)), h('td', { 'data-l': 'Worker' }, bdi(a.worker || '–', 'mono')),
 							h('td', { 'data-l': 'Started' }, time(a.started_at)), h('td', { 'data-l': 'Took' }, dur(a.ended_at - a.started_at)),
 							h('td.w.wide', block('Error of attempt ' + a.attempt, String(a.error), 'err')))))))),
@@ -997,11 +1032,12 @@ function jobView(id) {
 
 // ---- queues
 function queuesView() {
-	const body = h('div.card', loading());
+	const body = h('div.card', loading()), legend = h('div');
 	return {
-		el: h('div.view', h('div.head', h('h1', 'Queues'), mixLegend()), body), title: 'Queues',
+		el: h('div.view', h('div.head', h('h1', 'Queues'), legend), body), title: 'Queues',
 		async refresh() {
 			const qs = await loadQueues();
+			swap(legend, mixLegend(qs));
 			swap(body, qs.length ? queueTable(qs, true) : empty('No queues yet', 'A queue appears when its first job is enqueued.', btn('Enqueue a test job', enqueueForm, 'go', 'add')));
 		},
 	};
@@ -1117,6 +1153,6 @@ listen();
 </html>
 "##)
         .with_content_type("text/html; charset=utf-8")
-        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-kr2rLOBc2Pfbdy9UWtSN4GsZgNBr+VvpNVw4X6RQSYU='; style-src 'sha256-2+BmHh7Sm8SOVz8Mh7f4p4E/wNW8nMqxQ7DDuQ5DEdU='"#)
+        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-egzOlYh/lLH3f5/U9d2hWnSNP/j29pKEd6+17KG+4mY='; style-src 'sha256-CcfsE5PvchUZn9/lmQtQ9mkRTdoLyO2UUXVehKZAhmI='"#)
         .with_header("X-Content-Type-Options", "nosniff")
 }

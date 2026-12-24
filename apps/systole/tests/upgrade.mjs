@@ -1,4 +1,4 @@
-// node apps/systole/tests/upgrade.mjs ./systole /path/to/v0.1.0/systole
+// node apps/systole/tests/upgrade.mjs ./systole /path/to/an/older/systole
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -7,7 +7,8 @@ import { join, resolve } from "node:path";
 import { exchange, start } from "./server.mjs";
 
 const old = resolve(process.argv[3]);
-assert.match(spawnSync(old, ["version"], { encoding: "utf8" }).stdout, /^systole 0\.1\.0\s*$/);
+const version = spawnSync(old, ["version"], { encoding: "utf8" }).stdout.trim();
+assert.match(version, /^systole 0\.[12]\.0$/);
 const dir = await mkdtemp(join(tmpdir(), "systole-upgrade-"));
 const file = join(dir, "systole.db");
 const queue = "upgrade";
@@ -34,16 +35,29 @@ try {
   await post("jobs/" + jobs[2].id + "/cancel", {});
   await api("PUT", "jobs/" + jobs[3].id + "/steps/first", { lease: claimed[3].lease, result: "saved" });
   await act(3, "wait", { signal: "resume", timeout_ms: 3600000 });
+  // No path could reach these, and new ones are refused now.
+  await post("jobs/batch", { jobs: [{ queue: "a\\b", payload: 1 }] });
+  await api("PUT", "schedules/slash", { every_ms: 3600000, job: { queue: "a\\b" } });
   const details = () => Promise.all(jobs.map(j => get("jobs/" + j.id)));
   const before = await details();
   assert.deepEqual(before.map(j => j.state), states);
   const settings = await get("queues/upgrade"), schedules = await get("schedules");
   await server.stop();
   server = await start(dir);
-  assert.deepEqual(await details(), before.map(job => ({ ...job, group: null })));
-  assert.deepEqual(await get("queues/upgrade"), { ...settings, max_active_per_group: 0, oldest_ready_at: Math.max(before[5].created_at, before[5].run_at) });
-  assert.deepEqual(await get("schedules"), schedules);
+  assert.deepEqual(await details(), before.map(job => ({ ...job, group: null, on_lost: "retry", after: null })));
+  assert.deepEqual(await get("queues/upgrade"), { ...settings, counts: { ...settings.counts, held: 0, blocked: 0 }, max_active_per_group: 0, oldest_ready_at: Math.max(before[5].created_at, before[5].run_at) });
+  assert.deepEqual((await get("schedules")).schedules, schedules.schedules.map(x => ({ ...x, job: { ...x.job, on_lost: "retry" } })));
+  assert.equal((await exchange(server, "POST", "/v1/jobs", { queue: "a\\b" })).status, 201);
+  assert.equal((await exchange(server, "POST", "/v1/jobs", { queue: "c\\d" })).status, 400);
+  assert.equal((await post("claim", { queues: ["a\\b"], limit: 5 })).jobs.length, 2);
+  // Old jobs can be waited for, whether they ended before the upgrade or not.
+  const { then } = await post("jobs/batch", { jobs: [{ queue: "p" }], then: { job: { queue: "p" } } });
+  const next = await exchange(server, "POST", "/v1/jobs", { queue: "next", after: { jobs: [jobs[0].id, jobs[4].id] } });
+  assert.deepEqual((await get("jobs/" + JSON.parse(next.body).id)).after.map(a => a.state), ["completed", "active"]);
+  assert.equal((await get("jobs/" + then.id)).state, "blocked");
+  await act(4, "fail", { error: "?", hold: true });
   await act(4, "complete", { result: "still leased" });
+  assert.equal((await post("claim", { queues: ["next"] })).jobs[0].after.length, 2);
   await api("PUT", "queues/upgrade", { max_active_per_group: 1 });
   await post("jobs/batch", { jobs: [{ queue, group: "x" }, { queue, group: "x" }] });
   assert.deepEqual((await post("claim", { queues: [queue], limit: 5 })).jobs.map(j => j.group), [null, "x"]);
@@ -56,7 +70,7 @@ try {
   assert.deepEqual(await readFile(file), upgraded);
   server = await start(dir);
   assert.deepEqual((await post("claim", { queues: [queue], limit: 5 })).jobs, []);
-  console.log("ok v0.1.0 upgrade, all seven states, new groups, old binary refusal:", refusal.stderr.trim());
+  console.log("ok upgrade from " + version + ", all seven states, new features, old binary refusal:", refusal.stderr.trim());
 } finally {
   try { await server?.stop(); } finally { await rm(dir, { recursive: true, force: true }); }
 }

@@ -1,0 +1,338 @@
+namespace systole.core
+
+// Jobs that wait for others.
+
+const A0: i64 = 120_000_000
+
+priv fn waits_for(jobs: Vec<i64>, when: When = .Completed) -> NewJob { NewJob { queue: "w", after: .Some(After { jobs: jobs.clone(), when }) } }
+
+/// How a job can end.
+priv fn end_as(id: i64, state: State) -> Changes needs { sql.Db, Zones } fails { sql.Error } {
+    if state is .Cancelled { return run_noting(A0, .Cancel { id })?.1 }
+    let lease = take(A0, "q")?.lease
+    if lease.id != id { fail .Usage }
+    if state is .Completed { return run_noting(A0, .Complete { items: [Completion { lease }] })?.1 }
+    run_noting(A0, .Fail { lease, error: "x", retry: .Never })?.1
+}
+
+priv fn open_links() -> i64 needs { sql.Db } fails { sql.Error } {
+    let open = sql"SELECT count(*) FROM links WHERE open = 1".scalar<i64>()?
+    if sql"SELECT coalesce(sum(open), 0) FROM waiters".scalar<i64>()? != open { fail .Usage }
+    open
+}
+
+test "a job waits until every job it names has completed" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(A0, .Enqueue { jobs: [NewJob { queue: "q" }, NewJob { queue: "q" }] })?
+        let made = run_noting(A0, .Enqueue { jobs: [waits_for([2, 1, 2])] })?
+        assert made.1 == Changes { jobs: [Event { id: 3, queue: "w", state: .Blocked }], ready: [] }
+        assert detail(3)?.after == .Some([Awaited { id: 1, state: .Some(.Ready), waiting: true }, Awaited { id: 2, state: .Some(.Ready), waiting: true }])
+        assert detail(1)?.after is .None
+        assert find_queue("w")? is .Some(q) && q.counts == Counts { blocked: 1 }
+        assert [j.id for j in list_jobs(JobFilter { state: .Some(.Blocked) })?] == [3]
+        assert end_as(1, .Completed)?.ready.is_empty()
+        assert job(3)?.state is .Blocked && take_all(A0, "w", 1)?.is_empty()
+        let changes = end_as(2, .Completed)?
+        assert changes.ready == ["w"] && changes.jobs == [Event { id: 2, queue: "q", state: .Completed }, Event { id: 3, queue: "w", state: .Ready }]
+        let c = take(A0, "w")?
+        assert c.after == .Some([Awaited { id: 1, state: .Some(.Completed) }, Awaited { id: 2, state: .Some(.Completed) }])
+        assert take_all(A0, "q", 1)?.is_empty() && open_links()? == 0
+    }
+}
+
+test "a job that needs the others completed stays blocked after any other end" {
+    for state in [State.Failed, State.Cancelled] {
+        provide { TestDb } {
+            migrate()?
+            let id = put(A0, NewJob { queue: "q" })?
+            let need = put(A0, waits_for([id]))?
+            let any = put(A0, waits_for([id], .Finished))?
+            let _ = end_as(id, state)?
+            assert job(need)?.state is .Blocked && job(any)?.state is .Ready
+            assert take(A0, "w")?.after == .Some([Awaited { id, state: .Some(state) }])
+            // One that comes later finds it the same.
+            assert job(put(A0, waits_for([id]))?)?.state is .Blocked
+            assert job(put(A0, waits_for([id], .Finished))?)?.state is .Ready
+            // Another try can still complete it.
+            let _ = run(A0, .Retry { id })?
+            let _ = end_as(id, .Completed)?
+            assert job(need)?.state is .Ready && open_links()? == 0
+        }
+    }
+}
+
+test "a held job has not ended" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(A0, NewJob { queue: "q", on_lost: .Hold })?
+        let any = put(A0, waits_for([id], .Finished))?
+        let _ = take(A0, "q")?
+        let _ = tick(A0 + 30_000)?
+        assert job(id)?.state is .Held && job(any)?.state is .Blocked
+        let _ = run(A0 + 30_000, .Settle { id, result: .None })?
+        assert job(any)?.state is .Ready
+    }
+}
+
+test "an outcome counts when it happens, whatever a person does to the job later" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(A0, .Enqueue { jobs: [NewJob { queue: "q" }, NewJob { queue: "q", priority: -1 }] })?
+        let _ = put(A0, waits_for([1, 2]))?
+        let _ = end_as(1, .Completed)?
+        let _ = run(A0, .Retry { id: 1 })?
+        assert detail(3)?.after == .Some([Awaited { id: 1, state: .Some(.Completed) }, Awaited { id: 2, state: .Some(.Ready), waiting: true }])
+        // This one came after the retry, so it waits for the second run.
+        let _ = put(A0, waits_for([1]))?
+        let _ = run(A0, .Cancel { id: 1 })?
+        let _ = end_as(2, .Completed)?
+        assert job(3)?.state is .Ready && job(4)?.state is .Blocked
+    }
+}
+
+test "a job that already ended counts at once, and one that isn't there is refused" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(A0, NewJob { queue: "q" })?
+        let _ = end_as(id, .Completed)?
+        assert run_noting(A0, .Enqueue { jobs: [waits_for([id])] })?.1.ready == ["w"]
+        assert detail(2)?.after == .Some([Awaited { id, state: .Some(.Completed) }])
+        assert is_invalid(run(A0, .Enqueue { jobs: [waits_for([id, 3])] })?)
+        assert is_invalid(run(A0, .Enqueue { jobs: [NewJob { queue: "q" }, waits_for([-1])] })?)
+        assert job(2)?.state is .Ready && find_job(3)? is .None && open_links()? == 0
+    }
+}
+
+test "what can't go with after is refused" {
+    provide { TestDb } {
+        migrate()?
+        let ok = NewJob { queue: "q" }
+        let _ = put(A0, ok)?
+        for j in [
+            waits_for([]), waits_for([i.to_i64() + 1 for i in 0..1_001]),
+            NewJob { start: .After { delay_ms: 5 }, ..waits_for([1]) }, NewJob { start: .At { unix_ms: 5 }, ..waits_for([1]) },
+        ] {
+            assert is_invalid(run(A0, .Enqueue { jobs: [ok.clone(), j.clone()] })?)
+            assert is_invalid(run(A0, .EnqueueThen { jobs: [ok.clone()], then: j.clone(), when: .Completed })?)
+        }
+        // The batch says what `then` waits for.
+        assert is_invalid(run(A0, .EnqueueThen { jobs: [ok.clone()], then: waits_for([1]), when: .Completed })?)
+        assert is_invalid(run(A0, .PutSchedule { schedule: NewSchedule { job: waits_for([1]), ..plan("s", .Every { ms: 1_000 }) } })?)
+        assert find_job(2)? is .None && list_schedules()?.is_empty()
+    }
+}
+
+test "a blocked job can be cancelled, and nothing else moves it" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(A0, NewJob { queue: "q" })?
+        let blocked = put(A0, NewJob { unique: .Some(Unique { key: "k" }), ..waits_for([id]) })?
+        assert is_conflict(run(A0, .Run { id: blocked })?) && is_conflict(run(A0, .Retry { id: blocked })?) && is_conflict(run(A0, .Settle { id: blocked, result: .None })?)
+        assert put(A0, NewJob { queue: "w", unique: .Some(Unique { key: "k" }) })? == blocked
+        assert run(A0, .SendSignal { id: blocked, name: "s", payload: "1" })? == Reply.Moved { state: .Blocked }
+        let _ = tick(A0 + 9_000_000_000)?
+        assert job(blocked)?.state is .Blocked
+        assert run(A0, .Cancel { id: blocked })? == Reply.Moved { state: .Cancelled }
+        assert open_links()? == 0
+        let _ = end_as(id, .Completed)?
+        assert job(blocked)?.state is .Cancelled
+    }
+}
+
+test "a job that is tried again waits again for what it never saw end" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(A0, .Enqueue { jobs: [NewJob { queue: "q" }, NewJob { queue: "q", priority: -1 }] })?
+        let _ = put(A0, waits_for([1, 2]))?
+        let _ = run(A0, .Cancel { id: 3 })?
+        let _ = end_as(1, .Completed)?
+        assert run(A0, .Retry { id: 3 })? == Reply.Moved { state: .Blocked }
+        assert open_links()? == 1
+        let _ = end_as(2, .Completed)?
+        assert job(3)?.state is .Ready
+        // It has seen both, so another try starts at once.
+        let _ = finish_one(A0, take(A0, "w")?.lease)?
+        let _ = run(A0, .Retry { id: 1 })?
+        assert run(A0, .Retry { id: 3 })? == Reply.Moved { state: .Ready }
+    }
+}
+
+test "retention fails what waits for a job that never completed, and says which" {
+    let day: i64 = 86_400_000
+    provide { TestDb } {
+        migrate()?
+        let _ = run(A0, .Enqueue { jobs: [NewJob { queue: "q" }, NewJob { queue: "q" }] })?
+        let direct = put(A0, waits_for([1, 2]))?
+        let next = put(A0, waits_for([direct]))?
+        let any = put(A0, waits_for([direct], .Finished))?
+        let _ = end_as(1, .Cancelled)?
+        assert tick(A0 + day - 1)?.jobs.is_empty()
+        let _ = tick(A0 + day)?
+        let d = detail(direct)?
+        assert d.job.state is .Failed && d.job.error == .Some("job 1, which this one waited for, was cancelled and has been deleted")
+        assert d.after == .Some([Awaited { id: 1, state: .Some(.Cancelled) }, Awaited { id: 2, state: .Some(.Ready) }]) && d.attempts.is_empty()
+        assert job(next)?.state is .Blocked && job(any)?.state is .Ready
+        // The one that is still there can be waited for again.
+        assert run(A0 + day, .Retry { id: direct })? == Reply.Moved { state: .Blocked }
+        let _ = run(A0 + day, .Cancel { id: direct })?
+        let _ = tick(A0 + 2 * day)?
+        assert job(next)?.state is .Failed && find_job(direct)? is .None
+        let _ = tick(A0 + 30 * day)?
+        assert sql"SELECT count(*) FROM links WHERE job_id != $any".scalar<i64>()? == 0
+    }
+}
+
+test "a job after a batch waits for all of it, also for jobs that were there before" {
+    provide { TestDb } {
+        migrate()?
+        let keyed = NewJob { queue: "q", unique: .Some(Unique { key: "k" }) }
+        let _ = put(A0, keyed)?
+        let then = NewJob { queue: "w", unique: .Some(Unique { key: "t" }) }
+        let .EnqueuedThen { jobs, then: last } = run(A0, .EnqueueThen { jobs: [keyed.clone(), NewJob { queue: "q" }], then: then.clone(), when: .Finished })? else { fail sql.Error.Usage }
+        assert [e.id for e in jobs] == [1, 2] && last == Enqueued { id: 3, duplicate: false }
+        assert detail(3)?.after is .Some(list) && list.len() == 2
+        // Its key is taken, so this batch gets nothing after it.
+        let .EnqueuedThen { then: again, .. } = run(A0, .EnqueueThen { jobs: [NewJob { queue: "q" }], then: NewJob { replace: true, ..then.clone() }, when: .Finished })? else { fail sql.Error.Usage }
+        assert again == Enqueued { id: 3, duplicate: true, replaced: false } && open_links()? == 2
+        let _ = end_as(1, .Cancelled)?
+        let _ = end_as(2, .Failed)?
+        assert job(3)?.state is .Ready
+    }
+}
+
+test "a batch can't have a job after one that is gone" {
+    provide { TestDb } {
+        migrate()?
+        let keyed = NewJob { queue: "q", unique: .Some(Unique { key: "k", for_ms: .Some(900_000_000) }) }
+        let _ = put(A0, keyed)?
+        let _ = end_as(1, .Completed)?
+        let _ = tick(A0 + 86_400_000)?
+        assert is_conflict(run(A0 + 86_400_000, .EnqueueThen { jobs: [NewJob { queue: "q" }, keyed.clone()], then: NewJob { queue: "w" }, when: .Completed })?)
+        assert find_job(2)? is .None
+    }
+}
+
+test "at most 1,000 jobs wait for the same one" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(A0, .Enqueue { jobs: [NewJob { queue: "q" }, NewJob { queue: "q", priority: -1 }] })?
+        let _ = run(A0, .Enqueue { jobs: [waits_for([1]) for _i in 0..999] })?
+        assert is_conflict(run(A0, .Enqueue { jobs: [waits_for([1]), waits_for([1])] })?)
+        assert open_links()? == 999
+        let last = put(A0, waits_for([1]))?
+        assert is_conflict(run(A0, .Enqueue { jobs: [waits_for([1, 2])] })?)
+        let _ = run(A0, .Cancel { id: last })?
+        let _ = put(A0, waits_for([1]))?
+        assert is_conflict(run(A0, .Retry { id: last })?)
+        assert job(last)?.state is .Cancelled && open_links()? == 1_000
+        // In one request together, repeats aside.
+        let ids = [i.to_i64() + 3 for i in 0..500]
+        assert is_invalid(run(A0, .Enqueue { jobs: [waits_for(ids) for _i in 0..21] })?)
+        assert run(A0, .Enqueue { jobs: [waits_for(ids) for _i in 0..20] })? is .Enqueued(_)
+        // A job after a batch counts too, when the batch finds a full one by its key.
+        let keyed = NewJob { queue: "q", unique: .Some(Unique { key: "k" }) }
+        let full = put(A0, keyed)?
+        let _ = run(A0, .Enqueue { jobs: [waits_for([full]) for _i in 0..1_000] })?
+        assert is_conflict(run(A0, .EnqueueThen { jobs: [keyed.clone()], then: NewJob { queue: "w" }, when: .Completed })?)
+    }
+}
+
+test "a thousand wake-ups are spread over transactions, and a crash between them loses none" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(A0, NewJob { queue: "q" })?
+        let _ = run(A0, .Enqueue { jobs: [waits_for([id]) for _i in 0..1_000] })?
+        let lease = take(A0, "q")?.lease
+        let g = Group.new(A0)
+        let _ = g.apply(.Complete { items: [Completion { lease }] })?
+        assert g.is_behind()
+        assert Group.finish(move g)?.jobs.len() == 513
+        // A tick with more to tell asks for the next one at once.
+        let full = Group.new(A0)
+        full.links_left = 0
+        assert full.tick(.{})?
+        let _ = Group.finish(move full)?
+        assert find_queue("w")? is .Some(q) && q.counts == Counts { ready: 512, blocked: 488 }
+        // Nothing but the file remembers the rest. The job may even be deleted, or run again and
+        // get new ones that wait.
+        let _ = run(A0, .Retry { id })?
+        let later = put(A0, waits_for([id]))?
+        let next = Group.new(A0 + 1)
+        let _ = next.tick(.{})?
+        assert !next.is_behind()
+        assert Group.finish(move next)?.jobs.len() == 488
+        assert find_queue("w")? is .Some(q) && q.counts == Counts { ready: 1_000, blocked: 1 }
+        assert job(later)?.state is .Blocked && open_links()? == 1
+        assert sql"SELECT count(*) FROM endings".scalar<i64>()? == 0
+    }
+}
+
+test "an ending from before a retry doesn't count for a job that waits again" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(A0, NewJob { queue: "q" })?
+        let again = put(A0, waits_for([id]))?
+        let _ = run(A0, .Cancel { id: again })?
+        let _ = run(A0, .Enqueue { jobs: [waits_for([id]) for _i in 0..1_000] })?
+        // 488 are still to be told when both are retried.
+        let _ = end_as(id, .Completed)?
+        assert open_links()? == 488
+        let _ = run(A0, .Retry { id })?
+        assert run(A0, .Retry { id: again })? == Reply.Moved { state: .Blocked }
+        let _ = tick(A0 + 1)?
+        assert job(again)?.state is .Blocked && open_links()? == 1
+        assert detail(again)?.after == .Some([Awaited { id, state: .Some(.Ready), waiting: true }])
+        let _ = end_as(id, .Completed)?
+        assert job(again)?.state is .Ready
+    }
+}
+
+test "endings are told in the order they happened" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(A0, NewJob { queue: "q" })?
+        let _ = run(A0, .Enqueue { jobs: [waits_for([id], .Finished) for _i in 0..1_000] })?
+        let _ = end_as(id, .Cancelled)?
+        let _ = run(A0, .Retry { id })?
+        let _ = end_as(id, .Completed)?
+        assert open_links()? == 0
+        assert sql"SELECT count(*) FROM links WHERE state = 5".scalar<i64>()? == 1_000
+    }
+}
+
+test "what a job waited for counts towards the size of a claim" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(A0, .Enqueue { jobs: [NewJob { queue: "q" } for _i in 0..1_000] })?
+        let _ = run(A0, .Complete { items: [Completion { lease: c.lease } for c in take_all(A0, "q", 1_000)?] })?
+        let ids = [i.to_i64() + 1 for i in 0..1_000]
+        for _i in 0..3 { let _ = run(A0, .Enqueue { jobs: [waits_for(ids) for _k in 0..10] })? }
+        for _i in 0..15 { let _ = put(A0, NewJob { queue: "w", payload: text_of(MAX_TEXT_BYTES), priority: 1 })? }
+        let got = take_all(A0, "w", 1_000)?
+        // 16 MiB less fifteen payloads leaves room for sixteen lists of 64,000 bytes.
+        assert got.len() == 31 && got[30].after is .Some(list) && list.len() == 1_000
+    }
+}
+
+test "a new queue or schedule can't have a backslash in its name, but an old one works on" {
+    provide { TestDb } {
+        migrate()?
+        let bad = NewJob { queue: "a\\b" }
+        assert turns_down(A0, .Enqueue { jobs: [NewJob { queue: "q" }, bad.clone()] })?
+        assert turns_down(A0, .EnqueueThen { jobs: [NewJob { queue: "q" }], then: bad.clone(), when: .Completed })?
+        assert turns_down(A0, .PatchQueue { name: "a\\b", patch: QueuePatch { paused: .Set(true) } })?
+        assert turns_down(A0, .PutSchedule { schedule: plan("a\\b", .Every { ms: 1_000 }) })?
+        assert turns_down(A0, .PutSchedule { schedule: NewSchedule { job: bad.clone(), ..plan("s", .Every { ms: 1_000 }) } })?
+        // What an older version made.
+        let _ = put(A0, NewJob { queue: "x" })?
+        let _ = run(A0, .PutSchedule { schedule: NewSchedule { job: NewJob { queue: "x" }, ..plan("x", .Every { ms: 1_000 }) } })?
+        sql.exec_script("UPDATE queues SET name = 'a\\b'; UPDATE jobs SET queue = 'a\\b'; UPDATE schedules SET name = 'a\\b', queue = 'a\\b'")?
+        assert put(A0, bad)? == 2 && take_all(A0, "a\\b", 9)?.len() == 2
+        assert patch(A0, "a\\b", QueuePatch { paused: .Set(false) })?.is_empty()
+        assert run(A0, .PutSchedule { schedule: NewSchedule { job: bad.clone(), ..plan("a\\b", .Every { ms: 2_000 }) } })? is .Done
+        assert run(A0, .RunSchedule { name: "a\\b" })? is .Enqueued(_)
+        // Names of jobs and groups never go in a path.
+        assert put(A0, NewJob { queue: "q", name: "a\\b", group: .Some("a\\b") })? > 0
+    }
+}

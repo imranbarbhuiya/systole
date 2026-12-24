@@ -80,8 +80,54 @@ try {
   assert.equal(await page.locator("tr.job").count(), 1);
   await api("POST", "jobs/batch", { jobs: Array(65).fill({ queue, delay_ms: 60000 }) });
   await page.getByRole("button", { name: /Show .* newer jobs/ }).waitFor();
+
+  // A delayed job runs now, a blocked one says what it waits for, a held one is settled.
+  await page.goto(s.url + "/#/jobs/" + delayed.id);
+  await click('[data-k="run"]', "jobs/" + delayed.id + "/run");
+  assert.equal((await api("GET", "jobs/" + delayed.id)).state, "ready");
+  await page.locator('[data-k="run"]').waitFor({ state: "detached" });
+
+  const [first, second] = (await api("POST", "jobs/batch", { jobs: [{ queue: "pay", on_lost: "hold" }, { queue: "later", delay_ms: 60000 }] })).jobs;
+  const last = await api("POST", "jobs", { queue: "pay", after: { jobs: [first.id, second.id] } });
+  const { jobs: [paid] } = await api("POST", "claim", { queues: ["pay"] });
+  assert.equal(paid.id, first.id);
+  await api("POST", `jobs/${first.id}/fail`, { lease: paid.lease, error: "no answer", hold: true });
+  await page.goto(s.url + "/#/jobs/" + last.id);
+  await page.getByRole("heading", { name: "Waiting for 2 jobs of 2", exact: true }).waitFor();
+  await page.locator(`[data-k="a:${second.id}"]`).waitFor();
+  await page.locator(`[data-k="a:${first.id}"]`).click();
+  await page.getByText("Was its work done?", { exact: true }).waitFor();
+  await page.getByText("no answer", { exact: true }).first().waitFor();
+  await page.locator('[data-k="settle"]').click();
+  await page.getByLabel("Result, as JSON", { exact: false }).fill('{"receipt":7}');
+  await click("dialog button[type=submit]", `jobs/${first.id}/settle`);
+  const settled = await api("GET", "jobs/" + first.id);
+  assert.equal(settled.state, "completed");
+  assert.deepEqual(settled.result, { receipt: 7 });
+  await page.getByText("Was its work done?", { exact: true }).waitFor({ state: "detached" });
+  await page.goto(s.url + "/#/jobs/" + last.id);
+  await page.getByRole("heading", { name: "Waiting for 1 job of 2", exact: true }).waitFor();
+  await page.locator('[data-k="cancel"]').click();
+  await click("dialog button[type=submit]", `jobs/${last.id}/cancel`);
+  assert.equal((await api("GET", "jobs/" + last.id)).state, "cancelled");
+
+  // A failed job it needs is named, and a held job can be retried from the list too.
+  const broken = await api("POST", "jobs", { queue: "pay", on_lost: "hold" });
+  const needs = await api("POST", "jobs", { queue: "pay", after: { jobs: [broken.id] } });
+  const again = (await api("POST", "claim", { queues: ["pay"] })).jobs[0];
+  await api("POST", `jobs/${broken.id}/fail`, { lease: again.lease, error: "bad card", retry: false });
+  await page.goto(s.url + "/#/jobs/" + needs.id);
+  await page.getByText(`Job ${broken.id} failed. Retry it to let this job run.`, { exact: true }).waitFor();
+  // One that only needs them to end isn't told to retry what already ended.
+  const other = await api("POST", "jobs", { queue: "other" });
+  const any = await api("POST", "jobs", { queue: "pay", after: { jobs: [broken.id, other.id], when: "finished" } });
+  await page.goto(s.url + "/#/jobs/" + any.id);
+  await page.getByRole("heading", { name: "Waiting for 1 job of 2", exact: true }).waitFor();
+  assert.equal(await page.getByText("Retry it to let this job run").count(), 0);
+  await page.goto(s.url + "/#/queues");
+  await page.getByRole("columnheader", { name: "blocked", exact: true }).waitFor();
   assert.deepEqual(errors, []);
-  console.log("ok authenticated Chromium, live updates, pause, resume, retry, signal, scheduled filter, console and CSP");
+  console.log("ok authenticated Chromium, live updates, pause, resume, retry, signal, scheduled filter, run now, settle, blocked jobs, console and CSP");
 } finally {
   try { await browser?.close(); } finally {
     try { await s?.stop(); } finally { await rm(dir, { recursive: true, force: true }); }

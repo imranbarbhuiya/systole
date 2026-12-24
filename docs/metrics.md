@@ -17,17 +17,18 @@ Counters and histograms live in memory. They start at zero when the server start
 
 | Metric | Type | Counts |
 |---|---|---|
-| `systole_jobs{state}` | gauge | Jobs now, by state. `ready` includes jobs scheduled for later and jobs that a full group holds back |
+| `systole_jobs{state}` | gauge | Jobs now, by state. `ready` includes jobs scheduled for later and jobs that a full group holds back. `held` jobs need a person, `blocked` ones wait for other jobs |
 | `systole_oldest_ready_job_age_seconds` | gauge | How long the oldest job that could run has waited, 0 if there is none. Pauses and limits don't stop the clock, so a job held back by a full group counts too |
 | `systole_jobs_added_total` | counter | Jobs added, by requests and schedules. Not duplicates |
 | `systole_attempts_started_total` | counter | Claims, including those that resume a workflow after a wait |
 | `systole_jobs_completed_total` | counter | Jobs completed |
-| `systole_attempts_failed_total` | counter | Failed attempts, including expired leases |
+| `systole_attempts_failed_total` | counter | Failed attempts, including expired leases. Not held ones |
+| `systole_attempts_held_total` | counter | Attempts that ended without anyone knowing whether they did their work, so the job is held |
 | `systole_jobs_failed_total` | counter | Jobs that failed for good |
 | `systole_jobs_cancelled_total` | counter | Jobs cancelled |
 | `systole_leases_expired_total` | counter | Leases that ran out before the worker answered |
 | `systole_job_wait_seconds` | histogram | From when a job could run until its claim. After a retry or a wait, it counts from when the job was ready again |
-| `systole_job_run_seconds` | histogram | From a claim until the job completed, failed or began to wait. Not for cancelled jobs |
+| `systole_job_run_seconds` | histogram | From a claim until the job completed, failed or began to wait. Not for cancelled or held jobs |
 
 The time buckets end at 1, 5, 25, 100 and 500 ms, 1, 5 and 30 s, 2 and 10 min, 1 and 6 h. If the clock goes back, a time counts as 0.
 
@@ -87,6 +88,11 @@ groups:
         for: 10m
         annotations:
           summary: "{{ $value | humanizePercentage }} of attempts in {{ $labels.queue }} fail"
+
+      - alert: SystoleJobsHeld
+        expr: systole_jobs{state="held"} > 0
+        annotations:
+          summary: "{{ $value }} jobs in {{ $labels.queue }} are held. Check whether their work was done, then settle, retry or cancel them"
 
       - alert: SystoleDatabaseGrowing
         expr: |

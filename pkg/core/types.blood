@@ -1,7 +1,7 @@
 /// The types that the storage core and the server share. `docs/design.md` says what they mean.
 namespace systole.core
 
-/// Stored as its index, so the order is part of the file format.
+/// The numbers in the file are in `schema.blood`.
 @derive(Copy, Eq, Show)
 pub enum State {
     Ready,
@@ -12,6 +12,33 @@ pub enum State {
     Cancelled,
     /// Ready, but not before its `run_at`.
     Scheduled,
+    /// Nobody knows whether its last attempt did the work. A person or that worker settles it.
+    Held,
+    /// Not ready before the jobs in its `after` have ended.
+    Blocked,
+}
+
+/// What becomes of a job whose lease runs out.
+@derive(Copy, Eq, Show)
+pub enum OnLost {
+    Retry,
+    Hold,
+}
+
+/// Which endings of the other jobs a job waits for.
+@derive(Copy, Eq, Show)
+pub enum When {
+    /// Each must complete.
+    Completed,
+    /// Each must complete, fail for good or be cancelled.
+    Finished,
+}
+
+@derive(Eq, Show)
+pub struct After {
+    /// Ids of existing jobs. A repeat counts once.
+    pub jobs: Vec<i64>,
+    pub when: When = .Completed,
 }
 
 @derive(Copy, Eq, Show)
@@ -54,6 +81,10 @@ pub struct NewJob {
     pub max_attempts: i64 = 5,
     pub backoff: Backoff = .{},
     pub unique: Option<Unique> = .None,
+    /// Rewrite the job that holds the unique key, if it still waits for its first claim.
+    pub replace: bool = false,
+    pub on_lost: OnLost = .Retry,
+    pub after: Option<After> = .None,
 }
 
 /// Proof that a worker holds the current claim. Its text form is `"<id>.<claim_no>"`.
@@ -78,6 +109,7 @@ pub struct Job {
     pub lease_until: i64,
     pub worker: str,
     pub backoff: Backoff,
+    pub on_lost: OnLost = .Retry,
     pub unique_key: Option<str>,
     pub schedule: Option<str>,
     pub created_at: i64,
@@ -100,8 +132,21 @@ pub struct Claimed {
     pub attempt: i64,
     pub max_attempts: i64,
     pub lease_until: i64,
+    pub on_lost: OnLost = .Retry,
     pub steps: Vec<StepResult>,
     pub signals: Vec<Signal>,
+    /// `.None` for a job that never waited for others.
+    pub after: Option<Vec<Awaited>> = .None,
+}
+
+/// A job that another one waits or waited for.
+@derive(Copy, Eq, Show)
+pub struct Awaited {
+    pub id: i64,
+    /// How it ended, once that counts. Until then its state now, or `.None` if it was deleted.
+    pub state: Option<State>,
+    /// Whether it still holds the other job up.
+    pub waiting: bool = false,
 }
 
 @derive(sql.Row, Eq, Show)
@@ -131,6 +176,7 @@ pub struct JobDetail {
     pub attempts: Vec<Attempt>,
     pub steps: Vec<StepResult>,
     pub signals: Vec<Signal>,
+    pub after: Option<Vec<Awaited>> = .None,
 }
 
 @derive(Copy, Eq, Show)
@@ -144,6 +190,8 @@ pub struct Counts {
     pub completed: i64 = 0,
     pub failed: i64 = 0,
     pub cancelled: i64 = 0,
+    pub held: i64 = 0,
+    pub blocked: i64 = 0,
 }
 
 /// At most `limit` claims per `per_ms`.
@@ -217,6 +265,8 @@ pub struct Schedule {
 /// One requested write. The writer applies many of them in one transaction.
 pub enum Op {
     Enqueue { jobs: Vec<NewJob> },
+    /// `then` waits for every one of `jobs`.
+    EnqueueThen { jobs: Vec<NewJob>, then: NewJob, when: When },
     Claim { queues: Vec<str>, limit: i64, worker: str, lease_ms: i64 },
     Complete { items: Vec<Completion> },
     Fail { lease: Lease, error: str, retry: Retry },
@@ -226,7 +276,13 @@ pub enum Op {
     Wait { lease: Lease, signal: Option<str>, timeout_ms: i64 },
     SendSignal { id: i64, name: str, payload: str },
     Cancel { id: i64 },
+    CancelKey { queue: str, key: str },
     Retry { id: i64 },
+    /// Makes a scheduled job ready now.
+    Run { id: i64 },
+    RunKey { queue: str, key: str },
+    /// Marks a held job completed.
+    Settle { id: i64, result: Option<str> },
     PatchQueue { name: str, patch: QueuePatch },
     PutSchedule { schedule: NewSchedule },
     DeleteSchedule { name: str },
@@ -248,6 +304,8 @@ pub enum Retry {
     After { delay_ms: i64 },
     /// Fail now, whatever attempts are left.
     Never,
+    /// Hold the job, because the work may have been done.
+    Hold,
 }
 
 /// Why an op was turned down. It changed nothing.
@@ -263,6 +321,8 @@ pub enum Refusal {
 pub struct Enqueued {
     pub id: i64,
     pub duplicate: bool,
+    /// The job with the same unique key was rewritten.
+    pub replaced: bool = false,
 }
 
 /// The answer to an op, true only once its transaction has committed.
@@ -270,6 +330,7 @@ pub struct Enqueued {
 pub enum Reply {
     Refused { why: Refusal },
     Enqueued { jobs: Vec<Enqueued> },
+    EnqueuedThen { jobs: Vec<Enqueued>, then: Enqueued },
     Claimed { jobs: Vec<Claimed> },
     /// One entry per item, in order. `.None` is success.
     Completed { refusals: Vec<Option<Refusal>> },

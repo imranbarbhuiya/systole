@@ -68,7 +68,7 @@ priv fn move_group(mut lane: Lane, group: str, id: i64, from: Option<i64>, to: i
     if old == .Some(next) { return }
     if old is .Some(h) { let _ = sql"DELETE FROM group_heads WHERE id = ${h.id}".exec()? }
     if next.rank >= 0 || next.active > 0 {
-        let _ = sql"INSERT INTO group_heads(id, queue, group_name, active, rank) VALUES(${next.id}, $q, $group, ${next.active}, ${next.rank})".exec()?
+        let _ = sql"INSERT INTO group_heads(id, queue, group_name, active, ready, rank) VALUES(${next.id}, $q, $group, ${next.active}, ${next.rank >= 0}, ${next.rank})".exec()?
     }
 }
 
@@ -83,14 +83,14 @@ priv fn group_candidate(l: Lane) -> Option<Candidate> needs { sql.Db } fails { s
     let best: Option<Candidate> = .None
     let level: i64 = 0
     while level < l.max_active_per_group {
-        let first = sql"SELECT id, rank FROM group_heads WHERE queue = $q AND active = $level AND rank >= 0 ORDER BY rank LIMIT 1".query_opt<Candidate>()?
+        let first = sql"SELECT id, rank FROM group_heads WHERE queue = $q AND ready = 1 AND active = $level ORDER BY rank LIMIT 1".query_opt<Candidate>()?
         if first is .Some(c) {
             if best is .Some(b) {
                 if precedes(c, b) { best = .Some(c) }
             } else { best = .Some(c) }
         }
         if level + 1 >= l.max_active_per_group || level >= l.counts[1] { break }
-        let more = sql"SELECT active FROM group_heads WHERE queue = $q AND active > $level ORDER BY active LIMIT 1".scalar_opt<i64>()?
+        let more = sql"SELECT active FROM group_heads WHERE queue = $q AND ready = 1 AND active > $level ORDER BY active LIMIT 1".scalar_opt<i64>()?
         let .Some(n) = more else { break }
         sane(n > level)?
         level = n
@@ -99,7 +99,11 @@ priv fn group_candidate(l: Lane) -> Option<Candidate> needs { sql.Db } fails { s
 }
 
 priv fn claimable(l: Lane) -> bool needs { sql.Db } fails { sql.Error } {
-    l.counts[0] > 0 || (l.counts[7] > 0 && (l.max_active_per_group == 0 || group_candidate(l)?.is_some()))
+    if l.counts[0] > 0 || l.max_active_per_group == 0 { return true }
+    // A cap change needs only an existence check, regardless of the number
+    // of active counts. The least occupied group wins this comparison.
+    let least = sql"SELECT active FROM group_heads WHERE queue = ${l.name} AND ready = 1 ORDER BY active LIMIT 1".scalar_opt<i64>()?
+    least is .Some(n) && n < l.max_active_per_group
 }
 
 priv fn next_candidate(l: Lane) -> Option<Candidate> needs { sql.Db } fails { sql.Error } {

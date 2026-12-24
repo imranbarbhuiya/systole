@@ -101,10 +101,10 @@ priv const V2: str = """
     CREATE INDEX group_list ON group_jobs(queue, group_name, list_id);
     CREATE TABLE group_heads(
       id INTEGER PRIMARY KEY, queue TEXT NOT NULL, group_name TEXT NOT NULL,
-      active INTEGER NOT NULL, rank INTEGER NOT NULL
+      active INTEGER NOT NULL, ready INTEGER NOT NULL, rank INTEGER NOT NULL
     );
     CREATE UNIQUE INDEX group_key ON group_heads(queue, group_name);
-    CREATE INDEX group_ready ON group_heads(queue, active, rank)
+    CREATE INDEX group_ready ON group_heads(queue, ready, active, rank)
     """
 
 priv const LATEST: i64 = 2

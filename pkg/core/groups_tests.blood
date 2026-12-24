@@ -87,3 +87,37 @@ test "group constraints are checked before the first write" {
         assert put(Q0, customer("é".repeat(100)))? == 1
     }
 }
+
+test "claims jump across empty active counts and compare heads by id after a priority change" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(Q0, .Enqueue { jobs: [customer("A") for _i in 0..20] })?
+        assert take_all(Q0, "q", 20)?.len() == 20
+        let _ = run(Q0, .Enqueue { jobs: [customer("A"), customer("B"), customer("C", 3)] })?
+        let _ = patch(Q0, "q", cap(1_000_000))?
+        assert [j.lease.id for j in take_all(Q0, "q", 3)?] == [23, 21, 22]
+        let _ = patch(Q0, "q", cap(1))?
+        let _ = put(Q0, customer("A"))?
+        assert patch(Q0, "q", cap(21))?.is_empty()
+        assert patch(Q0, "q", cap(22))? == ["q"]
+        assert take(Q0, "q")?.lease.id == 24
+    }
+}
+
+test "a delayed group head goes back to scheduled on clock rollback and retention removes membership" {
+    provide { TestDb } {
+        migrate()?
+        let _ = patch(Q0, "q", cap(1))?
+        let _ = put(Q0, NewJob { start: .After(10), ..customer("A", 5) })?
+        let _ = put(Q0, customer("A"))?
+        assert tick(Q0 + 10)?.ready == ["q"]
+        assert take(Q0 + 9, "q")?.lease.id == 2
+        assert job(1)?.state == State.Scheduled
+        assert tick(Q0 + 10)?.ready.is_empty()
+        assert run_noting(Q0 + 10, .Cancel { id: 2 })?.1.ready == ["q"]
+        let _ = finish_one(Q0 + 10, take(Q0 + 10, "q")?.lease)?
+        let _ = tick(Q0 + 86_400_010)?
+        assert sql"SELECT count(*) FROM group_jobs".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM group_heads".scalar<i64>()? == 0
+    }
+}

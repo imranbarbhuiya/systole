@@ -136,8 +136,8 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
    * could finish before the retry.
    */
   async enqueue(job: NewJob<Jobs>): Promise<Enqueued> {
-    const body = encode(await this.#jobBody(job));
-    return (job.uniqueKey === undefined ? this.#enqueuer : this.#uniqueEnqueuer).add(body);
+    const body = await this.#jobBody(job);
+    return (body.unique_key === undefined ? this.#enqueuer : this.#uniqueEnqueuer).add(encode(body));
   }
 
   /**
@@ -152,7 +152,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
       method: "POST",
       path: "/v1/jobs/batch",
       body: encode({ jobs: bodies }),
-      repeatable: jobs.every((job) => job.uniqueKey !== undefined),
+      repeatable: bodies.every((body) => body.unique_key !== undefined),
     });
     return new Fields(answer).list("jobs", readEnqueued);
   }
@@ -245,7 +245,8 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
   }
 
   /** `undefined` fields disappear when this becomes JSON, so the server's defaults apply. */
-  async #jobBody(job: JobOptions & { name?: string | undefined; payload?: unknown }): Promise<object> {
+  async #jobBody(options: JobOptions & { name?: string | undefined; payload?: unknown }): Promise<{ unique_key: string | undefined; [field: string]: unknown }> {
+    const job = { ...options }; // The caller may reuse the object for the next job while this one is checked.
     const definition = job.name !== undefined && this.definitions && Object.hasOwn(this.definitions, job.name) ? this.definitions[job.name] : undefined;
     if (this.definitions && definition === undefined) throw new TypeError(`"${job.name}" is not one of the defined jobs`);
     // Check what the worker will receive, after JSON. Send the input, since the worker's validator

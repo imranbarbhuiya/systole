@@ -41,7 +41,7 @@ try {
   await server.stop();
   server = await start(dir);
   assert.deepEqual(await details(), before.map(job => ({ ...job, group: null })));
-  assert.deepEqual(await get("queues/upgrade"), { ...settings, max_active_per_group: 0 });
+  assert.deepEqual(await get("queues/upgrade"), { ...settings, max_active_per_group: 0, oldest_ready_at: Math.max(before[5].created_at, before[5].run_at) });
   assert.deepEqual(await get("schedules"), schedules);
   await act(4, "complete", { result: "still leased" });
   await api("PUT", "queues/upgrade", { max_active_per_group: 1 });

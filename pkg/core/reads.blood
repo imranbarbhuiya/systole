@@ -96,6 +96,11 @@ priv fn signals_of(id: i64) -> sql.Query { sql"SELECT name, payload FROM signals
 
 /// Everything about one job, as it was at one moment, if the caller can reach it. Call it outside a transaction.
 pub fn find_job(id: i64, scope: Scope = .All) -> Option<JobDetail> needs { sql.Db } fails { sql.Error } {
+    if scope is .Only { .. } {
+        // First of all, or the time it takes would tell how large another queue's job is.
+        let queue = sql"SELECT queue FROM jobs WHERE id = $id".scalar_opt<str>()?
+        if !(queue is .Some(q) && scope.covers(q)) { return .None }
+    }
     // `sql.tx` would take the writer's connection. A batch of queries stays on one reader, where a
     // transaction holds nobody up.
     let b = sql.batch()
@@ -163,18 +168,114 @@ pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Err
         let .Some(queue) = filter.queue else { fail .Usage }
         return list_group(queue, group, filter, states, limit)?
     }
+    if (filter.queue is .Some(_) && filter.name is .None) || (filter.queue is .None && filter.scope is .Only { .. }) {
+        return list_some(filter, states, limit)?
+    }
     let picked = if states.is_empty() { sql.frag("") } else { sql.in_list(sql.frag("state"), states.view_of()) }
     let only = sql.where_all([
         sql.opt(filter.queue, { q => sql.eq(sql.frag("queue"), q) }),
         picked,
         sql.opt(filter.name, { n => sql.eq(sql.frag("name"), n) }),
         sql.opt(filter.before, { id => sql.lt(sql.frag("id"), id) }),
-        if filter.queue is .None { within_scope(filter.scope) } else { sql.frag("") },
     ])
     let rows = sql"SELECT ${sql.frag(JOB)}, NULL AS error, substr(CAST(error AS BLOB), 1, ${LIST_ERROR_CHARS * 4}) AS error_head, NULL AS result, '' AS payload FROM jobs $only ORDER BY id DESC LIMIT $limit".query_as<JobRow>()?
     let jobs: Vec<Job> = Vec.with_capacity(rows.len())
     for r in move rows { jobs.push(job_of(move r)?) }
     jobs
+}
+
+/// How many of the newest ids a list of some queues looks through before it asks each queue.
+priv const LIST_WINDOW: i64 = 2_048
+priv const MAX_LIST_WINDOW: i64 = 65_536
+/// With more queues than this, asking each one costs more than walking past the others' jobs.
+priv const MAX_LIST_QUEUES: u64 = 50
+
+@derive(sql.Row)
+priv struct PlaceRow { priv id: i64, priv queue: str }
+
+/// The jobs of one queue, or of all that the caller can reach. Looks through the newest ids first,
+/// which often fills the page. After that a few queues are asked one by one through `jobs_ready`, so
+/// that other queues' jobs cost nothing. No index has the name, so a filter by it walks on.
+priv fn list_some(f: JobFilter, states: Vec<i64>, limit: i64) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
+    let jobs: Vec<Job> = []
+    let newest = sql"SELECT id FROM jobs ORDER BY id DESC LIMIT 1".scalar_opt<i64>()? ?? return jobs
+    let before = std.num.min(f.before ?? std.i64.MAX, std.i64.saturating_add(newest, 1))
+    let span = LIST_WINDOW
+    while before > 1 && jobs.len().to_i64() < limit {
+        let from = std.num.max(before - span, 1)
+        let only = sql.where_all([
+            sql"id >= $from", sql"id < $before",
+            // The plus keeps the planner on the ids.
+            if states.is_empty() { sql.frag("") } else { sql.in_list(sql.frag("+state"), states.view_of()) },
+            sql.opt(f.name, { n => sql.eq(sql.frag("name"), n) }),
+        ])
+        let near = sql"SELECT id, queue FROM jobs $only ORDER BY id DESC".query_as<PlaceRow>()?
+        let left = (limit - jobs.len().to_i64()).to_u64()
+        let found: Vec<i64> = []
+        for r in near {
+            if found.len() == left { break }
+            if match f.queue { .Some(q) => q == r.queue, .None => f.scope.covers(r.queue) } { found.push(r.id) }
+        }
+        push_jobs(mut jobs, found, f, states)?
+        // A job may have changed or gone since, so a full page can come up short and goes on.
+        before = if found.len() == left { found[found.len() - 1] } else { from }
+        if span == LIST_WINDOW && f.name is .None {
+            let queues: Vec<str> = match f.queue {
+                .Some(q) => [q.clone()],
+                .None => [q.name.clone() for q in sql"SELECT name FROM queues".query_as<NameRow>()? if f.scope.covers(q.name)],
+            }
+            if queues.len() <= MAX_LIST_QUEUES { return list_queues_of(move jobs, queues, f, states, before, limit)? }
+        }
+        span = std.num.min(span * 4, MAX_LIST_WINDOW)
+    }
+    jobs
+}
+
+/// Adds these jobs' rows, if they still match.
+priv fn push_jobs(mut jobs: Vec<Job>, found: Vec<i64>, f: JobFilter, states: Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    for id in found {
+        let only = sql.where_all([
+            sql"id = $id",
+            if states.is_empty() { sql.frag("") } else { sql.in_list(sql.frag("+state"), states.view_of()) },
+            sql.opt(f.name, { n => sql.eq(sql.frag("name"), n) }),
+        ])
+        let row = sql"SELECT ${sql.frag(JOB)}, NULL AS error, substr(CAST(error AS BLOB), 1, ${LIST_ERROR_CHARS * 4}) AS error_head, NULL AS result, '' AS payload FROM jobs $only".query_opt<JobRow>()?
+        if move row is .Some(r) { jobs.push(job_of(move r)?) }
+    }
+}
+
+/// Goes on below `before`, with the newest ids of each queue and state.
+priv fn list_queues_of(move jobs: Vec<Job>, queues: Vec<str>, f: JobFilter, states: Vec<i64>, before: i64, limit: i64)
+    -> Vec<Job> needs { sql.Db } fails { sql.Error }
+{
+    let below = before
+    let all: Vec<i64> = if states.is_empty() { [READY, ACTIVE, WAITING, COMPLETED, FAILED, CANCELLED, SCHEDULED, GROUPED, HELD, BLOCKED] } else { states.clone() }
+    while jobs.len().to_i64() < limit {
+        let left = limit - jobs.len().to_i64()
+        let found: Vec<i64> = []
+        for queue in queues {
+            for state in all {
+                // Those that wait for their turn are ranked by it, all others by their id.
+                let ranked = state == READY || state == GROUPED || state == SCHEDULED || state == BLOCKED
+                let ids = if ranked {
+                    sql"SELECT id FROM jobs INDEXED BY jobs_ready WHERE queue = $queue AND state = $state AND id < $below ORDER BY id DESC LIMIT $left".query_as<IdRow>()?
+                } else {
+                    sql"SELECT id FROM jobs INDEXED BY jobs_ready WHERE queue = $queue AND state = $state AND rank < $below ORDER BY rank DESC LIMIT $left".query_as<IdRow>()?
+                }
+                for r in ids { found.push(r.id) }
+            }
+        }
+        found.sort()
+        found.reverse()
+        // One that changed its state meanwhile can be there twice.
+        found.dedup()
+        found.truncate(left.to_u64())
+        if found.is_empty() { break }
+        push_jobs(mut jobs, found, f, states)?
+        if found.len().to_i64() < left { break }
+        below = found[found.len() - 1]
+    }
+    move jobs
 }
 
 /// The job that holds a unique key, if the other filters match it too.

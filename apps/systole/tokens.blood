@@ -41,6 +41,12 @@ priv const TOKEN_PREFIX: str = "systole_"
 
 priv fn main_caller() -> Who { Who { by: .Main, scope: .All } }
 
+/// Whether a request can carry it, and back unchanged. A line break at its end is easy to miss.
+priv fn printable(token: str) -> bool {
+    for c in token.chars() { if c <= 32 || c == 127 { return false } }
+    true
+}
+
 priv fn token_hash(secret: str) -> str { std.enc.hex_str(std.crypto.sha256(secret)) }
 
 priv fn new_secret() -> str needs { std.sys.Random } fails { std.os.Errno } {

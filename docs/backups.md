@@ -15,6 +15,8 @@ docker exec systole /systole backup /data/copy.db --force
 docker cp systole:/data/copy.db .
 ```
 
+`/data/copy.db` stays in the volume until the next one replaces it, so the volume needs room for it as well.
+
 **A backup holds everything:** payloads, results and webhook secrets, as plain text. Encrypt it before it leaves your machines.
 
 ## Every night
@@ -25,12 +27,13 @@ Save this as `/usr/local/bin/systole-backup`:
 #!/bin/sh
 set -eu
 umask 077
+PATH=/usr/local/bin:/usr/bin:/bin
 export SYSTOLE_TOKEN="$(cat /etc/systole/token)"
 cd /var/backups/systole
 file="systole-$(date +%F).db"
 systole backup --force "$file"
 rclone copyto "$file" "offsite:systole/$file"
-find . -name 'systole-*.db' -mtime +14 -delete
+find . -name 'systole-*.db*' -mtime +14 -delete
 ```
 
 and run it from cron:
@@ -39,14 +42,14 @@ and run it from cron:
 15 3 * * * /usr/local/bin/systole-backup
 ```
 
-`rclone` stands for whatever copies files to your other storage. Keep a copy on another machine: a disk that breaks takes its backups with it. The script stops at the first step that fails, so old copies are deleted only after a new one has arrived.
+Cron knows few folders, so `PATH` has to name the ones with `systole` and `rclone`. `rclone` stands for whatever copies files to your other storage. Keep a copy on another machine: a disk that breaks takes its backups with it. The script stops at the first step that fails, so old copies are deleted only after a new one has arrived.
 
 `systole_backups_total{result="ok"}` counts the backups that were sent, for an [alert](metrics.md#alerts) when there was none for a day.
 
 ## Restore
 
 1. Stop the workers and the server.
-2. Move **all** files of the old database away: `systole.db`, `systole.db-wal`, `systole.db-shm` and `systole.db.lock`. An old `-wal` beside a restored file would damage it.
+2. Move **all** files of the old database away, as many of these as there are: `systole.db`, `systole.db-wal`, `systole.db-shm` and `systole.db.lock`. An old `-wal` beside a restored file would damage it.
 3. Copy the backup to `systole.db`, owned by the user that runs the server.
 4. Start the server, then the workers.
 
@@ -57,7 +60,7 @@ The server is then where it was when the backup was made:
 - New jobs get the ids of the lost ones. An id that your app saved after the backup can now mean another job.
 - App tokens, pauses and limits are the old ones too. Remove again what you have removed since.
 
-To look into a copy, use `sqlite3 -readonly copy.db 'PRAGMA integrity_check'`. Don't start a server on it just to look: that server would run its schedules and send its webhooks.
+To look into a copy, use `sqlite3 -readonly copy.db 'PRAGMA integrity_check'`. It can leave an empty `copy.db-wal` and a `copy.db-shm`, which you can delete. Don't start a server on it just to look: that server would run its schedules and send its webhooks.
 
 ## What you can lose
 
@@ -65,7 +68,9 @@ Systole keeps its data on one machine. A crash or a power cut loses no confirmed
 
 ## Room and time
 
-The server first makes the copy beside its database. It needs free space for the database, twice its log (`-wal`) and 64 MiB more, and says so at once if there is less. The copy has no name while it is sent, so its space is free again when the download ends or breaks off. The next start removes what a crash leaves.
+The server first makes the copy beside its database. It needs free space for the database, twice its log (`-wal`) and 64 MiB more, and says so at once if there is less. If you save the backup on the same disk, that takes the size of the database once more. The copy has no name while it is sent, so its space is free again when the download ends or breaks off. The next start removes what a crash leaves.
+
+If other data fills the disk meanwhile and less than 64 MiB is left, the server breaks the backup off, so that jobs keep their room.
 
 While the files are copied, the log can't be folded into the database, and grows. If it passes 512 MiB, the backup gives up and jobs go on. Try again when there is less to do.
 

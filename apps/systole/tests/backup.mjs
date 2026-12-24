@@ -197,6 +197,17 @@ try {
   assert.deepEqual(leftovers(dir), []);
   await s.stop();
 
+  // Nobody reads the log any more. A line that can't be written stops nothing.
+  s = await start(dir, TOKEN);
+  s.child.stderr.destroy();
+  mkdirSync(join(dir, "systole.db.backup-unfinished", "full"), { recursive: true });
+  for (let i = 0; i < 3; i++) assert.equal((await exchange(s, "GET", "/v1/backup")).status, 503);
+  rmSync(file("systole.db.backup-unfinished"), { recursive: true });
+  const after = await open(s);
+  after.res.resume();
+  await once(after.res, "end");
+  await s.stop();
+
   // Without a main token any local caller could take everything.
   s = await start(dir);
   assert.equal((await exchange(s, "GET", "/v1/backup")).status, 409);

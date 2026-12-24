@@ -40,7 +40,7 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
     let signals = std.sys.Signals.open([.Int,.Term])?
     defer { signals.close() ?? () }
     if config.workers == 0 || config.workers > http.WorkerPool.max_workers() ||
-        config.workers + 7 + MAX_DELIVERIES > std.tasks.Tasks.carrier_limit() {
+        config.workers + 8 + MAX_DELIVERIES > std.tasks.Tasks.carrier_limit() {
         fail Stop { message: "Invalid worker count for this host" }
     }
     let mutations = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: CONNECTIONS + 512 })
@@ -63,6 +63,9 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
     defer wake.release()
     let reads = std.sync.Channel.new<Work>(64)
     defer { reads.close_drain { move x => cancel_work(move x) } }
+    // Shorter, so that lists can't use up what all reads share.
+    let lists = std.sync.Channel.new<Work>(16)
+    defer { lists.close_drain { move x => cancel_work(move x) } }
     let ch = std.sync.Channel.new<Request>(512)
     defer { ch.close_drain { move x => reject(move x) } }
     let listener = http.listen_on(config.addr,config.port)?
@@ -83,8 +86,13 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
         let writer_task = fork {
             provide { Outgoing(handle,notices) } { writer(stats,wake,ch,door,config.keep,handle) }
         }
-        let r1 = fork { reader(reads,ch,handle,door,stats,hub,about,backup,turns) }
-        let r2 = fork { reader(reads,ch,handle,door,stats,hub,about,backup,turns) }
+        let readers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        for _ in 0..2 {
+            let task = fork { reader(reads,ch,handle,door,stats,hub,about,backup,turns) }
+            readers.push_linear(move task)
+        }
+        let lister = fork { reader(lists,ch,handle,door,stats,hub,about,backup,turns) }
+        readers.push_linear(move lister)
         let workers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         for _ in 0u64..config.workers {
             let task = fork { decoder(writes,ch,handle,door,config.tls) }
@@ -98,7 +106,7 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
             backup_loop(turns,backup,handle,about.path,stats)
             backup_done.notify_all()
         }
-        let clean = provide { Connections(connections,peers), Lane(reads,writes,queries,mutations,handle), Api(door,queries,mutations,stream_limit(connections),hub,backup), http.SseHub.None, http.PipeLane.None } {
+        let clean = provide { Connections(connections,peers), Lane(reads,lists,writes,queries,mutations,handle), Api(door,queries,mutations,stream_limit(connections),hub,backup), http.SseHub.None, http.PipeLane.None } {
             try {
                 let router = http.compile_exchange()?
                 let session = http.ExchangeSession.new()
@@ -153,8 +161,8 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
         wake.close()
         let _ = scheduler_done.wait_cancel(.None)
         reads.close()
-        r1.join_ok()
-        r2.join_ok()
+        lists.close()
+        for task in move readers { task.join_ok() }
         turns.close()
         ch.close()
         let committed = writer_task.join_ok()
@@ -203,7 +211,7 @@ priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks,
     // Only open a locally owned Systole database. On a 98 MiB, 100k-row file with two
     // readers, sh apps/systole/tests/open.sh measured 72 ms warm vs 0.8 ms trusted. Skip the full tree walk
     // on restart. Never point --data at a database supplied by a client.
-    provide { sql.sqlite.Open(path, readers: 2, trusted: true) } {
+    provide { sql.sqlite.Open(path, readers: 3, trusted: true) } {
         initialize()?
         provide { SystemZones } {
             let hub = std.sync.Mutex.new(std.Map.new<u64,Subscriber>())
@@ -224,9 +232,12 @@ priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks,
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, ProcessLimits, Disk, std.os.Libc } {
+        // A write to a closed pipe is then an ordinary error, and a lost log line stops nothing.
+        std.sys.Process.ignore_sigpipe()
         let token = std.sys.Env.var("SYSTOLE_TOKEN") ?? ""
         let args = std.os.args()
         try {
+            if !printable(token) { fail Stop { message: "SYSTOLE_TOKEN has a space, a line break or another control character in it" } }
             if args.get_cloned(0) == .Some("serve") {
                 start(server_config(args)?,token)?
             } else {

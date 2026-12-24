@@ -16,6 +16,8 @@
 - A payload, result, step or signal of exactly 1 MiB now fits: the request around it has 64 KiB more.
 - The Docker image has root certificates, for `--allow-unaudited-tls`.
 - Listing the jobs of one queue is much faster when there are many jobs.
+- Finishing a job with a `unique_key` and deleting old jobs no longer get slower as the database grows.
+- A webhook's lease lasts 35 s instead of 30, so an answer in the last second still counts on a slow server. The request still ends after 29 s.
 - The dashboard shows held and blocked jobs and what a blocked job waits for. It can start a delayed job, and settle a held one.
 - The command line has `run` and `settle`, agents have `run_job` and `settle_job`, and metrics count held attempts and held and blocked jobs.
 - A job that failed because one it waited for was deleted no longer names that job in its error. Its `after` list still does.

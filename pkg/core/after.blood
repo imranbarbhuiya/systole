@@ -128,6 +128,12 @@ priv fn drop_waiters(id: i64, n: i64) needs { sql.Db } fails { sql.Error } {
     else { let _ = sql"UPDATE waiters SET open = $left WHERE job_id = $id".exec()? }
 }
 
+priv fn drop_links(job: i64) needs { sql.Db } fails { sql.Error } {
+    for l in sql"SELECT id FROM links INDEXED BY links_job WHERE job_id = $job".query_as<IdRow>()? {
+        let _ = sql"DELETE FROM links WHERE id = ${l.id}".exec()?
+    }
+}
+
 /// Closes the open links of a job that ends while it is blocked.
 priv fn close_links(mut g: Group, job: i64) needs { sql.Db } fails { sql.Error } {
     let open = sql"SELECT on_id AS id FROM links INDEXED BY links_job WHERE job_id = $job AND open = 1".query_as<IdRow>()?

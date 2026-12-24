@@ -6,7 +6,8 @@ namespace systole.core
 
 /// How many queues a tick looks at.
 priv const SWEEP_QUEUES: i64 = 64
-/// How often all this starts over, when nothing was left over.
+/// How often all this starts over, when nothing was left over. With more queues than this, it is
+/// that many milliseconds, so that looking at them costs little.
 priv const SWEEP_MS: i64 = 1_000
 
 /// Where the last tick stopped.
@@ -16,6 +17,9 @@ pub struct Sweep {
     /// Whether a queue of this round has more to do.
     priv left: bool = false,
     priv next_at: i64 = 0,
+    /// How many queues it has looked at in this round, and how long it rests after the last one.
+    priv seen: i64 = 0,
+    priv rest: i64 = 0,
 }
 
 pub fn Sweep.new() -> Sweep { Sweep {} }
@@ -49,12 +53,13 @@ priv fn check_times(keep_done: Option<i64>, keep_failed: Option<i64>, redact: Op
 /// Deletes and redacts old jobs, queue by queue, at most 512 in all. Returns whether to go on at once.
 priv fn sweep(mut g: Group, keep: Retention, mut s: Sweep) -> bool needs { sql.Db } fails { sql.Error } {
     // After the clock went back, the next round would be far away.
-    if g.now_ms < s.next_at && s.next_at - g.now_ms <= SWEEP_MS { return false }
+    if g.now_ms < s.next_at && s.next_at - g.now_ms <= s.rest { return false }
     let queues = sql"SELECT name, completed, failed, cancelled, keep_done_ms, keep_failed_ms, redact_after_ms FROM queues WHERE name > ${s.after} ORDER BY name LIMIT $SWEEP_QUEUES".query_as<Keeper>()?
     let room = TICK_ROWS
     for q in queues {
         if room <= 0 { return true }
         s.after = q.name.clone()
+        s.seen += 1
         check_times(q.keep_done_ms, q.keep_failed_ms, q.redact_after_ms)?
         for pair in [(COMPLETED, q.completed), (CANCELLED, q.cancelled), (FAILED, q.failed)] {
             let state = pair.0
@@ -65,11 +70,13 @@ priv fn sweep(mut g: Group, keep: Retention, mut s: Sweep) -> bool needs { sql.D
             if q.redact_after_ms is .Some(after) { s.left = sweep_state(mut g, q.name, state, after, true, mut room)? || s.left }
         }
     }
-    if queues.len().to_i64() == SWEEP_QUEUES { return s.left }
+    if queues.len().to_i64() == SWEEP_QUEUES { return true }
     let again = s.left
     s.after = ""
     s.left = false
-    s.next_at = if again { g.now_ms } else { g.now_ms + SWEEP_MS }
+    s.rest = if again { 0 } else { std.num.max(s.seen, SWEEP_MS) }
+    s.seen = 0
+    s.next_at = g.now_ms + s.rest
     again
 }
 
@@ -100,8 +107,8 @@ priv fn delete_job(mut g: Group, queue: str, r: OldRow, stored: i64) needs { sql
     let state = if stored >= REDACTED { stored - REDACTED } else { stored }
     if r.group_name.is_some() { let _ = sql"DELETE FROM group_jobs WHERE job_id = ${r.id}".exec()? }
     if r.parts > 0 { drop_parts(r.id)? }
-    if r.claim_no > 0 { let _ = sql"DELETE FROM attempts WHERE job_id = ${r.id}".exec()? }
-    if r.after_count > 0 { let _ = sql"DELETE FROM links WHERE job_id = ${r.id}".exec()? }
+    if r.claim_no > 0 { drop_attempts(r.id)? }
+    if r.after_count > 0 { drop_links(r.id)? }
     let _ = sql"DELETE FROM jobs WHERE id = ${r.id}".exec()?
     let lane = open_lane(mut g, queue)?
     count_move(mut g, lane, .Some(state), .None)

@@ -1,11 +1,11 @@
 namespace systole.app
 
 // Sends the messages of alerts. Core keeps what there is to tell in the file. The scheduler here
-// takes a message when it is due and two couriers bring it out, so neither the writer nor a second
-// receiver waits for a slow one. An alert's URL can be a secret by itself, so nothing here shows
+// takes a message when it is due and a few couriers bring it out, so neither the writer nor other
+// receivers wait for a slow one. An alert's URL can be a secret by itself, so nothing here shows
 // more of it than the host.
 
-priv const ALERTERS: u64 = 2
+priv const ALERTERS: u64 = 6
 priv const ALERT_MS: u64 = 10_000
 /// Tests that may wait for a courier.
 priv const ALERT_TESTS: u64 = 4

@@ -1,0 +1,49 @@
+namespace systole.core
+
+/// Ends 60 jobs in three ways, each with a failed attempt, a step, a signal and a job that it
+/// waited for, and deletes them. Returns the nanoseconds of the fastest round.
+priv fn time_endings(now: i64) -> u64 needs { sql.Db, std.sys.Clock, Zones } fails { sql.Error } {
+    let best = std.u64.MAX
+    for round in 0i64..3 {
+        let at = now + round * 1_000
+        let first = put(at, NewJob { queue: "first" })?
+        let _ = run(at, .Cancel { id: first })?
+        for i in 0..60 { let _ = put(at, NewJob { queue: "q", unique: .Some(Unique { key: "mine-$i" }), after: .Some(After { jobs: [first], when: .Finished }) })? }
+        for lease in [c.lease for c in take_all(at, "q", 60)?] { let _ = run(at, .Fail { lease, error: "x", retry: .After { delay_ms: 0 } })? }
+        let leases = [c.lease for c in take_all(at, "q", 60)?]
+        for lease in leases {
+            let _ = run(at, .SaveStep { lease, key: "s", result: "1" })?
+            let _ = run(at, .SendSignal { id: lease.id, name: "s", payload: "1" })?
+        }
+        let since = std.sys.Clock.now()
+        let _ = run(at, .Complete { items: [Completion { lease } for lease in leases[0..40]] })?
+        for lease in leases[40..60] { let _ = run(at, .Cancel { id: lease.id })? }
+        let _ = run(at, .PatchQueue { name: "q", patch: QueuePatch { keep_done_ms: .Set(.Some(0)) } })?
+        let _ = tick(at)?
+        best = std.num.min(best, std.sys.Clock.now() - since)
+        assert find_job(leases[0].id)? is .None && find_job(leases[59].id)? is .None
+        let _ = run(at, .PatchQueue { name: "q", patch: QueuePatch { keep_done_ms: .Set(.None) } })?
+    }
+    best
+}
+
+test "ending and deleting jobs takes no longer with many others in the file" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, Zones.Test } {
+        migrate()?
+        let _ = run(D, .PatchQueue { name: "q", patch: QueuePatch { redact_after_ms: .Set(.Some(0)) } })?
+        let alone = time_endings(D)?
+        let tx = sql.Db.begin(.Immediate)?
+        provide { sql.InTx(tx) } {
+            for i in 1_000_000i64..1_010_000 {
+                let _ = sql"INSERT INTO attempts(job_id, claim_no, attempt, worker, started_at, ended_at, error) VALUES($i, 1, 1, 'w', 1, 1, 'e')".exec()?
+                let _ = sql"INSERT INTO steps(job_id, key, result, seq) VALUES($i, 'k', '1', 1)".exec()?
+                let _ = sql"INSERT INTO signals(job_id, name, payload, seq) VALUES($i, 'k', '1', 1)".exec()?
+                let _ = sql"INSERT INTO links(job_id, on_id, finished, open, state) VALUES($i, $i, 0, 0, 3)".exec()?
+                let _ = sql"INSERT INTO uniques(queue, key, job_id) VALUES('q', ${"k$i"}, $i)".exec()?
+            }
+        }
+        sql.Db.commit(tx)?
+        // Reading one of these tables through takes hundreds of times as long.
+        assert time_endings(D + 10_000)? < alone * 5
+    }
+}

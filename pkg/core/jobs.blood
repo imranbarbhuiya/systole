@@ -406,7 +406,8 @@ priv fn complete_one(mut g: Group, item: Completion) needs { sql.Db } fails { sq
 /// A key without a time window blocks duplicates only until its job finishes.
 priv fn free_unique(queue: str, key: Option<str>, window: Option<i64>, id: i64) needs { sql.Db } fails { sql.Error } {
     if key is .Some(k) && window is .None {
-        let _ = sql"DELETE FROM uniques WHERE queue = $queue AND key = $k AND job_id = $id".exec()?
+        let held = sql"SELECT id FROM uniques WHERE queue = $queue AND key = $k AND job_id = $id".scalar_opt<i64>()?
+        if held is .Some(row) { let _ = sql"DELETE FROM uniques WHERE id = $row".exec()? }
     }
 }
 
@@ -615,13 +616,28 @@ priv fn redact(mut g: Group, id: i64) -> Reply needs { sql.Db } fails { sql.Erro
 /// `state` is how the job ended.
 priv fn redact_row(id: i64, state: i64) needs { sql.Db } fails { sql.Error } {
     drop_parts(id)?
-    let _ = sql"UPDATE attempts SET error = '' WHERE job_id = $id".exec()?
+    for a in sql"SELECT claim_no AS id FROM attempts WHERE job_id = $id".query_as<IdRow>()? {
+        let _ = sql"UPDATE attempts SET error = '' WHERE job_id = $id AND claim_no = ${a.id}".exec()?
+    }
     let _ = sql"UPDATE jobs SET state = ${state + REDACTED}, payload = 'null', result = NULL, error = NULL, parts = 0, part_bytes = 0 WHERE id = $id".exec()?
 }
 
+// bsqlite finds the rows to delete by a whole primary key only. By the start of one, or by another
+// index, it reads the whole table, so the rows' keys are read first.
+
 priv fn drop_parts(id: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM steps WHERE job_id = $id".exec()?
-    let _ = sql"DELETE FROM signals WHERE job_id = $id".exec()?
+    for r in sql"SELECT key AS name FROM steps WHERE job_id = $id".query_as<NameRow>()? {
+        let _ = sql"DELETE FROM steps WHERE job_id = $id AND key = ${r.name}".exec()?
+    }
+    for r in sql"SELECT name FROM signals WHERE job_id = $id".query_as<NameRow>()? {
+        let _ = sql"DELETE FROM signals WHERE job_id = $id AND name = ${r.name}".exec()?
+    }
+}
+
+priv fn drop_attempts(id: i64) needs { sql.Db } fails { sql.Error } {
+    for a in sql"SELECT claim_no AS id FROM attempts WHERE job_id = $id".query_as<IdRow>()? {
+        let _ = sql"DELETE FROM attempts WHERE job_id = $id AND claim_no = ${a.id}".exec()?
+    }
 }
 
 priv fn patch_queue(mut g: Group, name: str, patch: QueuePatch) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {

@@ -1,7 +1,9 @@
 namespace systole.app
 
-priv const PUSH_LEASE_MS: i64 = 30_000
-priv const LEASE_MARGIN_MS: i64 = 1_000
+/// How long a request may take.
+priv const PUSH_MS: i64 = 29_000
+/// The lease lasts longer, so that the answer still counts when the server or its disk is slow.
+priv const LEASE_MARGIN_MS: i64 = 6_000
 // Shorter than the rest, so an error can say which part took too long.
 priv const CONNECT_MS: u64 = 10_000
 
@@ -15,7 +17,7 @@ priv fn push_request(push: systole.core.Push, j: systole.core.Claimed, now: i64)
     // Give up before the lease ends, or the job only says "lease expired".
     let remaining = (j.lease_until.checked_sub(now) ?? 0).saturating_sub(LEASE_MARGIN_MS)
     if remaining <= 0 { fail bad("live lease") }
-    let ms = std.num.min(remaining,PUSH_LEASE_MS).to_u64()
+    let ms = std.num.min(remaining,PUSH_MS).to_u64()
     let req = http.ClientRequest.post(push.url)
         .with_json_body(body)
         .with_header("webhook-id", id)?
@@ -174,7 +176,7 @@ priv fn schedule_push(mut active: Vec<InFlight>, marks: Vec<std.sync.Atomic<u64>
             for slot in active { if slot.queue == q.name && free > 0 { free -= 1 } }
             if free == 0 { continue }
             let limit = std.num.min(free, MAX_DELIVERIES - active.len()).to_i64()
-            let op = systole.core.Op.Claim { queues: [q.name.clone()], limit, worker: "systole-push", lease_ms: PUSH_LEASE_MS }
+            let op = systole.core.Op.Claim { queues: [q.name.clone()], limit, worker: "systole-push", lease_ms: PUSH_MS + LEASE_MARGIN_MS }
             let reply = submit(ch,.Main,move op) ?? continue
             let .Claimed(jobs) = move reply else { continue }
             while !jobs.is_empty() {

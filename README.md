@@ -171,7 +171,7 @@ Install [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 16 or newer
 
 ```sh
 blood pkg fetch
-blood test pkg/ apps/
+blood test --timeout 240 pkg/ apps/
 blood build systole.app.main -o systole
 ```
 

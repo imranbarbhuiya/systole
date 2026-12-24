@@ -218,8 +218,8 @@ priv fn drop_watches(mut g: Group) needs { sql.Db } fails { sql.Error } {
 priv fn delete_alert(mut g: Group, name: str) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
     let id = sql"SELECT id FROM alerts WHERE name = $name".scalar_opt<i64>()? ?? fail Refusal.NotFound
     drop_watches(mut g)?
-    let _ = sql"DELETE FROM alert_counts WHERE alert_id = $id".exec()?
-    let _ = sql"DELETE FROM alert_jobs WHERE alert_id = $id".exec()?
+    // The message that is on its way, and the one that is being collected.
+    for b in sql"SELECT DISTINCT batch AS id FROM alert_counts WHERE alert_id = $id".query_as<IdRow>()? { drop_message(id, b.id)? }
     let _ = sql"DELETE FROM alerts WHERE id = $id".exec()?
     .Done
 }
@@ -272,17 +272,22 @@ pub fn find_alert(name: str) -> Option<NewAlert> needs { sql.Db } fails { sql.Er
 }
 
 @derive(sql.Row, Copy)
-priv struct Due { priv id: i64, priv send_at: i64, priv every_ms: i64 }
+priv struct Due { priv id: i64, priv send_at: i64, priv every_ms: i64, priv tries: i64 }
 
-/// The message that comes next, and in how many milliseconds.
+/// The message that comes next, and in how many milliseconds. Among those that are due, one whose
+/// last delivery failed comes after the others, so receivers that never answer can't hold them up.
 priv fn next_due(now: i64) -> Option<(i64, i64)> needs { sql.Db } fails { sql.Error } {
     let next: Option<(i64, i64)> = .None
-    for d in sql"SELECT id, send_at, every_ms FROM alerts WHERE send_at IS NOT NULL ORDER BY send_at".query_as<Due>()? {
+    let failing = false
+    for d in sql"SELECT id, send_at, every_ms, tries FROM alerts WHERE send_at IS NOT NULL ORDER BY send_at".query_as<Due>()? {
         sane(within(d.send_at, 0, MAX_STORED_MS) && within(d.every_ms, 0, MAX_DELAY_MS))?
         let ms = std.num.max(d.send_at - now, 0)
         // Nothing is put off longer than this, so the clock went back.
         if ms > std.num.max(d.every_ms, ALERT_RETRY_MAX_MS) { ms = 0 }
-        if next is .None || (next is .Some(best) && ms < best.1) { next = .Some((d.id, ms)) }
+        if next is .None || (next is .Some(best) && (ms < best.1 || (ms == 0 && failing && d.tries == 0))) {
+            next = .Some((d.id, ms))
+            failing = d.tries > 0
+        }
     }
     next
 }
@@ -367,6 +372,16 @@ priv fn first_line(text: str) -> str {
     ""
 }
 
+/// What a message has to tell.
+priv fn drop_message(id: i64, batch: i64) needs { sql.Db } fails { sql.Error } {
+    for c in sql"SELECT queue AS name FROM alert_counts WHERE alert_id = $id AND batch = $batch".query_as<NameRow>()? {
+        let _ = sql"DELETE FROM alert_counts WHERE alert_id = $id AND batch = $batch AND queue = ${c.name}".exec()?
+    }
+    for j in sql"SELECT seq AS id FROM alert_jobs WHERE alert_id = $id AND batch = $batch".query_as<IdRow>()? {
+        let _ = sql"DELETE FROM alert_jobs WHERE alert_id = $id AND batch = $batch AND seq = ${j.id}".exec()?
+    }
+}
+
 @derive(sql.Row, Copy)
 priv struct Sending { priv every_ms: i64, priv pending: i64, priv tries: i64, priv quiet_until: i64 }
 
@@ -384,8 +399,7 @@ priv fn alert_sent(mut g: Group, id: i64, batch: i64, error: Option<str>) -> Rep
         let _ = sql"UPDATE alerts SET tries = ${doublings + 1}, error = $why, send_at = $at WHERE id = $id".exec()?
         return .Done
     }
-    let _ = sql"DELETE FROM alert_counts WHERE alert_id = $id AND batch = $batch".exec()?
-    let _ = sql"DELETE FROM alert_jobs WHERE alert_id = $id AND batch = $batch".exec()?
+    drop_message(id, batch)?
     let next = quiet_end(s.quiet_until, s.every_ms, g.now_ms)
     let _ = sql"UPDATE alerts SET sending = NULL, tries = 0, error = NULL, sent_at = ${g.now_ms}, send_at = CASE WHEN pending > 0 THEN $next ELSE NULL END WHERE id = $id".exec()?
     .Done

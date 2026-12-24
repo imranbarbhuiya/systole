@@ -158,7 +158,7 @@ Migration 5 adds these. A server without alerts never writes to them, and reads 
 
 `find_job` reads in one transaction on a reader's connection, so the job, its attempts, steps and signals fit together however fast they change, and the writer never waits for it.
 
-Migration 5 adds the three times of a queue. A job that finished before it has its id as `rank`. The next ticks give it the time instead, at most 256 for each queue and state in a second, so for a while such jobs can outlive a time that is set shorter than before.
+Migration 5 adds the three times of a queue. A job that finished before it has its id as `rank`. The ticks give it the time instead, about 256 for each queue and state in a second, so for a while such jobs can outlive a time that is set shorter than before.
 
 A list of a queue's jobs has no index of its own. It looks through the newest 2,048 ids first, which often fills the page, and reads the rest by queue and state through `jobs_ready`. In most states a job's `rank` isn't its id, so that reads all entries of the queue in those states: about 15 ms for 200,000. With so many it first walks further down the ids, up to a sixteenth of their number. It never goes by the time a job finished or was added, since the clock can go back. A token for more than 50 queues, or one that filters by name, walks on through the ids instead, up to 65,536 at a time, so its lists take longer the rarer the match.
 
@@ -174,7 +174,7 @@ The writer also wakes for the nearest of: next due job, next expiring lease, nex
 2. Expired leases become a retry, `failed` or `held`.
 3. Scheduled jobs that came due and waiting jobs whose timeout passed become `ready`. The first claim of a transaction does this too, so they never wait for a tick. When more than 512 come due together, the rest follow in the next transactions, earliest first.
 4. Due schedules enqueue one job each and move `next_at` past now. Missed runs collapse into one.
-5. Finished jobs past retention are deleted (completed and cancelled 24 h, failed 7 days, or what their queue says), and those past their queue's `redact_after_ms` are redacted. This looks at each queue once a second, at 64 queues and 512 jobs in a tick, and at 256 jobs of one queue and state, so a queue with many doesn't hold up the others. A changed time reaches jobs that finished earlier too.
+5. Finished jobs past retention are deleted (completed and cancelled 24 h, failed 7 days, or what their queue says), and those past their queue's `redact_after_ms` are redacted. This looks at each queue once a second, or with more than 1,000 queues every as many milliseconds as there are queues. A tick takes 64 queues and 512 jobs, and 256 jobs of one queue and state, so a queue with many doesn't hold up the others. A changed time reaches jobs that finished earlier too.
 6. Unique keys whose window has passed are deleted.
 
 ## HTTP API
@@ -339,7 +339,7 @@ Five-field cron and the `@daily` style presets, through Blood's `schedule` and `
 
 A queue with `push` needs no worker: the server claims its jobs and POSTs each to `url`. `2xx` completes the job, with a JSON body kept as the result. `410` fails it for good. Anything else is a failed attempt. `Retry-After` in seconds sets the delay.
 
-A delivery holds a 30 s lease. The request gives up one second before that, so the job says what went wrong instead of `lease expired`, and connecting may take 10 s. Without a usable answer the attempt's error is `Webhook delivery failed: ` and a reason from a fixed list in `apps/systole/failures.blood`. Errors of the HTTP client quote URLs, hosts and addresses, so their text is never stored.
+A request may take 29 s, 10 s of them to connect. The lease lasts 35 s, so an answer in the last second still counts when the server or its disk is slow, and the job says what went wrong instead of `lease expired`. Without a usable answer the attempt's error is `Webhook delivery failed: ` and a reason from a fixed list in `apps/systole/failures.blood`. Errors of the HTTP client quote URLs, hosts and addresses, so their text is never stored.
 
 The server reads only push queues for delivery. It skips a claim when all jobs counted as ready are still scheduled. Up to eight webhooks run concurrently, at most two from any one queue. A graceful stop returns each outstanding delivery with a 1 ms `Wait`, preserving its attempt budget. A result committed first wins. An endpoint can still see a duplicate if it finished before the interruption.
 
@@ -363,7 +363,7 @@ An alert sends a message to a URL when jobs fail for good or are held. Nobody ha
 - The rules for the address are those of push URLs: no link-local ones, and `https` only with `--allow-unaudited-tls`. Slack and Discord take only `https`, so without the flag [send through a local proxy](webhooks.md#alerts-to-slack-and-discord).
 - Neither the URL nor the secret is ever returned or logged. The list shows only the host. Errors come from the same fixed list as those of push queues.
 
-Two deliveries run at once, each for at most 10 s, in tasks of their own. The writer never waits for them.
+Six deliveries run at once, each for at most 10 s, in tasks of their own. The writer never waits for them. One whose last try failed goes after the others that are due, so receivers that don't answer hold up the rest only while all six are taken by first tries.
 
 ## Metrics
 

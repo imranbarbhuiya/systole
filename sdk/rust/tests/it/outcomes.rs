@@ -388,13 +388,14 @@ async fn a_hold_that_is_on_its_way_when_the_lease_ends_still_counts() {
     let client = server.client();
     network.fault(|sent| match &sent.path {
         path if path.ends_with("/heartbeat") => Fault::Unanswered, // The server does extend the lease.
-        path if path.ends_with("/fail") => Fault::Late(ms(400)),
+        // Arrives after the lease, and well before the request gives up at 1,500 ms.
+        path if path.ends_with("/fail") => Fault::Late(ms(1_000)),
         _ => Fault::None,
     });
     let id = client.enqueue(job("job")).await.unwrap().id;
     let working = work(&network.client(), |worker| {
-        worker.lease(ms(1_000)).handle("job", |(): (), ctx: Context| async move {
-            sleep(ms(700)).await;
+        worker.lease(ms(3_000)).handle("job", |(): (), ctx: Context| async move {
+            sleep(ms(2_200)).await;
             assert!(ctx.stop_reason().is_none());
             no_answer((), ctx).await
         })

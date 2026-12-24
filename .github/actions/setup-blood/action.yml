@@ -8,18 +8,18 @@ runs:
         path: |
           ~/.local/blood
           ~/.cache/blood/pkgs
-        key: blood-0.0.20-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
+        key: blood-0.0.21-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
     - shell: bash
       run: |
         set -euo pipefail
         case "$RUNNER_OS-$RUNNER_ARCH" in
-          macOS-ARM64) host=macos-arm64 sum=37dc883a2d77a5331526331da3afc10ed796ebaae739c5d676e05614f3cd4d92 ;;
-          Linux-X64) host=linux-x86_64 sum=84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7 ;;
-          Linux-ARM64) host=linux-arm64 sum=0a743a752bc9577bb88f3b4a73ca159025f5397d893754c868adaec1799b280c ;;
+          macOS-ARM64) host=macos-arm64 sum=6e9ab48ee402bbec2d22ac5fcf414ab01d2fe5faec5a52c6204df1d299245f5a ;;
+          Linux-X64) host=linux-x86_64 sum=d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c ;;
+          Linux-ARM64) host=linux-arm64 sum=6b64e1616218c160e4d42788cf559bff881f454b457e60e7df96f60ffa298870 ;;
         esac
         if [ ! -x "$HOME/.local/blood/blood" ]; then
           archive="$RUNNER_TEMP/blood.tar.gz"
-          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-$host.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21-$host.tar.gz"
           echo "$sum  $archive" | shasum -a 256 -c -
           mkdir -p "$HOME/.local/blood"
           tar -xzf "$archive" -C "$HOME/.local/blood"

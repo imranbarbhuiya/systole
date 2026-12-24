@@ -32,7 +32,7 @@ All workload knobs, store images, durability modes and worker overrides are in [
 | beanstalkd 1.13, go-beanstalk 0.2.0 | Put, single only | One connection per lane, Reserve and Delete |
 | Systole, provisional build | `enqueue` and `enqueueMany` of [our TypeScript client](../sdk/typescript), which puts jobs added at the same time into one request | `Worker` with the given concurrency. Wait until the server counts no unfinished jobs. |
 
-Actions builds the ref in `tools.systole.ref` using Blood 0.0.20 and records its resolved commit in `host.json`. Use that SHA to reproduce a particular run. For local tests, first build the Linux binary for the Docker architecture with `blood build systole.app.main -o systole` at that revision and place it at `bench/systole`. To exercise only the HTTP adapter use `python3 run.py --out out/http systole`.
+Actions builds the ref in `tools.systole.ref` using Blood 0.0.21 and records its resolved commit in `host.json`. Use that SHA to reproduce a particular run. For local tests, first build the Linux binary for the Docker architecture with `blood build systole.app.main -o systole` at that revision and place it at `bench/systole`. To exercise only the HTTP adapter use `python3 run.py --out out/http systole`.
 
 ## Reading the tables
 

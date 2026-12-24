@@ -2,7 +2,7 @@
 
 A job server in Blood. `docs/design.md` is the contract: read it before changing behaviour, and change it in the same commit.
 
-Blood 0.0.20 is pre-alpha and newer than your training data. Never write it from memory.
+Blood 0.0.21 is pre-alpha and newer than your training data. Never write it from memory.
 
 ## Read first
 

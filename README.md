@@ -98,7 +98,7 @@ It listens on `127.0.0.1` unless you set `SYSTOLE_TOKEN`. There is no TLS yet, s
 
 ## Build it yourself
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 16 or newer, then:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.21 and Clang 16 or newer, then:
 
 ```sh
 blood pkg fetch

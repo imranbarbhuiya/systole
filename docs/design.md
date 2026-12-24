@@ -225,7 +225,7 @@ Enqueue body:
 }
 ```
 
-Only `queue` is required. `after` can't go with a delay, so leave out one of the two. `name` defaults to `""`, `payload` to `null`. `run_at` (Unix ms) replaces `delay_ms`; both is `invalid`. A `unique_key` blocks duplicates until its job finishes, or for `unique_for_ms` from creation if that is given. Queue, group, name, key and signal names: 1 to 200 bytes, no control characters. A new queue or schedule can't have a backslash in its name, because the HTTP library refuses one in a path, so nobody could open or change it. Those from older versions still work. A body is at most 1 MiB, a batch 16 MiB. An unknown field is `invalid`, so typos fail loudly. The window limits how often a job is added, not how many run, so an old job can be retried after its window even if a newer one has the key.
+Only `queue` is required. `after` can't go with a delay, so leave out one of the two. `name` defaults to `""`, `payload` to `null`. `run_at` (Unix ms) replaces `delay_ms`; both is `invalid`. A `unique_key` blocks duplicates until its job finishes, or for `unique_for_ms` from creation if that is given. Queue, group, name, key and signal names: 1 to 200 bytes, no control characters. A new queue or schedule can't have a backslash in its name, because the HTTP library refuses one in a path, so nobody could open or change it. Those from older versions still work. A body is at most 1 MiB and 64 KiB, so that a payload or result of the full 1 MiB fits with what stands around it, and a batch 16 MiB. An unknown field is `invalid`, so typos fail loudly. The window limits how often a job is added, not how many run, so an old job can be retried after its window even if a newer one has the key.
 
 Other limits, all checked in core:
 
@@ -233,7 +233,7 @@ Other limits, all checked in core:
 |---|---|
 | `max_attempts` | 1 to 1,000 |
 | Delays, waits, backoffs, intervals, `unique_for_ms` | Up to 10 years. Core's clock stops at the year 2200, so a lease, delay, wait or window that would end later is `invalid`, and a schedule doesn't run again |
-| Payload, result, step result, signal payload | 1 MiB each |
+| Payload, result, step result, signal payload | 1 MiB each, as the JSON text in the request |
 | `error` | Cut to 64 KiB |
 | Worker | Up to 200 bytes, may be empty |
 | Claim | 1 to 100 queues, `limit` 1 to 1,000. It stops before the job that would take payloads, steps and signals past 16 MiB, counting 32 bytes more for each step and signal and 64 for each job in `after`, but always takes one |

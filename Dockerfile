@@ -1,12 +1,14 @@
 # Expects dist/linux-amd64/systole and dist/linux-arm64/systole, which the release workflow builds.
 FROM alpine:3.24 AS files
-RUN apk add --no-cache tzdata && mkdir /data
+RUN apk add --no-cache ca-certificates tzdata && mkdir /data
 ARG TARGETARCH
 COPY dist/linux-${TARGETARCH}/systole /systole
 RUN chmod 755 /systole
 
 FROM scratch
 COPY --from=files /usr/share/zoneinfo /usr/share/zoneinfo
+# Only for --allow-unaudited-tls.
+COPY --from=files /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=files --chown=65532:65532 /data /data
 COPY --from=files /systole /systole
 USER 65532:65532

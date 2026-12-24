@@ -1,6 +1,7 @@
 namespace systole.app
 
-priv const BODY_LIMIT: u64 = systole.core.MAX_TEXT_BYTES
+/// A payload, result or signal of the full size, and room for what stands around it.
+priv const BODY_LIMIT: u64 = systole.core.MAX_TEXT_BYTES + 65_536
 priv const BATCH_LIMIT: u64 = 16_777_216
 
 priv fn limit(route: u32) -> u64 {

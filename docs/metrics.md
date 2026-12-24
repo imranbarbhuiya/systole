@@ -31,7 +31,7 @@ Counters and histograms live in memory. They start at zero when the server start
 
 The time buckets end at 1, 5, 25, 100 and 500 ms, 1, 5 and 30 s, 2 and 10 min, 1 and 6 h. If the clock goes back, a time counts as 0.
 
-A queue's counters appear with its first job after a start. The first 1,000 queues get their own. The rest share one series without a `queue` label, until the next start. `systole_jobs` has every queue. The age gauge covers the first 1,000 queues, by name, that have a job ready, and leaves out later ones.
+A queue's counters appear with its first job after a start. The first 1,000 queues get their own. The rest share one series without a `queue` label, until the next start. `systole_jobs` has every queue. The age gauge covers the first 1,000 queues, by name, that have a job ready, and leaves out later ones. If more than 256 jobs of one priority were added with a `run_at` in the past, it can miss an older job behind them and show too low an age.
 
 ## Server
 

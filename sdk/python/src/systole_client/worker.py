@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import os
 import signal
 import threading
 import traceback
@@ -48,7 +49,24 @@ class WorkerOptions(TypedDict, total=False):
     on_error: Callable[[Exception, JobInfo | None], None]
 
 
+def _after_fork() -> None:
+    if not _stops:
+        return
+    _stops.clear()
+    _restore.close()
+    # asyncio.run handles Ctrl+C by cancelling the parent task. Its loop is gone in the child.
+    handler = signal.getsignal(signal.SIGINT)
+    if isinstance(handler, partial) and isinstance(getattr(handler.func, "__self__", None), asyncio.Runner):
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
+
+
 def _stop_all(signum: int, frame: FrameType | None) -> None:
+    # A second signal belongs to the application, even if a handler is stuck.
+    _restore.close()
     for stop in tuple(_stops):
         stop()
 
@@ -65,11 +83,11 @@ def _signals(stop: Callable[[], object]) -> Iterator[None]:
                 old = signal.getsignal(sig)
                 # A native handler has no Python value we could restore.
                 if old is not None:
-                    signal.signal(sig, _stop_all)
                     _restore.callback(signal.signal, sig, old)
+                    signal.signal(sig, _stop_all)
         yield
     finally:
-        _stops.remove(stop)
+        _stops.discard(stop)
         if not _stops:
             _restore.close()
 
@@ -104,6 +122,7 @@ class AsyncWorker:
         self._claiming: asyncio.Task[None] | None = None
         self._stream: asyncio.Task[None] | None = None
         self._shutdown: asyncio.Task[None] | None = None
+        self._failure: Exception | None = None
 
     def handler(self, name: str = "") -> Callable[[H], H]:
         """Register a handler by job name. Use no name for unnamed jobs."""
@@ -127,12 +146,21 @@ class AsyncWorker:
         await self.stop()
 
     async def start(self) -> Self:
-        if self._stopping.is_set():
+        if self._shutdown is not None:
             raise RuntimeError("A stopped worker cannot start again")
-        if not self._claiming:
-            self._stream = asyncio.create_task(self._listen())
-            self._claiming = asyncio.create_task(self._claim_loop())
+        if not self._claiming and not self._stopping.is_set():
+            self._stream = asyncio.create_task(self._supervise(self._listen))
+            self._claiming = asyncio.create_task(self._supervise(self._claim_loop))
         return self
+
+    async def _supervise(self, serve: Callable[[], Awaitable[None]]) -> None:
+        try:
+            await serve()
+        except Exception as error:  # noqa: BLE001 - stop and propagate any failed loop to run()
+            if self._failure is None:
+                self._failure = error
+                self._report(error)
+                self._request_stop(0)
 
     async def run(self) -> None:
         """Serve until stopped. In the main thread, SIGINT and SIGTERM request a clean stop."""
@@ -144,14 +172,20 @@ class AsyncWorker:
             finally:
                 await self.stop()
 
-    async def stop(self, timeout: float = 25) -> None:
+    def _request_stop(self, timeout: float) -> asyncio.Task[None]:
         if self._shutdown is None:
             self._stopping.set()
             self._wake.set()
             self._shutdown = asyncio.create_task(self._drain(timeout))
+        return self._shutdown
+
+    async def stop(self, timeout: float = 25) -> None:
+        shutdown = self._request_stop(timeout)
         # A handler requesting shutdown must return before the drain can finish.
         if _active_worker.get() is not self:
-            await asyncio.shield(self._shutdown)
+            await asyncio.shield(shutdown)
+            if self._failure is not None:
+                raise self._failure
 
     async def _drain(self, timeout: float) -> None:
         if self._stream:
@@ -355,6 +389,16 @@ class AsyncWorker:
             ):
                 await run.write("wait", timeout_ms=1)
                 return
+            if (
+                isinstance(failure, JobError)
+                and failure.retry_in_ms is not None
+                and not wire.valid_duration(failure.retry_in_ms)
+            ):
+                invalid = JobError(
+                    f"retry_in_ms must be an integer from 0 to {wire.MAX_DELAY_MS}", retry=False
+                )
+                invalid.__cause__ = failure
+                failure = invalid
             self._report(failure, run.job)
             retry = True
             options: dict[str, object] = {}

@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Literal, Self
 
 ErrorCode = Literal[
     "invalid",
@@ -21,13 +21,21 @@ class SystoleError(Exception):
         super().__init__(message)
         self.code = code
         self.status = status
+        self._answer_lost = False
+
+    def __reduce__(self) -> tuple[type[Self], tuple[ErrorCode, str, int | None], dict[str, object]]:
+        return type(self), (self.code, str(self), self.status), vars(self)
 
     @property
     def outcome_unknown(self) -> bool:
         """Could the write have happened?"""
-        return self.code in ("network", "commit_unknown") or (
-            self.code == "unexpected_response"
-            and (self.status is None or self.status >= 500 or self.status < 400)
+        return (
+            self._answer_lost
+            or self.code in ("network", "commit_unknown")
+            or (
+                self.code == "unexpected_response"
+                and (self.status is None or self.status >= 500 or self.status < 400)
+            )
         )
 
 

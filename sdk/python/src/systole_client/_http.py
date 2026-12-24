@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from ._wire import decode, fields, refusal, segment, unexpected
+from ._wire import check_controls, decode, fields, refusal, segment, unexpected
 from .errors import SystoleError
 from .models import JSON
 
@@ -20,7 +20,9 @@ async def _once(request: aiohttp.ClientRequest, send: aiohttp.ClientHandlerType)
     try:
         return await send(request)
     except (aiohttp.ClientOSError, aiohttp.ServerDisconnectedError) as exc:
-        raise SystoleError("network", f"{request.method} {request.url.path}: {exc}") from exc
+        raise SystoleError(
+            "network", f"{request.method} {request.url.path}: {str(exc) or 'no answer'}"
+        ) from exc
 
 
 def _answer(status: int, body: bytes) -> dict[str, JSON]:
@@ -48,6 +50,8 @@ class Transport:
         if timeout <= 0 or retries < 0:
             raise ValueError("Expected a positive timeout and nonnegative retries")
         self.token = os.getenv("SYSTOLE_TOKEN") if token is None else token
+        if self.token:
+            check_controls(self.token, "Bearer token")
         self.timeout = timeout
         self.retries = retries
         self._session: aiohttp.ClientSession | None = None
@@ -86,6 +90,7 @@ class Transport:
         attempts = self.retries if retries is None else retries
         headers = {"Content-Type": "application/json"} if body is not None else None
         deadline = aiohttp.ClientTimeout(total=timeout or self.timeout, ceil_threshold=float("inf"))
+        answer_lost = False
         for n in range(attempts + 1):
             try:
                 async with self.session.request(
@@ -99,10 +104,14 @@ class Transport:
                     return _answer(response.status, await response.read())
             except (aiohttp.ClientError, TimeoutError) as exc:
                 if not repeatable or n == attempts:
-                    raise SystoleError("network", f"{method} {path}: {exc or 'no answer'}") from exc
+                    raise SystoleError("network", f"{method} {path}: {str(exc) or 'no answer'}") from exc
+                answer_lost = method != "GET"
             except SystoleError as exc:
                 if n == attempts or not (exc.code == "overloaded" or (repeatable and exc.outcome_unknown)):
+                    # A later refusal tells us nothing about an earlier unanswered write.
+                    exc._answer_lost = answer_lost
                     raise
+                answer_lost |= method != "GET" and exc.outcome_unknown
             await asyncio.sleep(backoff(n))
         raise AssertionError("unreachable")
 
@@ -129,7 +138,7 @@ class Transport:
                 async for item in parse_events(response.content.iter_any()):
                     yield item
         except (aiohttp.ClientError, TimeoutError) as exc:
-            raise SystoleError("network", f"GET {path}: {exc}") from exc
+            raise SystoleError("network", f"GET {path}: {str(exc) or 'no answer'}") from exc
 
 
 async def parse_events(chunks: AsyncIterator[bytes]) -> AsyncIterator[tuple[str, dict[str, JSON]]]:

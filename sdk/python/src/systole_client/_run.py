@@ -29,7 +29,10 @@ class Parked(BaseException):
 
 
 def _key(key: str) -> None:
-    wire.check_name(key, 190)
+    try:
+        wire.check_name(key, 190)
+    except ValueError as error:
+        raise JobError(str(error), retry=False) from error
     if key.startswith("$"):
         raise JobError("Keys starting with $ are reserved", retry=False)
 
@@ -47,6 +50,7 @@ class Run:
         self.received = self.loop.time()
         self.expires = asked + lease_ms / 1000
         self.steps = {step.key: step.result for step in job.steps}
+        self.unsaved: dict[str, bytes] = {}
         self.signals = {signal.name: signal.payload for signal in job.signals}
         self.used: set[str] = set()
         self.running: set[str] = set()
@@ -142,10 +146,12 @@ class Run:
 
     async def write(self, action: str, **values: object) -> dict[str, JSON]:
         """A lease fences retries. Stop at its deadline even during an outage."""
-        step = action.startswith("steps/")
         if action == "fail" and isinstance(text := values.get("error"), str):
             values["error"] = text.encode(errors="backslashreplace").decode()
-        body = wire.encode({"lease": self.job.lease, **values})
+        return await self._write(action, wire.encode({"lease": self.job.lease, **values}))
+
+    async def _write(self, action: str, body: bytes) -> dict[str, JSON]:
+        step = action.startswith("steps/")
         unsure = False
         failures = 0
         while True:
@@ -206,13 +212,18 @@ class Run:
         finally:
             self.running.remove(key)
 
-    async def save(self, key: str, result: object) -> JSON:
+    def remember(self, key: str, result: object) -> None:
+        # A cancelled save can be tried again with the same bytes, without repeating the work.
         try:
-            answer = await self.write("steps/" + wire.segment(key), result=result)
+            self.unsaved[key] = wire.encode({"lease": self.job.lease, "result": result})
         except (TypeError, ValueError, RecursionError) as error:
             raise JobError(f"Can't save step {key!r}: {error}", retry=False) from error
+
+    async def save(self, key: str) -> JSON:
+        answer = await self._write("steps/" + wire.segment(key), self.unsaved[key])
         self.ensure_lease()
         self.steps[key] = answer["result"]
+        del self.unsaved[key]
         return self.steps[key]
 
     def _now(self) -> int:
@@ -220,8 +231,8 @@ class Run:
 
     async def wait(self, key: str, ms: int, *, signal: bool) -> SignalResult[JSON]:
         _key(key)
-        if type(ms) is not int or ms < 0:
-            raise ValueError("Expected a nonnegative number of milliseconds")
+        if not wire.valid_duration(ms):
+            raise JobError(f"Expected a wait of 0 to {wire.MAX_DELAY_MS} milliseconds", retry=False)
         async with self.parking:
             self.ensure_lease()
             if self.reason:
@@ -240,7 +251,9 @@ class Run:
                 self._use(deadline_key)
 
             if deadline_key not in self.steps:
-                await self.save(deadline_key, self._now() + ms)
+                if deadline_key not in self.unsaved:
+                    self.remember(deadline_key, self._now() + ms)
+                await self.save(deadline_key)
             deadline = self.steps[deadline_key]
             if type(deadline) is not int:
                 raise JobError(f"Invalid saved deadline for {key}", retry=False)
@@ -248,7 +261,8 @@ class Run:
             if signal:
                 # Only the claim tells us whether a signal was missing at the deadline.
                 if self.claimed_at >= deadline:
-                    await self.save(marker, True)
+                    self.remember(marker, True)
+                    await self.save(marker)
                     return SignalResult(True)
                 await self.write("wait", signal=key, timeout_ms=max(1, left))
             elif left > 0:
@@ -295,10 +309,14 @@ class AsyncContext(_Context):
         with self._run.step(key):
             if key in self._run.steps:
                 return self._run.steps[key]
-            value = fn() if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(call_blocking, fn)
-            if inspect.isawaitable(value):
-                value = await value
-            return await self._run.save(key, value)
+            if key not in self._run.unsaved:
+                value = (
+                    fn() if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(call_blocking, fn)
+                )
+                if inspect.isawaitable(value):
+                    value = await value
+                self._run.remember(key, value)
+            return await self._run.save(key)
 
     async def sleep(self, key: str, ms: int) -> None:
         await self._run.wait(key, ms, signal=False)
@@ -359,8 +377,9 @@ class Context(_Context):
         with self._run.step(key):
             if key in self._run.steps:
                 return self._run.steps[key]
-            value = fn()
-            return self._call(lambda: self._run.save(key, value))
+            if key not in self._run.unsaved:
+                self._run.remember(key, fn())
+            return self._call(lambda: self._run.save(key))
 
     def sleep(self, key: str, ms: int) -> None:
         self._call(lambda: self._async.sleep(key, ms))

@@ -25,6 +25,7 @@ from .models import (
 )
 
 T = TypeVar("T")
+MAX_DELAY_MS = 315_360_000_000
 _STATES = frozenset(get_args(JobState))
 _STATUS = {
     "invalid": 400,
@@ -36,12 +37,23 @@ _STATUS = {
     "overloaded": 503,
     "commit_unknown": 503,
 }
+_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def check_controls(value: str, field: str) -> None:
+    if _CONTROLS.search(value):
+        raise ValueError(f"{field} must not contain control characters")
 
 
 def check_name(value: str, limit: int = 200) -> str:
-    if not 0 < len(value.encode()) <= limit or value in (".", "..") or re.search(r"[\x00-\x1f\x7f]", value):
-        raise ValueError(f"Expected a name of 1 to {limit} bytes without control characters, got {value!r}")
+    check_controls(value, "Name")
+    if not 0 < len(value.encode()) <= limit or value in (".", ".."):
+        raise ValueError(f"Expected a name of 1 to {limit} bytes, got {value!r}")
     return value
+
+
+def valid_duration(value: int) -> bool:
+    return type(value) is int and 0 <= value <= MAX_DELAY_MS
 
 
 def segment(name: str) -> str:

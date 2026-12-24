@@ -1,6 +1,9 @@
 import asyncio
 import base64
+import copy
 import hmac
+import os
+import pickle
 import threading
 import time
 import unittest
@@ -8,6 +11,7 @@ from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import CancelledError
 from typing import Any
+from unittest.mock import patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -20,7 +24,9 @@ from systole_client import (
     Context,
     Enqueued,
     JobCancelledError,
+    JobError,
     LeaseLostError,
+    SwallowedParkError,
     SystoleError,
     WebhookVerificationError,
     Worker,
@@ -132,6 +138,45 @@ class Fake(unittest.IsolatedAsyncioTestCase):
             await self.client.enqueue_many([{"queue": "x"}, {"queue": "y", "unique_key": "k"}])
         self.assertEqual(len(saved), 5)
 
+    async def test_refusal_after_lost_reply(self) -> None:
+        codes = {"401": "unauthorized", "409": "conflict", "404": "not_found", "400": "invalid"}
+
+        async def reply(req: web.Request) -> web.Response:
+            if self.calls[req.path] == 1:
+                return cut(req)
+            status = req.path.split("/")[-1] if req.method == "POST" else "401"
+            return refused(codes[status], int(status))
+
+        self.reply = reply
+        for status, code in codes.items():
+            with self.subTest(status=status), self.assertRaises(SystoleError) as caught:
+                await self.client.signal("1", status)
+            error = caught.exception
+            self.assertEqual((error.code, error.status, error.outcome_unknown), (code, int(status), True))
+            self.assertTrue(pickle.loads(pickle.dumps(error)).outcome_unknown)
+        with self.assertRaises(SystoleError) as caught:
+            await self.client.list_queues()
+        self.assertFalse(caught.exception.outcome_unknown)
+        self.assertEqual(list(self.calls.values()), [2] * 5)
+
+    async def test_ambiguous_batch_refusal_does_not_resubmit_individual_jobs(self) -> None:
+        async def reply(req: web.Request) -> web.Response:
+            if len(self.bodies) == 1:
+                return cut(req)
+            return refused("invalid", 400)
+
+        self.reply = reply
+        results = await asyncio.gather(
+            self.client.enqueue("q", unique_key="a"),
+            self.client.enqueue("q", unique_key="b"),
+            return_exceptions=True,
+        )
+        self.assertEqual(self.calls, {"/v1/jobs/batch": 2})
+        for result in results:
+            assert isinstance(result, SystoleError)
+            self.assertTrue(result.outcome_unknown)
+            self.assertEqual(result.code, "invalid")
+
     async def test_refused_job_in_shared_request(self) -> None:
         async def reply(req: web.Request) -> web.Response:
             body = self.bodies[-1]
@@ -203,6 +248,7 @@ class Fake(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SystoleError) as caught:
                 await client.list_queues()
             self.assertEqual(caught.exception.code, "network")
+            self.assertIn("no answer", str(caught.exception))
 
     async def test_read_retries(self) -> None:
         async def reply(req: web.Request) -> web.Response:
@@ -213,6 +259,139 @@ class Fake(unittest.IsolatedAsyncioTestCase):
         self.reply = reply
         self.assertEqual(await self.client.list_queues(), [])
         self.assertEqual(self.calls["/v1/queues"], 2)
+
+    async def test_cancelled_save_reuses_the_computed_step(self) -> None:
+        deadline = asyncio.timeout(None)
+        saves: list[object] = []
+        effects = 0
+        finished = asyncio.Event()
+
+        async def reply(req: web.Request) -> web.Response:
+            if req.path == "/v1/claim":
+                return web.json_response({"jobs": [claim()] if self.calls[req.path] == 1 else []})
+            if req.path.endswith("/steps/pay"):
+                saves.append(self.bodies[-1]["result"])
+                if len(saves) == 1:
+                    deadline.reschedule(asyncio.get_running_loop().time())
+                    await self.closed.wait()
+                return web.json_response({"result": saves[0]})
+            finished.set()
+            return web.json_response({"results": [{"ok": True}]})
+
+        self.reply = reply
+        worker = self.worker()
+
+        @worker.handler("test")
+        async def handle(value: int, ctx: AsyncContext) -> object:
+            receipt: list[int] = []
+
+            async def pay() -> list[int]:
+                nonlocal effects
+                effects += 1
+                receipt.append(effects)
+                return receipt
+
+            with self.assertRaises(TimeoutError):
+                async with deadline:
+                    await ctx.step("pay", pay)
+            receipt.append(99)
+            return await ctx.step("pay", pay)
+
+        async with worker:
+            await asyncio.wait_for(finished.wait(), 5)
+        self.assertEqual((effects, saves, self.errors), (1, [[1], [1]], []))
+        self.assertEqual(self.bodies[-1]["jobs"][0]["result"], [1])
+
+    async def test_sync_step_retries_only_the_save(self) -> None:
+        finished = asyncio.Event()
+        effects: list[int] = []
+
+        async def reply(req: web.Request) -> web.Response:
+            if req.path == "/v1/claim":
+                return web.json_response({"jobs": [claim()] if self.calls[req.path] == 1 else []})
+            if req.path.endswith("/steps/pay"):
+                if self.calls[req.path] == 1:
+                    return refused("unauthorized", 401)
+                return web.json_response({"result": self.bodies[-1]["result"]})
+            finished.set()
+            return web.json_response({"results": [{"ok": True}]})
+
+        self.reply = reply
+        worker = self.worker()
+
+        @worker.handler("test")
+        def handle(value: int, ctx: Context) -> object:
+            with self.assertRaises(SystoleError):
+                ctx.step("pay", lambda: effects.append(1))
+            return ctx.step("pay", lambda: effects.append(2))
+
+        async with worker:
+            await asyncio.wait_for(finished.wait(), 5)
+        self.assertEqual((effects, self.errors), ([1], []))
+
+    async def test_unexpected_worker_loop_errors_end_run(self) -> None:
+        async def reply(req: web.Request) -> web.Response:
+            return web.json_response({"jobs": []})
+
+        self.reply = reply
+        for method in ("request", "events"):
+            with self.subTest(method=method):
+                worker = AsyncWorker(
+                    self.client, ["test"], on_error=lambda error, job: self.errors.append(error)
+                )
+                cause = RuntimeError(method)
+                with patch.object(self.client._http, method, side_effect=cause):
+                    task = asyncio.create_task(worker.run())
+                    try:
+                        _, pending = await asyncio.wait([task], timeout=2)
+                        self.assertFalse(pending)
+                        with self.assertRaises(RuntimeError) as caught:
+                            await task
+                        self.assertIs(caught.exception, cause)
+                        self.assertIn(cause, self.errors)
+                    finally:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+
+    async def test_closed_client_stops_the_worker(self) -> None:
+        ready = asyncio.Event()
+
+        async def reply(req: web.Request) -> web.Response:
+            ready.set()
+            return web.json_response({"jobs": []})
+
+        self.reply = reply
+        worker = AsyncWorker(
+            self.client, ["test"], poll_interval_ms=50, on_error=lambda error, job: self.errors.append(error)
+        )
+        task = asyncio.create_task(worker.run())
+        try:
+            await asyncio.wait_for(ready.wait(), 5)
+            await self.client.close()
+            _, pending = await asyncio.wait([task], timeout=3)
+            self.assertFalse(pending)
+            with self.assertRaisesRegex(RuntimeError, "closed") as caught:
+                await task
+            self.assertIn(caught.exception, self.errors)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_c1_controls_are_refused_before_sending(self) -> None:
+        async def reply(req: web.Request) -> web.Response:
+            return refused("invalid", 400)
+
+        self.reply = reply
+        for operation in (
+            self.client.enqueue("x\x80"),
+            self.client.enqueue("q", name="x\x85"),
+            self.client.enqueue("q", group="x\x9f"),
+            self.client.enqueue("q", unique_key="x\x90"),
+            self.client.signal("1", "x\x9b"),
+        ):
+            with self.subTest(call=operation), self.assertRaises(ValueError):
+                await operation
+        self.assertFalse(self.calls)
 
     async def test_lost_step_and_batched_completion(self) -> None:
         size = 32
@@ -545,6 +724,30 @@ class Fake(unittest.IsolatedAsyncioTestCase):
 
 
 class Units(unittest.IsolatedAsyncioTestCase):
+    def test_token_controls(self) -> None:
+        for token in ("test\n", "test\t", "test\x7f", "test\x85"):
+            with self.subTest(token=token), self.assertRaisesRegex(ValueError, "token"):
+                AsyncClient(token=token)
+        with patch.dict(os.environ, SYSTOLE_TOKEN="test\r"), self.assertRaises(ValueError):
+            Client()
+
+    def test_public_errors_round_trip(self) -> None:
+        errors = (
+            SystoleError("conflict", "already finished", 409),
+            SystoleError("network", "lost reply"),
+            JobError("bad input", retry=False, retry_in_ms=5),
+            LeaseLostError("expired"),
+            JobCancelledError("cancelled"),
+            WorkerStoppedError("stopped"),
+            SwallowedParkError("parked"),
+            WebhookVerificationError("bad signature"),
+        )
+        for error in errors:
+            with self.subTest(error=error):
+                for restored in (pickle.loads(pickle.dumps(error)), copy.copy(error), copy.deepcopy(error)):
+                    self.assertIs(type(restored), type(error))
+                    self.assertEqual((str(restored), vars(restored)), (str(error), vars(error)))
+
     async def test_event_boundaries(self) -> None:
         data = ': hi\r\nevent: ready\r\ndata: {"queue":\r\ndata: "é"}\r\n\r\ndata: ?\n\nevent: refresh\ndata: {}\n\n'.encode()
         for size in range(1, len(data) + 1):

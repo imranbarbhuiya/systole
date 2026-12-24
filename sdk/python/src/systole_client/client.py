@@ -62,6 +62,9 @@ class AsyncClient:
     def _job(self, job: NewJob) -> dict[str, object]:
         wire.check_name(job["queue"])
         body: dict[str, object] = dict(job)
+        for field in ("name", "group", "unique_key"):
+            if isinstance(value := body.get(field), str):
+                wire.check_controls(value, field)
         if isinstance(at := job.get("run_at"), datetime):
             body["run_at"] = int(at.timestamp() * 1000)
         validator = self._validators.get(job.get("name", ""))
@@ -150,12 +153,13 @@ class SyncCalls:
         self._pid = os.getpid()
         self._closed = False
 
-    def _check_process(self) -> None:
-        if os.getpid() != self._pid:
-            raise RuntimeError("Create a new client after fork")
+    @property
+    def inherited(self) -> bool:
+        return os.getpid() != self._pid
 
     def close(self) -> bool:
-        self._check_process()
+        if self.inherited:
+            return False
         with self._lock:
             if self._closed:
                 return False
@@ -164,7 +168,8 @@ class SyncCalls:
 
     def call(self, operation: Coroutine[Any, Any, T]) -> T:
         try:
-            self._check_process()
+            if self.inherited:
+                raise RuntimeError("Create a new client after fork")
             try:
                 current = asyncio.get_running_loop()
             except RuntimeError:
@@ -229,6 +234,8 @@ class Client:
         self.close()
 
     def close(self) -> None:
+        if self._calls.inherited:
+            return
         if threading.current_thread() is self._thread:
             raise RuntimeError("Cannot close a client from its event loop")
         if self._calls.close():

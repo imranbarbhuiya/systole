@@ -103,7 +103,7 @@ def enqueuer(http: Transport, keyed: bool) -> Batch[Enqueued]:
                 answer = await http.request("POST", "/v1/jobs/batch", _body(batch), repeatable=keyed)
                 jobs = enqueued_many(answer, len(batch))
         except SystoleError as exc:
-            if len(batch) > 1 and exc.code in ("invalid", "too_large"):
+            if len(batch) > 1 and not exc.outcome_unknown and exc.code in ("invalid", "too_large"):
                 # Only a definite refusal of the entire batch lets us isolate a bad job.
                 half = len(batch) // 2
                 await send(batch[:half])

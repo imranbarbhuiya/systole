@@ -10,6 +10,7 @@ import warnings
 from collections import Counter
 from collections.abc import Awaitable
 from concurrent.futures import CancelledError as FutureCancelled
+from typing import Any
 from unittest.mock import patch
 
 from aiohttp import ClientSession, web
@@ -81,6 +82,87 @@ class Shutdown(unittest.TestCase):
                 finally:
                     os._exit(code)
             self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 0)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_closing_an_inherited_client_is_harmless(self) -> None:
+        with Client() as client:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                child = os.fork()
+            if child == 0:
+                signal.alarm(3)
+                code = 1
+                try:
+                    client.close()
+                    with client:
+                        pass
+                    code = 0
+                finally:
+                    os._exit(code)
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 0)
+            self.assertTrue(client._thread.is_alive())
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_forked_child_does_not_stop_the_parent_worker(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig), warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                old = signal.signal(sig, signal.SIG_DFL)
+                try:
+                    with _signals(lambda: None):
+                        child = os.fork()
+                        if child == 0:
+                            os.kill(os.getpid(), sig)
+                            os._exit(1)
+                        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), -sig)
+                finally:
+                    signal.signal(sig, old)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_child_does_not_inherit_the_parent_asyncio_interrupt(self) -> None:
+        async def run() -> None:
+            with _signals(lambda: None), warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                child = os.fork()
+                if child == 0:
+                    try:
+                        signal.raise_signal(signal.SIGINT)
+                    except KeyboardInterrupt:
+                        os._exit(0)
+                    os._exit(1)
+                _, status = await asyncio.to_thread(os.waitpid, child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+
+        asyncio.run(run())
+
+    def test_only_the_first_signal_requests_shutdown(self) -> None:
+        seen: list[str] = []
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            seen.clear()
+            old = signal.signal(sig, lambda *_: seen.append("previous"))
+            try:
+                with _signals(lambda: seen.append("stop")):
+                    signal.raise_signal(sig)
+                    signal.raise_signal(sig)
+                self.assertEqual(seen, ["stop", "previous"])
+            finally:
+                signal.signal(sig, old)
+
+    def test_signal_during_sync_worker_startup(self) -> None:
+        install = signal.signal
+
+        def interrupt(sig: int, handler: Any) -> Any:
+            old = install(sig, handler)
+            if sig == signal.SIGTERM and getattr(handler, "__name__", "") == "_stop_all":
+                handler(sig, None)
+            return old
+
+        with Client() as client, patch.object(signal, "signal", interrupt):
+            worker = Worker(client, ["jobs"])
+            worker.run()
+            self.assertIsNone(worker._worker._claiming)
+            with self.assertRaises(RuntimeError):
+                worker.start()
 
     def test_native_signal_handlers_are_left_alone(self) -> None:
         with (
@@ -200,6 +282,58 @@ class Handlers(unittest.IsolatedAsyncioTestCase):
             alert = c.get_job(alerts[0].id)
             assert alert
             self.assertEqual(alert.payload, item.id)
+
+    async def test_invalid_keys_fail_once_before_any_effect(self) -> None:
+        effects: list[str] = []
+
+        @self.worker.handler()
+        async def job(key: str, ctx: AsyncContext) -> None:
+            await ctx.step(key, lambda: effects.append(key))
+
+        jobs = await self.client.enqueue_many(
+            [
+                {"queue": "q", "payload": key, "max_attempts": 2, "backoff": {"kind": "fixed", "base_ms": 1}}
+                for key in ("pay\x1f", "pay\x85", "x" * 191)
+            ]
+        )
+        await self.worker.start()
+        failed = [await until(self.client, item.id, "failed") for item in jobs]
+        self.assertEqual([job.attempt for job in failed], [1, 1, 1])
+        self.assertEqual(effects, [])
+        self.assertTrue(all(not job.steps for job in failed))
+
+    async def test_invalid_waits_leave_no_deadline_on_manual_retry(self) -> None:
+        fixed = False
+
+        @self.worker.handler()
+        async def wait(kind: str, ctx: AsyncContext) -> str:
+            if kind == "sleep":
+                await ctx.sleep("pause", 0 if fixed else 315_360_000_001)
+            else:
+                await ctx.wait_for_signal("go", 0 if fixed else 2**63)
+            return "done"
+
+        jobs = [await self.client.enqueue("q", kind, max_attempts=1) for kind in ("sleep", "signal")]
+        await self.worker.start()
+        failed = [await until(self.client, item.id, "failed") for item in jobs]
+        self.assertEqual([job.steps for job in failed], [[], []])
+        fixed = True
+        for item in jobs:
+            await self.client.retry(item.id)
+            self.assertEqual((await until(self.client, item.id)).result, "done")
+
+    async def test_invalid_retry_delay_fails_without_expiring_the_lease(self) -> None:
+        @self.worker.handler()
+        def job(delay: int, ctx: Context) -> None:
+            raise JobError("later", retry_in_ms=delay)
+
+        jobs = [await self.client.enqueue("q", delay) for delay in (-1, 315_360_000_001, 2**63)]
+        await self.worker.start()
+        async with asyncio.timeout(5):
+            for item in jobs:
+                failed = await until(self.client, item.id, "failed")
+                self.assertEqual(failed.attempt, 1)
+                self.assertIn("retry_in_ms", failed.error or "")
 
     async def test_bad_step_result_is_not_repeated(self) -> None:
         calls: list[int] = []

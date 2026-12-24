@@ -46,6 +46,9 @@ async function hold() {
     await post(`jobs/${id}/fail`, { lease, error: "?", hold: true, ...other }, 400, "invalid");
   }
   assert.deepEqual(await post(`jobs/${id}/fail`, { lease, error: "sent, no answer", hold: true }), { state: "held" });
+  // A heartbeat that was still on its way.
+  await post(`jobs/${id}/heartbeat`, { lease }, 409, "lease_lost");
+  assert.equal(await state(id), "held");
   await post(`jobs/${id}/settle`, "{", 400, "invalid");
   await post(`jobs/${id}/settle`, { lease }, 400, "invalid");
   assert.deepEqual(await post(`jobs/${id}/settle`, { result: [1] }), { state: "completed" });

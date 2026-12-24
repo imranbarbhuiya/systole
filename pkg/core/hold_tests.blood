@@ -75,8 +75,40 @@ test "a held job that its worker takes back can be held again" {
         let _ = tick(H + 107_000)?
         assert run(H + 108_000, .Fail { lease, error: "still unsure", retry: .Hold })? == Reply.Moved { state: .Held }
         assert detail(id)?.attempts == [Attempt { attempt: 1, worker: "w1", started_at: H, ended_at: H + 108_000, error: "still unsure" }]
-        assert run(H + 109_000, .Wait { lease, signal: .None, timeout_ms: 1_000 })? == Reply.Moved { state: .Waiting }
+    }
+}
+
+test "a worker that takes a held job back can let it wait" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(H, payment())?
+        let lease = take(H, "q")?.lease
+        let _ = tick(H + 30_000)?
+        assert run(H + 31_000, .Wait { lease, signal: .None, timeout_ms: 1_000 })? == Reply.Moved { state: .Waiting }
         assert job(id)?.attempt == 0 && detail(id)?.attempts.is_empty()
+    }
+}
+
+test "nothing that arrives late wakes a job that its worker held" {
+    provide { TestDb } {
+        migrate()?
+        let id = put(H, payment())?
+        let lease = take(H, "q")?.lease
+        let hold = Op.Fail { lease, error: "who knows", retry: .Hold }
+        assert run(H + 1, hold.clone())? == Reply.Moved { state: .Held }
+        let before = detail(id)?
+        let late: Vec<Op> = [
+            .Heartbeat { lease, lease_ms: 5_000, progress: .None }, .SaveStep { lease, key: "k", result: "1" },
+            .Wait { lease, signal: .None, timeout_ms: 1_000 }, .Fail { lease, error: "x", retry: .Policy }, hold,
+        ]
+        for op in late { assert run(H + 2, op.clone())? == refused(.LeaseLost) }
+        assert finish_one(H + 2, lease)? == .Some(.LeaseLost)
+        assert detail(id)? == before
+        assert run(H + 3, .Cancel { id })? == Reply.Moved { state: .Cancelled }
+        assert run(H + 3, .Heartbeat { lease, lease_ms: 5_000, progress: .None })? == refused(.LeaseLost)
+        assert run(H + 3, .Retry { id })? == Reply.Moved { state: .Ready }
+        assert run(H + 3, .Fail { lease: take(H + 3, "q")?.lease, error: "again", retry: .Hold })? == Reply.Moved { state: .Held }
+        assert [a.error.clone() for a in detail(id)?.attempts] == ["who knows", "again"]
     }
 }
 

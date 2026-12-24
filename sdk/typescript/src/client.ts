@@ -1,7 +1,7 @@
 import { Enqueuer } from "./enqueuer.ts";
 import { SystoleError } from "./errors.ts";
 import { Transport, type Call, type Fetch } from "./http.ts";
-import { checkName, decode, encode, segment } from "./json.ts";
+import { checkName, checkText, decode, encode, segment, type Json } from "./json.ts";
 import { validate, type JobDefinitions, type PayloadInput, type UntypedJobs } from "./schema.ts";
 import {
   Fields,
@@ -12,9 +12,11 @@ import {
   readSummary,
   type Backoff,
   type Enqueued,
+  type EnqueuedThen,
   type JobDetail,
   type JobState,
   type JobSummary,
+  type OnLost,
   type Queue,
   type Schedule,
 } from "./wire.ts";
@@ -49,9 +51,33 @@ export interface JobSettings {
   uniqueKey?: string | undefined;
   /** Counted from when the first job was created. */
   uniqueForMs?: number | undefined;
+  /**
+   * What to do when another job has the `uniqueKey`. `keep`, the default, leaves it as it is.
+   * `replace` gives it the values of the new one, as long as no worker has ever had it. Needs server 0.3.
+   */
+  onDuplicate?: "keep" | "replace" | undefined;
+  /**
+   * What to do when the worker or webhook that runs the job gets lost. `retry` is the default. With
+   * `hold` the job is `held` until a person decides, for work that must not silently run twice. An
+   * attempt that fails is tried again either way. Needs server 0.3.
+   */
+  onLost?: OnLost | undefined;
+}
+
+/** `finished` is completed, failed for good or cancelled. */
+export type When = "completed" | "finished";
+
+/** Which jobs have to be done first. */
+export interface After {
+  /** The ids of 1 to 1,000 jobs that exist. */
+  jobs: readonly string[];
+  /** Default `completed`. If a job fails instead, this one stays blocked, since a retry can still complete that job. */
+  when?: When | undefined;
 }
 
 export interface JobOptions extends JobSettings {
+  /** Keeps the job `blocked` until these are done. Not with `delayMs` or `runAt`. Needs server 0.3. */
+  after?: After | undefined;
   /** Not with `runAt`. */
   delayMs?: number | undefined;
   /** A `Date` or Unix milliseconds. */
@@ -78,7 +104,7 @@ export interface JobFilter {
   group?: string | undefined;
   queue?: string | undefined;
   /** `ready` includes `scheduled`. */
-  state?: JobState | undefined;
+  state?: Exclude<JobState, "unknown"> | undefined;
   name?: string | undefined;
   /** Only jobs older than this id: pass the last id of a page to get the next one. */
   before?: string | undefined;
@@ -140,7 +166,8 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
    * Adds a job. Jobs added while others are on their way share a request, but each succeeds or
    * fails on its own. If the network fails, it is tried again only when the job has a `uniqueKey`,
    * because otherwise a lost answer would mean a second job. Set `uniqueForMs` as well if the job
-   * could finish before the retry.
+   * could finish before the retry. With `onDuplicate: "replace"`, a second try can also undo what
+   * somebody else put into the job in between.
    */
   async enqueue(job: NewJob<Jobs>): Promise<Enqueued> {
     const body = await this.#jobBody(job);
@@ -153,17 +180,33 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
    */
   async enqueueMany(jobs: readonly NewJob<Jobs>[]): Promise<Enqueued[]> {
     if (jobs.length === 0) return [];
+    return new Fields(await this.#addMany(jobs)).list("jobs", readEnqueued);
+  }
+
+  /**
+   * Like `enqueueMany`, with one more job that runs after all of them. With `when: "finished"` it
+   * also runs if some of them fail or are cancelled. If a job of the batch is a duplicate, it waits
+   * for the job that was already there. After an empty batch it can run at once. Tried again after a
+   * network failure only when every job has a `uniqueKey`, the last one too. Needs server 0.3.
+   */
+  async enqueueManyThen(jobs: readonly NewJob<Jobs>[], then: NewJob<Jobs>, options: { when?: When | undefined } = {}): Promise<EnqueuedThen> {
+    if (jobs.length === 0) return { jobs: [], then: await this.enqueue(then) };
+    const answer = new Fields(await this.#addMany(jobs, { job: then, when: options.when }));
+    return { jobs: answer.list("jobs", readEnqueued), then: readEnqueued(answer.object("then")) };
+  }
+
+  async #addMany(jobs: readonly NewJob<Jobs>[], then?: { job: NewJob<Jobs>; when: When | undefined }): Promise<Json> {
     if (jobs.length > MAX_BATCH) throw new TypeError(`At most ${MAX_BATCH} jobs at a time, not ${jobs.length}`);
-    const bodies = await Promise.all(jobs.map((job) => this.#jobBody(job)));
+    const [bodies, last] = await Promise.all([Promise.all(jobs.map((job) => this.#jobBody(job))), then && this.#jobBody(then.job)]);
     const answer = await this.#transport.call({
       method: "POST",
       path: "/v1/jobs/batch",
-      body: encode({ jobs: bodies }),
-      repeatable: bodies.every((body) => body.unique_key !== undefined),
+      body: encode({ jobs: bodies, then: last && { job: last, when: then?.when } }),
+      repeatable: [...bodies, ...(last ? [last] : [])].every((body) => body.unique_key !== undefined),
     });
-    const added = new Fields(answer).list("jobs", readEnqueued);
-    if (added.length !== jobs.length) throw new SystoleError("unexpected_response", `The server answered for ${added.length} of ${jobs.length} jobs`);
-    return added;
+    const added = new Fields(answer).list("jobs", readEnqueued).length;
+    if (added !== jobs.length) throw new SystoleError("unexpected_response", `The server answered for ${added} of ${jobs.length} jobs`);
+    return answer;
   }
 
   /** Sends a signal to a job. It is kept if the job isn't waiting yet. The first one with a name wins. */
@@ -193,11 +236,44 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
       return new Fields(await this.#get(`/v1/jobs?${query}`)).list("jobs", readSummary);
     },
 
+    /**
+     * The job that has this `uniqueKey` now, or `null`. With `uniqueForMs` that can be a finished
+     * one. Needs server 0.3.
+     */
+    getByKey: async (queue: string, uniqueKey: string): Promise<JobSummary | null> => {
+      const query = new URLSearchParams({ queue: checkName("queue", queue), unique_key: checkText("uniqueKey", uniqueKey) });
+      return new Fields(await this.#get(`/v1/jobs?${query}`)).list("jobs", readSummary)[0] ?? null;
+    },
+
     /** Stops a job for good. A running handler sees its `ctx.signal` abort. */
     cancel: (id: string): Promise<JobState> =>
       this.#state({ method: "POST", path: `/v1/jobs/${segment("job id", id)}/cancel`, repeatable: false }),
 
-    /** Runs a failed, cancelled or completed job again. */
+    /**
+     * Cancels the job that has this `uniqueKey` now. Not tried again after a lost answer, because
+     * another job may have the key by then. Needs server 0.3.
+     */
+    cancelByKey: (queue: string, uniqueKey: string): Promise<JobState> => this.#byKey("cancel", queue, uniqueKey),
+
+    /**
+     * Lets a `scheduled` job go now, also one that waits for its next attempt. Not tried again after a
+     * lost answer, because that could cut short the wait after another failure. Needs server 0.3.
+     */
+    run: (id: string): Promise<JobState> =>
+      this.#state({ method: "POST", path: `/v1/jobs/${segment("job id", id)}/run`, repeatable: false }),
+
+    /** `run` for the job that has this `uniqueKey` now. Needs server 0.3. */
+    runByKey: (queue: string, uniqueKey: string): Promise<JobState> => this.#byKey("run", queue, uniqueKey),
+
+    /**
+     * Marks a `held` job as completed: you found out that it did its work. `jobs.retry` runs it again
+     * instead, and `jobs.cancel` cancels it. Not tried again after a lost answer, because the job may
+     * have been retried and held again by then. Needs server 0.3.
+     */
+    settle: (id: string, result?: unknown): Promise<JobState> =>
+      this.#state({ method: "POST", path: `/v1/jobs/${segment("job id", id)}/settle`, body: encode({ result }), repeatable: false }),
+
+    /** Runs a failed, cancelled, completed or held job again. */
     retry: (id: string): Promise<JobState> =>
       this.#state({ method: "POST", path: `/v1/jobs/${segment("job id", id)}/retry`, repeatable: false }),
   };
@@ -253,6 +329,11 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
     return new Fields(await this.#transport.call(call)).state();
   }
 
+  #byKey(action: "cancel" | "run", queue: string, uniqueKey: string): Promise<JobState> {
+    const body = encode({ queue: checkName("queue", queue), unique_key: checkText("uniqueKey", uniqueKey) });
+    return this.#state({ method: "POST", path: `/v1/jobs/${action}`, body, repeatable: false });
+  }
+
   /** `undefined` fields disappear when this becomes JSON, so the server's defaults apply. */
   async #jobBody(options: JobOptions & { name?: string | undefined; payload?: unknown }): Promise<{ unique_key: string | undefined; [field: string]: unknown }> {
     const job = { ...options }; // The caller may reuse the object for the next job while this one is checked.
@@ -261,7 +342,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
     // Check what the worker will receive, after JSON. Send the input, since the worker's validator
     // runs on that and may transform it.
     if (definition) await validate(`The payload of "${job.name}"`, definition, decode(encode(job.payload)));
-    const { runAt, backoff } = job;
+    const { runAt, backoff, after } = job;
     return {
       queue: checkName("queue", job.queue),
       group: job.group,
@@ -274,6 +355,9 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
       backoff: backoff && { kind: backoff.kind, base_ms: backoff.baseMs, max_ms: backoff.maxMs },
       unique_key: job.uniqueKey,
       unique_for_ms: job.uniqueForMs,
+      on_duplicate: job.onDuplicate,
+      on_lost: job.onLost,
+      after: after && { jobs: after.jobs, when: after.when },
     };
   }
 }

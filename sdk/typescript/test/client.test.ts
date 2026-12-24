@@ -31,7 +31,7 @@ test("a job keeps what it was enqueued with", async () => {
   assert.deepEqual(job.payload, { to: "ada@example.com" });
   assert.deepEqual([job.queue, job.name, job.state, job.priority, job.runAt], [queue, "welcome", "scheduled", 7, runAt]);
   assert.deepEqual([job.maxAttempts, job.backoff.kind, job.backoff.baseMs, job.uniqueKey], [2, "fixed", 5, "ada"]);
-  assert.deepEqual(await client.enqueue({ queue, uniqueKey: "ada" }), { id, duplicate: true });
+  assert.deepEqual(await client.enqueue({ queue, uniqueKey: "ada" }), { id, duplicate: true, replaced: false });
 });
 
 test("a batch is all or nothing, and lists page from the newest", async () => {

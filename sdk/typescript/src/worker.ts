@@ -8,6 +8,7 @@ import {
   SwallowedParkError,
   isBadRequest,
   WorkerStoppedError,
+  asksToHold,
 } from "./errors.ts";
 import { listen, type ServerEvent } from "./events.ts";
 import { byteLength, checkName, encode, whole } from "./json.ts";
@@ -82,7 +83,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     this.#options = options;
     this.#definitions = client.definitions;
     this.#transport = getTransport(client);
-    this.#api = new LeaseApi(this.#transport);
+    this.#api = new LeaseApi(this.#transport, this.#leaseMs);
     this.#completer = new Completer(this.#api, Math.min(this.#leaseMs / 2, 10_000));
   }
 
@@ -111,7 +112,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   /**
    * Stops claiming, and resolves when the running jobs are done. After `timeoutMs` (default 25 s) it
    * aborts their `ctx.signal`, gives them one more second and lets go of the rest, which run again
-   * elsewhere once their lease ends.
+   * elsewhere once their lease ends, or are `held` with `onLost: "hold"`.
    */
   stop(options: { timeoutMs?: number } = {}): Promise<void> {
     this.#stopped ??= this.#stop(options.timeoutMs ?? 25_000);
@@ -126,7 +127,8 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     for (const run of this.#runs.keys()) run.interrupt();
     if (await within(idle, GRACE_MS)) return;
     for (const run of this.#runs.keys()) {
-      this.#report(new WorkerStoppedError("The handler did not stop in time. The job runs again when its lease ends."), run);
+      const then = run.holdsWhenLost ? "is held" : "runs again";
+      this.#report(new WorkerStoppedError(`The handler did not stop in time. The job ${then} when its lease ends.`), run);
       run.close();
     }
   }
@@ -167,7 +169,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       const askedAt = monotonic();
       this.#lastClaim = askedAt;
       try {
-        const jobs = await this.#api.claim(this.#options.queues, limit, this.name, this.#leaseMs);
+        const jobs = await this.#api.claim(this.#options.queues, limit, this.name);
         failures = 0;
         for (const job of jobs) this.#begin(job, askedAt);
         if (jobs.length >= limit) this.#mayHaveWork = true;
@@ -207,18 +209,26 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   }
 
   async #run(run: Run, job: Claimed): Promise<void> {
+    const { signal: handlerSignal } = run.context;
+    const lease = run.leaseSignal;
+    try {
+      await run.ready(); // The answer to the claim may have taken longer than the lease.
+    } catch {
+      return lease.aborted ? this.#reportLost(run) : this.#putBack(run); // The handler never started.
+    }
     let outcome: { value: unknown } | { error: unknown };
     try {
       outcome = { value: await this.#handle(run, job) };
     } catch (error) {
       outcome = { error };
     }
+    const toldToStop = handlerSignal.aborted; // Not later: an abort from here on didn't cause the error.
     await run.settle();
 
-    const { signal: handlerSignal } = run.context;
-    const lease = run.leaseSignal;
-    // Work that is done is still sent when only our own clock ended the lease: the server decides.
-    if (lease.aborted && ("error" in outcome || !run.mayStillCount)) {
+    const hold = "error" in outcome && asksToHold(outcome.error);
+    // Work that is done, or may be, is still sent when only our own clock ended the lease: the server
+    // decides. Any other error may come from the abort itself, so it says nothing about the work.
+    if (lease.aborted && (("error" in outcome && !hold) || !run.mayStillCount)) {
       // Whatever the handler made of it, the job is no longer ours to complete or fail.
       if (lease.reason instanceof ParkSignal) {
         if (!("error" in outcome) || !causedBy(outcome.error, lease.reason)) {
@@ -230,17 +240,21 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
             run,
           );
         }
-      } else if (!(lease.reason instanceof JobCancelledError)) {
-        this.#report(lease.reason, run);
+      } else {
+        // The one thing worth hearing about a job that is gone. Other errors mostly repeat why it is.
+        if ("error" in outcome && hold) this.#report(outcome.error, run);
+        this.#reportLost(run);
       }
       return;
     }
 
     if ("error" in outcome) {
       const { error } = outcome;
-      if (handlerSignal.aborted && causedBy(error, handlerSignal.reason)) return this.#putBack(run);
-      this.#report(error, run);
       const { retry, retryInMs, note = "" } = retryOf(error);
+      // Cut off in the middle. For a job that must not silently run twice, that is as good as lost.
+      if (hold || (toldToStop && retry && run.holdsWhenLost)) return this.#hold(run, error, lease);
+      if (toldToStop && causedBy(error, handlerSignal.reason)) return this.#putBack(run);
+      this.#report(error, run);
       return this.#api.fail(run.lease, run.id, { error: describe(error) + note, ...(retry ? {} : { retry }), retryInMs }, lease);
     }
 
@@ -251,12 +265,26 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     } catch (error) {
       return this.#refuseResult(run, error, lease);
     }
+    const completion = { id: run.id, lease: run.lease, result };
     try {
-      await this.#completer.complete({ id: run.id, lease: run.lease, result }, lease);
+      // The result of a job that waits for us is sent until the server answers, and must not hold up others.
+      await (run.holdsWhenLost ? this.#api.completeAlone(completion, lease) : this.#completer.complete(completion, lease));
     } catch (error) {
       if (!isBadRequest(error)) throw error;
       return this.#refuseResult(run, error, lease);
     }
+  }
+
+  #reportLost(run: Run): void {
+    const { reason } = run.leaseSignal;
+    if (!(reason instanceof JobCancelledError)) this.#report(reason, run);
+  }
+
+  /** Nobody knows whether the work is done, so a person has to decide. */
+  async #hold(run: Run, error: unknown, lease: AbortSignal): Promise<void> {
+    this.#report(error, run);
+    await run.quiet();
+    await this.#api.hold(run.lease, run.id, describe(error), lease);
   }
 
   /** The work is done, so running it again would only repeat it. */

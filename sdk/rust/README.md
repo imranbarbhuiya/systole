@@ -42,8 +42,12 @@ async fn main() -> Result<(), systole::Error> {
 | Call | Does |
 |---|---|
 | `enqueue(job)`, `enqueue_many(jobs)` | Add one job, or up to 1,000, all or none |
+| `enqueue_many_then(jobs, then, when)` | The same, and one more job that runs after them |
 | `signal(id, name, &payload)` | Wake a job that waits for a signal |
 | `job(id)`, `jobs(filter)`, `cancel(id)`, `retry(id)` | |
+| `run_job(id)` | Start a delayed job now, or one that waits for its next retry |
+| `settle(id, &result)` | Complete a held job by hand |
+| `job_by_key(queue, key)`, `run_by_key(queue, key)`, `cancel_by_key(queue, key)` | The same for the job that has a `unique_key` now |
 | `queues()`, `queue(name)`, `update_queue(name, settings)` | Pause, cap, rate limit or push |
 | `schedules()`, `put_schedule(name, schedule)`, `delete_schedule(name)`, `run_schedule(name)` | Cron or fixed interval |
 
@@ -51,7 +55,15 @@ async fn main() -> Result<(), systole::Error> {
 
 **Retries.** Reads and other calls that are safe to repeat are tried again after a network failure. `enqueue` is only when the job has a `unique_key`: without one, a lost answer could mean two jobs, so you get the error and decide. The key blocks duplicates only until its job finishes: a retry after that adds a second job, unless `unique_for` covers the retries. A signal that is sent again after a lost answer can reach a later run of the same job, if somebody retried the job by hand in between. A call that never got a connection did nothing, so that is always tried again.
 
+`cancel`, `retry`, `run_job`, `settle` and the writes by key are not repeated after a lost answer, because by then they could hit something else: the next job with that key, or a later attempt. If `outcome_unknown()` is true, look at the job before you try again.
+
 **Groups.** `NewJob::group("customer-42")` with `QueueSettings::max_active_per_group(2)` keeps one customer from taking every worker. `JobFilter::new().queue("mail").group("customer-42")` lists their jobs. This needs server 0.2.
+
+The next two need server 0.3. Older ones refuse these options as `Code::Invalid`.
+
+**Replace a waiting job.** With `unique_key("digest:42").on_duplicate(OnDuplicate::Replace)`, a job that has this key and that no worker has had yet gets the new values, and the answer says `replaced`. Otherwise nothing changes, as without the option. The last write wins: a call that is repeated after a lost answer can undo values that somebody else wrote in between.
+
+**Run a job after others.** `after([a.id, b.id], When::Completed)` keeps a job `Blocked` until all of them have completed. If one fails or is cancelled, it stays blocked, because a retry can still complete that one. With `When::Finished` it runs however they ended, and its handler sees that in `ctx.info().after`. `after` can't go with a delay or in a schedule. `enqueue_many_then` adds a job after a whole batch. It is repeated after a lost answer only if every job and the last one have a `unique_key`.
 
 ## Worker
 
@@ -64,11 +76,36 @@ A handler takes any `Deserialize` payload and returns `JobResult<T>` with any `S
 
 **When a job has to stop**, because somebody cancelled it, another worker may have taken it over, or a shutdown ran out of time, `ctx.cancelled()` resolves with the reason. The handler can clean up and return. After `stop_grace` (default 3 s) its future is dropped where it waits.
 
-**Shutdown** starts when the future you give to `run_until` resolves. Running jobs may finish for `shutdown_timeout` (default 25 s). Those that don't are stopped as above and go back to the server without using an attempt. Wait for `run_until` to return. Dropping the worker instead loses the results it has not sent yet, and those jobs run again.
+**Shutdown** starts when the future you give to `run_until` resolves. Running jobs may finish for `shutdown_timeout` (default 25 s). Those that don't are stopped as above and go back to the server without using an attempt. A job with `OnLost::Hold` was cut off in the middle then, so it is `Held` instead, and a person has to decide: give `shutdown_timeout` enough time for such jobs. Only a result or a `JobError::fatal` from its handler still counts. Wait for `run_until` to return. Dropping the worker instead loses the results it has not sent yet, and those jobs run again.
 
 Use `tokio::task::spawn_blocking` for work that blocks. A handler that blocks its thread can't be stopped, and can hold up the heartbeats that keep its job.
 
 Pass `on_error` to send errors to your logger. By default they go to standard error.
+
+### When you don't know whether it happened
+
+A payment request that times out may have gone through. If a second try could pay twice, don't let the job run again by itself:
+
+```rust
+use systole::{Context, JobError, JobResult};
+
+# #[derive(Debug)] enum Refusal { NoAnswer, NoMoney }
+# impl std::fmt::Display for Refusal { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") } }
+# impl std::error::Error for Refusal {}
+# async fn pay(order: &str) -> Result<String, Refusal> { Ok(order.into()) }
+async fn payout(order: String, _ctx: Context) -> JobResult<String> {
+    match pay(&order).await {
+        Err(error @ Refusal::NoAnswer) => Err(JobError::outcome_unknown(error)),
+        answer => Ok(answer?), // It surely didn't happen, so an ordinary retry is fine.
+    }
+}
+```
+
+`JobError::outcome_unknown` makes the job `Held`. It stays so until somebody calls `settle`, `retry` or `cancel`. `?` passes it on. An error that you make from its text is an ordinary one again. The server has to hear of it, though: if it can't be reached until the lease is over, an ordinary job runs again. Only `OnLost::Hold` rules that out. `on_error` gets the error in any case, also when the job was cancelled meanwhile.
+
+The worker never decides this for you. Look for it where a request changes something elsewhere and you got no clear answer: a timeout, a closed connection, a 502 or 504 from a proxy, an `Error` whose `outcome_unknown()` is true, or a request that you dropped when `ctx.cancelled()` resolved. A server before 0.3 can't hold jobs, so there the job fails for good instead.
+
+For a worker that dies in the middle, add the job with `on_lost(OnLost::Hold)`. It is then held when its lease ends, instead of running again. Its last worker may still finish it, as long as nobody else settled it. So the worker lets such a handler go on through a network break, and sends its result when the server is back. No new step starts until then. In a handler, `ctx.info().on_lost` says which kind of job it is.
 
 ## Workflows
 
@@ -123,9 +160,9 @@ It refuses a request unless your server signed it within the last five minutes. 
 - Needs Rust 1.88 or newer. Raising that is a minor release.
 - Works with servers from 0.1.0. It ignores answer fields it doesn't know.
 
-## Example and tests
+## Examples and tests
 
-[`examples/approval.rs`](https://github.com/imranbarbhuiya/systole/blob/main/sdk/rust/examples/approval.rs) is a refund that a person has to approve.
+[`examples/approval.rs`](https://github.com/imranbarbhuiya/systole/blob/main/sdk/rust/examples/approval.rs) is a refund that a person has to approve. [`examples/payout.rs`](https://github.com/imranbarbhuiya/systole/blob/main/sdk/rust/examples/payout.rs) holds payouts whose outcome is unknown.
 
 The tests in the [repository](https://github.com/imranbarbhuiya/systole/tree/main/sdk/rust) run against a real server, which they also kill:
 
@@ -133,4 +170,4 @@ The tests in the [repository](https://github.com/imranbarbhuiya/systole/tree/mai
 SYSTOLE_BIN=/path/to/systole cargo test
 ```
 
-Set `SYSTOLE_OLD_SERVER=1` as well for a server before 0.2.
+For an older server, set `SYSTOLE_OLD_SERVER` to its version as well, such as `0.1.0`.

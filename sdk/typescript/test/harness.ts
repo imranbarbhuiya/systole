@@ -20,8 +20,14 @@ export interface Sent {
 export class Network {
   readonly sent: Sent[] = [];
   readonly #streams = new Set<() => void>();
-  /** `lost`: never arrives. `unanswered`: takes effect, but the answer is lost. */
-  fault: (request: Sent) => "lost" | "unanswered" | Promise<void> | undefined = () => undefined;
+  /**
+   * `lost`: never arrives. `unanswered`: takes effect, but the answer is lost. `late`: arrives after
+   * that. A promise holds up the answer, and a response comes back instead of the server's.
+   */
+  fault: (request: Sent) => "lost" | "unanswered" | { late: Promise<unknown> } | Promise<void> | Response | undefined = () => undefined;
+
+  /** Rewrites the text of an answer. */
+  answer: (request: Sent, text: string) => string = (_, text) => text;
 
   readonly fetch: Fetch = async (address, init) => {
     const { pathname, search } = new URL(address);
@@ -29,6 +35,8 @@ export class Network {
     this.sent.push(request);
     const fault = this.fault(request);
     if (fault === "lost") throw new TypeError("fetch failed");
+    if (fault instanceof Response) return fault;
+    if (typeof fault === "object" && "late" in fault) await fault.late;
     if (request.path.startsWith("/v1/events")) {
       const response = await fetch(address, init);
       // Aborting the request would let events that are on their way through on some runtimes.
@@ -44,7 +52,7 @@ export class Network {
       throw new TypeError("fetch failed");
     }
     await fault; // A slow answer.
-    return response;
+    return new Response(this.answer(request, await response.text()), { status: response.status });
   };
 
   cutStreams(): void {

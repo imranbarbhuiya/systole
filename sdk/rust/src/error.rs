@@ -139,9 +139,11 @@ impl Error {
         matches!(self.code(), Some(Code::LeaseLost | Code::NotFound))
     }
 
-    /// What is malformed or too large today is malformed or too large tomorrow.
+    /// What is malformed or too large today is malformed or too large tomorrow. A proxy in front of the
+    /// server may have a size limit of its own.
     pub(crate) fn permanent(&self) -> bool {
-        matches!(self, Error::InvalidInput(_) | Error::Decode { .. }) || matches!(self.code(), Some(Code::Invalid | Code::TooLarge))
+        matches!(self, Error::InvalidInput(_) | Error::Decode { .. } | Error::UnexpectedResponse { status: 413, .. })
+            || matches!(self.code(), Some(Code::Invalid | Code::TooLarge))
     }
 
     pub(crate) fn decode(what: impl Into<String>, source: serde_json::Error) -> Self {
@@ -268,7 +270,8 @@ pub enum StopReason {
     Cancelled,
     /// This worker no longer holds the job. Another one may be running it.
     LeaseLost,
-    /// The worker is shutting down and has waited long enough. The job will run again.
+    /// The worker is shutting down and has waited long enough. The job will run again, or is held if
+    /// it says so in [`on_lost`](crate::NewJob::on_lost).
     Shutdown,
     /// The job sleeps or waits for a signal. Only a task that outlived its handler sees this.
     Parked,
@@ -318,6 +321,8 @@ pub(crate) enum Retry {
     Backoff,
     In(Duration),
     Never,
+    /// Not until a person decides.
+    Hold,
 }
 
 /// What a handler returns.
@@ -343,7 +348,29 @@ impl JobError {
         JobError { source: error.into(), retry: Retry::Never }
     }
 
-    /// Tries again after `delay` instead of the job's own backoff, if attempts are left.
+    /// For a handler that can't tell whether its work happened, such as a payment request that got no
+    /// answer. The job is then [`Held`](crate::JobState::Held) until a person
+    /// [settles](crate::Client::settle), [retries](crate::Client::retry) or
+    /// [cancels](crate::Client::cancel) it. If the server can't be reached until the lease is over, it
+    /// doesn't hear of this, and only a job with [`OnLost::Hold`](crate::OnLost::Hold) is sure not to
+    /// run again. A server before 0.3 can't hold jobs, so there it fails for good.
+    ///
+    /// ```
+    /// # async fn send_money() -> Result<String, std::io::Error> { Ok(String::new()) }
+    /// use systole::{Context, JobError, JobResult};
+    ///
+    /// async fn payout(_: (), _ctx: Context) -> JobResult<String> {
+    ///     // With `?` alone, a lost answer would lead to a second payment.
+    ///     send_money().await.map_err(JobError::outcome_unknown)
+    /// }
+    /// ```
+    pub fn outcome_unknown(error: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
+        JobError { source: error.into(), retry: Retry::Hold }
+    }
+
+    /// Tries again after `delay` instead of the job's own backoff, if attempts are left. An error that
+    /// rules out another try stays as it is: one from [`fatal`](JobError::fatal) or
+    /// [`outcome_unknown`](JobError::outcome_unknown), or a request that the server will never take.
     ///
     /// ```
     /// use std::time::Duration;
@@ -353,7 +380,9 @@ impl JobError {
     /// ```
     #[must_use]
     pub fn retry_in(mut self, delay: Duration) -> Self {
-        self.retry = Retry::In(delay);
+        if !matches!(self.retry, Retry::Never | Retry::Hold) {
+            self.retry = Retry::In(delay);
+        }
         self
     }
 
@@ -425,10 +454,17 @@ impl fmt::Debug for JobError {
 }
 
 /// Checks a queue, job, step or signal name against the server's rules. `.` and `..` are refused
-/// too, because a URL can't carry them as a path segment.
+/// too, because a URL can't carry them as a path segment. Not for a unique key, which never is one.
 pub(crate) fn check_name(kind: &str, value: &str, max_bytes: usize) -> Result<(), Error> {
-    let bad = value.is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) || value == "." || value == "..";
-    if !bad {
+    if value == "." || value == ".." {
+        return Err(Error::InvalidInput(format!("the {kind} must not be {value:?}")));
+    }
+    check_text(kind, value, max_bytes)
+}
+
+/// Checks a name or a key against the server's rules.
+pub(crate) fn check_text(kind: &str, value: &str, max_bytes: usize) -> Result<(), Error> {
+    if !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control) {
         return Ok(());
     }
     let shown: String = value.chars().take(80).collect();
@@ -460,6 +496,14 @@ pub(crate) fn percent_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delay_does_not_overrule_a_decision() {
+        let after = |error: JobError| error.retry_in(Duration::from_secs(1)).retry;
+        assert_eq!(after("busy".into()), Retry::In(Duration::from_secs(1)));
+        assert_eq!(after(JobError::fatal("no")), Retry::Never);
+        assert_eq!(after(JobError::outcome_unknown("no answer")), Retry::Hold);
+    }
 
     #[test]
     fn names_follow_the_servers_rules() {

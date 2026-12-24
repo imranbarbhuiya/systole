@@ -18,7 +18,7 @@ Repository = "https://github.com/imranbarbhuiya/systole"
 [tool.mypy]
 strict = true
 python_version = "3.11"
-files = ["src", "tests", "bench.py"]
+files = ["src", "tests", "examples", "bench.py"]
 
 [tool.ruff]
 line-length = 110

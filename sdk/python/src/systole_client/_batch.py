@@ -6,7 +6,7 @@ from typing import Generic, TypeVar
 
 from ._http import Transport, backoff
 from ._wire import enqueued, enqueued_many, fields, refusal, unexpected
-from .errors import SystoleError
+from .errors import LeaseLostError, SystoleError
 from .models import Enqueued
 
 T = TypeVar("T")
@@ -16,6 +16,7 @@ T = TypeVar("T")
 class Item(Generic[T]):
     body: bytes
     future: asyncio.Future[T]
+    over: Callable[[], bool]
 
 
 def _body(items: list[Item[T]]) -> bytes:
@@ -39,12 +40,13 @@ class Batch(Generic[T]):
         self.closed = False
         self.scheduled = False
 
-    def add(self, body: bytes) -> asyncio.Future[T]:
+    def add(self, body: bytes, over: Callable[[], bool] = lambda: False) -> asyncio.Future[T]:
+        """`over` says when a failed try was the last one."""
         if self.closed:
             raise RuntimeError("Client closed")
         loop = asyncio.get_running_loop()
         future: asyncio.Future[T] = loop.create_future()
-        self.pending.append(Item(body, future))
+        self.pending.append(Item(body, future, over))
         if not self.scheduled and len(self.tasks) < self.parallel:
             self.scheduled = True
             loop.call_soon(self._start)
@@ -104,9 +106,10 @@ def enqueuer(http: Transport, keyed: bool) -> Batch[Enqueued]:
                 jobs = enqueued_many(answer, len(batch))
         except SystoleError as exc:
             exc._answer_lost |= answer_lost
-            if len(batch) > 1 and exc.code in ("invalid", "too_large"):
+            if len(batch) > 1 and (exc._bad_request or exc.code == "conflict"):
                 # The server added none of them. Halve until the bad job is alone with its error. After
-                # a lost answer the jobs have keys, or there would have been no second try.
+                # a lost answer the jobs have keys, or there would have been no second try. A conflict
+                # means that too many jobs wait for one that is in some `after`.
                 half = len(batch) // 2
                 await send(batch[:half], exc.outcome_unknown)
                 await send(batch[half:], exc.outcome_unknown)
@@ -143,7 +146,7 @@ def completer(http: Transport, timeout: float) -> Batch[None]:
                 return
             except SystoleError as exc:
                 if not exc.outcome_unknown and exc.code != "overloaded":
-                    if len(batch) > 1 and exc.code in ("invalid", "too_large"):
+                    if len(batch) > 1 and exc._bad_request:
                         half = len(batch) // 2
                         await send(batch[:half], unsure)
                         await send([item for item in batch[half:] if not item.future.done()], unsure)
@@ -151,6 +154,10 @@ def completer(http: Transport, timeout: float) -> Batch[None]:
                         _reject(batch, exc)
                     return
                 unsure |= exc.outcome_unknown
+                _reject(
+                    [item for item in batch if item.over()],
+                    LeaseLostError("No answer about the result came before the lease ended"),
+                )
                 await asyncio.sleep(backoff(failures, 0.1, 2))
                 failures += 1
                 batch = [item for item in batch if not item.future.done()]

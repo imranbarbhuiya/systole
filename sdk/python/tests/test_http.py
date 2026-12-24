@@ -558,9 +558,35 @@ class Fake(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(done.wait(), 6)
         await worker.stop()
         self.assertIsInstance(reason[0], LeaseLostError)
-        self.assertIn(reason[0], self.errors)
+        self.assertIsInstance(self.errors[-1], LeaseLostError)
         self.assertGreater(self.calls["/v1/jobs/1/heartbeat"], 1)
-        self.assertEqual(self.calls["/v1/complete"] + self.calls["/v1/jobs/1/fail"], 0)
+        # The result is offered once, since the server may still count the lease.
+        self.assertEqual((self.calls["/v1/complete"], self.calls["/v1/jobs/1/fail"]), (1, 0))
+
+    async def test_an_answer_about_the_result_counts_after_the_lease(self) -> None:
+        async def reply(req: web.Request) -> web.Response:
+            if req.path == "/v1/claim":
+                return web.json_response({"jobs": [claim()] if self.calls[req.path] == 1 else []})
+            if req.path == "/v1/complete":
+                await asyncio.sleep(0.8)
+                done.set()
+                return web.json_response({"results": [{"ok": True}]})
+            return cut(req)
+
+        self.reply = reply
+        done = asyncio.Event()
+        worker = self.worker(lease=2000)
+
+        @worker.handler("test")
+        async def handle(value: int, ctx: AsyncContext) -> str:
+            await asyncio.sleep(1.5)
+            return "done"
+
+        await worker.start()
+        await asyncio.wait_for(done.wait(), 6)
+        await worker.stop()
+        self.assertFalse([error for error in self.errors if isinstance(error, LeaseLostError)])
+        self.assertEqual(self.calls["/v1/complete"], 1)
 
     async def test_cut_stream_and_cancellation_hint(self) -> None:
         running = asyncio.Event()

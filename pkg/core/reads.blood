@@ -156,7 +156,8 @@ pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Err
 }
 
 /// Walk just this group's id index. Resolve each page by primary key so an
-/// absent group or sparse match cannot turn into a scan of jobs.
+/// absent group or sparse match cannot turn into a scan of jobs. bsqlite
+/// cannot trim ORDER BY on a rowid alias, hence the copy in list_id.
 priv fn list_group(queue: str, group: str, f: JobFilter, states: sql.Query, limit: i64)
     -> Vec<Job> needs { sql.Db } fails { sql.Error }
 {
@@ -164,8 +165,8 @@ priv fn list_group(queue: str, group: str, f: JobFilter, states: sql.Query, limi
     let before = f.before
     while jobs.len().to_i64() < limit {
         let want = limit - jobs.len().to_i64()
-        let cursor = sql.opt(before, { id => sql" AND job_id < $id" })
-        let ids = sql"SELECT job_id AS id FROM group_jobs WHERE group_name = $group AND queue = $queue $cursor ORDER BY job_id DESC LIMIT $want".query_as<IdRow>()?
+        let cursor = sql.opt(before, { id => sql" AND list_id < $id" })
+        let ids = sql"SELECT list_id AS id FROM group_jobs INDEXED BY group_list WHERE queue = $queue AND group_name = $group $cursor ORDER BY list_id DESC LIMIT $want".query_as<IdRow>()?
         for row in ids {
             let only = sql.where_all([
                 sql"id = ${row.id}", states.clone(),

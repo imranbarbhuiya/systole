@@ -30,7 +30,7 @@ priv fn move_group(mut lane: Lane, group: str, id: i64, from: Option<i64>, to: i
     let q = lane.name
     let place = if to == GROUPED { rank } else { -1 }
     if from is .None {
-        let _ = sql"INSERT INTO group_jobs(job_id, queue, group_name, rank) VALUES($id, $q, $group, $place)".exec()?
+        let _ = sql"INSERT INTO group_jobs(job_id, queue, group_name, rank, list_id) VALUES($id, $q, $group, $place, $id)".exec()?
     } else if from == .Some(GROUPED) || to == GROUPED {
         sane(sql"UPDATE group_jobs SET rank = $place WHERE job_id = $id".exec()? == 1)?
     }

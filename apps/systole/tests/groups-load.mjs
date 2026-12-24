@@ -46,8 +46,12 @@ try {
       const page = await api("GET", "jobs?queue=shared&group=absent");
       assert.equal(page.jobs.length, 0);
     });
+    const newest = await times(21, async () => {
+      const page = await api("GET", "jobs?queue=shared&group=busy&limit=1");
+      assert.equal(page.jobs[0].group, "busy");
+    });
     const change = await times(15, async () => { await cap(0); await cap(1); });
-    console.log(JSON.stringify({ held, median_ms: { claim_complete: claim, empty, filter, remove_restore: change } }));
+    console.log(JSON.stringify({ held, median_ms: { claim_complete: claim, empty, filter, newest, remove_restore: change } }));
   }
   await measure(0);
   for (let i = 0; i < backlog; i += 1000) await batch(Array(Math.min(1000, backlog - i)).fill(busy));

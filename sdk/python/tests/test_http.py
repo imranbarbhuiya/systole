@@ -1,0 +1,446 @@
+import asyncio
+import base64
+import hmac
+import time
+import unittest
+from collections import Counter
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any
+
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from systole import (
+    AsyncClient,
+    AsyncContext,
+    AsyncWorker,
+    Enqueued,
+    JobCancelledError,
+    LeaseLostError,
+    SystoleError,
+    WebhookVerificationError,
+    verify_webhook,
+)
+from systole._http import parse_events
+
+
+def refused(code: str, status: int) -> web.Response:
+    return web.json_response({"error": {"code": code, "message": "refused"}}, status=status)
+
+
+def claim(n: int = 1) -> dict[str, object]:
+    return dict(
+        id=str(n),
+        lease=f"{n}.1",
+        queue="test",
+        name="test",
+        group=None,
+        attempt=1,
+        max_attempts=2,
+        payload=n,
+        steps=[],
+        signals=[],
+        lease_until=30000,
+    )
+
+
+def cut(request: web.Request) -> web.Response:
+    assert request.transport
+    request.transport.close()
+    return web.Response()
+
+
+class Fake(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        asyncio.get_running_loop().set_debug(False)
+        self.calls: Counter[str] = Counter()
+        self.bodies: list[dict[str, Any]] = []
+        self.sockets: set[object] = set()
+        self.stream: Callable[[web.Request, web.StreamResponse], Awaitable[web.StreamResponse]] = self.hold
+        self.reply: Callable[[web.Request], Awaitable[web.StreamResponse]]
+        self.closed = asyncio.Event()
+        app = web.Application(client_max_size=16 * 1024 * 1024)
+        app.router.add_route("*", "/{path:.*}", self.route)
+        server = TestServer(app)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        self.addCleanup(self.closed.set)
+        self.url = str(server.make_url("/"))
+        self.client = AsyncClient(self.url, token="test")
+        self.addAsyncCleanup(self.client.close)
+        self.errors: list[Exception] = []
+
+    async def route(self, req: web.Request) -> web.StreamResponse:
+        self.calls[req.path] += 1
+        self.sockets.add(req.transport)
+        if req.can_read_body:
+            self.bodies.append(await req.json())
+        if req.headers.get("Authorization") != "Bearer test":
+            return refused("unauthorized", 401)
+        if req.path == "/v1/events":
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(req)
+            return await self.stream(req, response)
+        return await self.reply(req)
+
+    async def hold(self, req: web.Request, response: web.StreamResponse) -> web.StreamResponse:
+        await self.closed.wait()
+        return response
+
+    def worker(self, concurrency: int = 1, lease: int = 30000) -> AsyncWorker:
+        worker = AsyncWorker(
+            self.client,
+            ["test"],
+            concurrency=concurrency,
+            lease_ms=lease,
+            on_error=lambda error, job: self.errors.append(error),
+        )
+        self.addAsyncCleanup(worker.stop, 0)
+        return worker
+
+    async def test_lost_enqueue(self) -> None:
+        saved: list[dict[str, Any]] = []
+
+        async def reply(req: web.Request) -> web.Response:
+            body = self.bodies[-1]
+            jobs = body.get("jobs", [body])
+            if "unique_key" in jobs[0] and jobs[0] in saved:
+                return web.json_response({"id": "3", "duplicate": True})
+            saved.extend(jobs)
+            return cut(req)
+
+        self.reply = reply
+        a, b, c = await asyncio.gather(
+            self.client.enqueue("q", 1),
+            self.client.enqueue("q", 2),
+            self.client.enqueue("q", 3, unique_key="k"),
+            return_exceptions=True,
+        )
+        for exc in (a, b):
+            assert isinstance(exc, SystoleError)
+            self.assertEqual((exc.code, exc.outcome_unknown), ("network", True))
+        self.assertEqual(c, Enqueued("3", True))
+        self.assertEqual(sorted(j["payload"] for j in saved), [1, 2, 3])
+        self.assertEqual(self.calls["/v1/jobs/batch"], 1)
+        with self.assertRaises(SystoleError):
+            await self.client.enqueue_many([{"queue": "x"}, {"queue": "y", "unique_key": "k"}])
+        self.assertEqual(len(saved), 5)
+
+    async def test_refused_job_in_shared_request(self) -> None:
+        async def reply(req: web.Request) -> web.Response:
+            body = self.bodies[-1]
+            jobs = body.get("jobs", [body])
+            if any(job["payload"] == 37 for job in jobs):
+                return refused("invalid", 400)
+            rows = [dict(id=str(j["payload"]), duplicate=False) for j in jobs]
+            return web.json_response({"jobs": rows} if "jobs" in body else rows[0])
+
+        self.reply = reply
+        answers = await asyncio.gather(
+            *(self.client.enqueue("q", i) for i in range(128)), return_exceptions=True
+        )
+        for i, answer in enumerate(answers):
+            if i == 37:
+                assert isinstance(answer, SystoleError)
+                self.assertEqual(answer.code, "invalid")
+            else:
+                self.assertEqual(answer, Enqueued(str(i), False))
+        self.assertLess(len(self.bodies), 20)
+        self.assertEqual(len(self.sockets), 1)
+
+    async def test_foreign_answers_and_redirects(self) -> None:
+        for status, body in [
+            (502, "<html>"),
+            (200, "<html>"),
+            (200, "{}"),
+            (200, '{"id":3}'),
+            (503, '{"error":{"code":"unknown","message":"busy"}}'),
+            (502, '{"error":{"code":"invalid","message":"wrong status"}}'),
+            (307, "redirect"),
+        ]:
+
+            async def reply(req: web.Request) -> web.Response:
+                return web.Response(status=status, text=body, headers={"Location": self.url + "elsewhere"})
+
+            self.reply = reply
+            with self.assertRaises(SystoleError) as caught:
+                await self.client.enqueue("q")
+            self.assertEqual(caught.exception.code, "unexpected_response")
+            self.assertTrue(caught.exception.outcome_unknown)
+        self.assertEqual(self.calls, {"/v1/jobs": 7})
+
+    async def test_only_definite_overload_can_repeat_unkeyed_writes(self) -> None:
+        async def reply(req: web.Request) -> web.Response:
+            if self.calls[req.path] == 1:
+                return refused("overloaded", 503)
+            return refused("commit_unknown", 503)
+
+        self.reply = reply
+        with self.assertRaises(SystoleError) as caught:
+            await self.client.enqueue("q")
+        self.assertEqual((caught.exception.code, caught.exception.status), ("commit_unknown", 503))
+        self.assertTrue(caught.exception.outcome_unknown)
+        self.assertEqual(self.calls["/v1/jobs"], 2)
+
+    async def test_timeout_and_disconnected_delete(self) -> None:
+        async def reply(req: web.Request) -> web.Response:
+            if req.method == "DELETE":
+                return cut(req)
+            await self.closed.wait()
+            return web.json_response({"queues": []})
+
+        self.reply = reply
+        with self.assertRaises(SystoleError):
+            await self.client.delete_schedule("s")
+        self.assertEqual(self.calls["/v1/schedules/s"], 1)
+        async with AsyncClient(self.url, token="test", timeout=0.05, retries=0) as client:
+            with self.assertRaises(SystoleError) as caught:
+                await client.list_queues()
+            self.assertEqual(caught.exception.code, "network")
+
+    async def test_read_retries(self) -> None:
+        async def reply(req: web.Request) -> web.Response:
+            if self.calls[req.path] == 1:
+                return cut(req)
+            return web.json_response({"queues": []})
+
+        self.reply = reply
+        self.assertEqual(await self.client.list_queues(), [])
+        self.assertEqual(self.calls["/v1/queues"], 2)
+
+    async def test_lost_step_and_batched_completion(self) -> None:
+        size = 32
+        complete = asyncio.Event()
+        steps = 0
+        answers: list[list[dict[str, Any]]] = []
+
+        async def reply(req: web.Request) -> web.Response:
+            if req.path == "/v1/claim":
+                jobs = [claim(i) for i in range(size)] if self.calls[req.path] == 1 else []
+                return web.json_response({"jobs": jobs})
+            if req.path.endswith("/steps/save"):
+                if self.calls[req.path] == 1:
+                    return cut(req)
+                return web.json_response({"result": "saved"})
+            answers.append(self.bodies[-1]["jobs"])
+            if self.calls[req.path] == 1:
+                return cut(req)
+            if self.calls[req.path] == 3:
+                return web.json_response({"results": [{"ok": True}]})
+            complete.set()
+            return web.json_response(
+                {"results": [{"error": {"code": "lease_lost", "message": "old"}} for _ in answers[-1]]}
+            )
+
+        self.reply = reply
+        worker = self.worker(size)
+
+        @worker.handler("test")
+        async def handle(value: int, ctx: AsyncContext) -> object:
+            async def save() -> str:
+                nonlocal steps
+                steps += 1
+                return "input"
+
+            return await ctx.step("save", save) if value == 0 else value
+
+        await worker.start()
+        await asyncio.wait_for(complete.wait(), 4)
+        await worker.stop()
+        self.assertEqual(steps, 1)
+        self.assertEqual(answers[0], answers[1])
+        self.assertEqual(len(answers[0]), size - 1)
+        self.assertEqual(answers[-1][0]["result"], "saved")
+        self.assertEqual(self.calls["/v1/jobs/0/steps/save"], 2)
+        self.assertEqual(len(answers), 3)
+        self.assertEqual(self.errors, [])
+
+    async def test_lease_lost_stops_writes(self) -> None:
+        reason: list[BaseException | None] = []
+        done = asyncio.Event()
+
+        async def reply(req: web.Request) -> web.Response:
+            if req.path == "/v1/claim":
+                return web.json_response({"jobs": [claim()] if self.calls[req.path] == 1 else []})
+            return cut(req)
+
+        self.reply = reply
+        worker = self.worker(lease=2000)
+
+        @worker.handler("test")
+        async def handle(value: int, ctx: AsyncContext) -> str:
+            await ctx.wait_cancelled()
+            reason.append(ctx.reason)
+            done.set()
+            return "stale"
+
+        await worker.start()
+        await asyncio.wait_for(done.wait(), 6)
+        await worker.stop()
+        self.assertIsInstance(reason[0], LeaseLostError)
+        self.assertIn(reason[0], self.errors)
+        self.assertGreater(self.calls["/v1/jobs/1/heartbeat"], 1)
+        self.assertEqual(self.calls["/v1/complete"] + self.calls["/v1/jobs/1/fail"], 0)
+
+    async def test_cut_stream_and_cancellation_hint(self) -> None:
+        running = asyncio.Event()
+        cancelled = asyncio.Event()
+        reasons: list[BaseException | None] = []
+
+        async def stream(req: web.Request, response: web.StreamResponse) -> web.StreamResponse:
+            if self.calls[req.path] == 1:
+                await response.write(b'event: ready\ndata: {"que')
+                cut(req)
+                return response
+            await running.wait()
+            for chunk in (b"event: cancel", b"led\r", b'\ndata: {"id":"1"}\r\n\r', b"\n"):
+                await response.write(chunk)
+            await self.closed.wait()
+            return response
+
+        claimed = False
+
+        async def reply(req: web.Request) -> web.Response:
+            nonlocal claimed
+            if req.path.endswith("/heartbeat"):
+                return web.json_response({"cancelled": True, "lease_until": 0})
+            if self.calls["/v1/events"] >= 2 and not claimed:
+                claimed = True
+                return web.json_response({"jobs": [claim()]})
+            return web.json_response({"jobs": []})
+
+        self.reply = reply
+        self.stream = stream
+        worker = self.worker()
+
+        @worker.handler("test")
+        async def handle(value: int, ctx: AsyncContext) -> None:
+            running.set()
+            await ctx.wait_cancelled()
+            reasons.append(ctx.reason)
+            cancelled.set()
+
+        await worker.start()
+        await asyncio.wait_for(cancelled.wait(), 4)
+        await worker.stop()
+        self.assertEqual(self.calls["/v1/events"], 2)
+        self.assertEqual(self.calls["/v1/jobs/1/heartbeat"], 1)
+        self.assertIsInstance(reasons[0], JobCancelledError)
+        self.assertFalse(self.calls["/v1/complete"])
+
+    async def test_a_refused_lease_ends_the_handler(self) -> None:
+        stopped = asyncio.Event()
+
+        async def reply(req: web.Request) -> web.Response:
+            if req.path == "/v1/claim":
+                return web.json_response({"jobs": [claim()] if self.calls[req.path] == 1 else []})
+            return refused("lease_lost", 409)
+
+        self.reply = reply
+        worker = self.worker()
+
+        @worker.handler("test")
+        async def handle(value: int, ctx: AsyncContext) -> str:
+            try:
+                await ctx.progress(25)
+            finally:
+                stopped.set()
+            return "must not be saved"
+
+        await worker.start()
+        await asyncio.wait_for(stopped.wait(), 5)
+        await worker.stop()
+        self.assertEqual(len(self.errors), 1)
+        self.assertIsInstance(self.errors[0], LeaseLostError)
+        self.assertEqual(self.calls["/v1/complete"] + self.calls["/v1/jobs/1/fail"], 0)
+
+    async def test_stop_is_bounded_even_if_handler_ignores_cancellation(self) -> None:
+        running = asyncio.Event()
+        release = asyncio.Event()
+        returned = asyncio.Event()
+
+        async def reply(req: web.Request) -> web.Response:
+            return web.json_response({"jobs": [claim()]})
+
+        self.reply = reply
+        worker = self.worker()
+
+        @worker.handler("test")
+        async def handle(value: int, ctx: AsyncContext) -> str:
+            running.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            returned.set()
+            return "too late"
+
+        await worker.start()
+        await asyncio.wait_for(running.wait(), 5)
+        try:
+            await asyncio.wait_for(worker.stop(timeout=0), 4)
+            self.assertEqual(len(self.errors), 1)
+        finally:
+            release.set()
+        await asyncio.wait_for(returned.wait(), 4)
+        self.assertEqual(self.calls["/v1/complete"] + self.calls["/v1/jobs/1/fail"], 0)
+
+    async def test_stop_during_claim(self) -> None:
+        received = asyncio.Event()
+        release = asyncio.Event()
+
+        async def reply(req: web.Request) -> web.Response:
+            if req.path.endswith("claim"):
+                received.set()
+                await release.wait()
+                return web.json_response({"jobs": [claim()]})
+            return web.json_response({"state": "waiting"})
+
+        self.reply = reply
+        worker = self.worker()
+        await worker.start()
+        await asyncio.wait_for(received.wait(), 2)
+        stop = asyncio.create_task(worker.stop())
+        await asyncio.sleep(0)
+        release.set()
+        await stop
+        self.assertEqual(self.calls["/v1/jobs/1/wait"], 1)
+        self.assertEqual(self.bodies[-1], {"lease": "1.1", "timeout_ms": 1})
+        self.assertEqual(self.errors, [])
+
+
+class Units(unittest.IsolatedAsyncioTestCase):
+    async def test_event_boundaries(self) -> None:
+        data = ': hi\r\nevent: ready\r\ndata: {"queue":\r\ndata: "é"}\r\n\r\ndata: ?\n\nevent: refresh\ndata: {}\n\n'.encode()
+        for size in range(1, len(data) + 1):
+
+            async def chunks() -> AsyncIterator[bytes]:
+                for i in range(0, len(data), size):
+                    yield data[i : i + size]
+
+            events = [item async for item in parse_events(chunks())]
+            self.assertEqual(events, [("ready", {"queue": "é"}), ("refresh", {})])
+
+    def test_webhook(self) -> None:
+        body = '{"id":"1","queue":"q","name":"mail","attempt":1,"payload":"é"}'.encode()
+        secret = "whsec_" + base64.b64encode(b"test key").decode()
+
+        def sign(offset: int = 0, job_id: str = "1") -> dict[str, str]:
+            timestamp = str(int(time.time()) + offset)
+            digest = hmac.digest(b"test key", f"{job_id}.{timestamp}.".encode() + body, "sha256")
+            return {
+                "Webhook-ID": job_id,
+                "webhook-timestamp": timestamp,
+                "webhook-signature": "v1,invalid v1," + base64.b64encode(digest).decode(),
+            }
+
+        self.assertEqual(verify_webhook(["whsec_b2xk", secret], sign(), body).payload, "é")
+        for headers, raw in [
+            (sign(-500), body),
+            (sign(500), body),
+            (sign(), body + b" "),
+            (sign(0, "2"), body),
+            ({}, body),
+        ]:
+            with self.assertRaises(WebhookVerificationError):
+                verify_webhook(secret, headers, raw)

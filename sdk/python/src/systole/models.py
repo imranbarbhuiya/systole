@@ -1,0 +1,194 @@
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Generic, Literal, Required, TypeAlias, TypedDict, TypeVar
+
+JSON: TypeAlias = str | int | float | bool | None | list["JSON"] | dict[str, "JSON"]
+JobState = Literal["scheduled", "ready", "active", "waiting", "completed", "failed", "cancelled"]
+T = TypeVar("T")
+Validator: TypeAlias = Callable[[JSON], T]
+
+
+class BackoffOptions(TypedDict, total=False):
+    kind: Literal["fixed", "exponential"]
+    base_ms: int
+    max_ms: int
+
+
+class JobOptions(TypedDict, total=False):
+    group: str
+    name: str
+    priority: int
+    delay_ms: int
+    run_at: int | datetime
+    max_attempts: int
+    backoff: BackoffOptions
+    unique_key: str
+    unique_for_ms: int
+
+
+class NewJob(JobOptions, total=False):
+    queue: Required[str]
+    payload: object
+
+
+class JobFilter(TypedDict, total=False):
+    queue: str
+    group: str
+    state: JobState
+    name: str
+    before: str
+    limit: int
+
+
+class RateLimit(TypedDict):
+    limit: int
+    per_ms: int
+
+
+class Push(TypedDict):
+    url: str
+    secret: str
+
+
+class QueueSettings(TypedDict, total=False):
+    paused: bool
+    max_active: int
+    max_active_per_group: int
+    rate_limit: RateLimit | None
+    push: Push | None
+
+
+class ScheduleSettings(TypedDict, total=False):
+    cron: str
+    every_ms: int
+    timezone: str
+    paused: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Enqueued:
+    id: str
+    duplicate: bool
+
+
+@dataclass(frozen=True, slots=True)
+class JobInfo:
+    id: str
+    queue: str
+    group: str | None
+    name: str
+    attempt: int
+    max_attempts: int
+
+
+@dataclass(frozen=True, slots=True)
+class Backoff:
+    kind: Literal["fixed", "exponential"]
+    base_ms: int
+    max_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class JobSummary(JobInfo):
+    state: JobState
+    priority: int
+    run_at: int
+    worker: str | None
+    lease_until: int | None
+    backoff: Backoff
+    unique_key: str | None
+    schedule: str | None
+    created_at: int
+    started_at: int | None
+    finished_at: int | None
+    progress: int
+    error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Attempt:
+    attempt: int
+    worker: str
+    started_at: int
+    ended_at: int
+    error: str
+
+
+@dataclass(frozen=True, slots=True)
+class Step:
+    key: str
+    result: JSON
+
+
+@dataclass(frozen=True, slots=True)
+class Signal:
+    name: str
+    payload: JSON
+
+
+@dataclass(frozen=True, slots=True)
+class Job(JobSummary):
+    payload: JSON
+    result: JSON
+    attempts: list[Attempt]
+    steps: list[Step]
+    signals: list[Signal]
+
+
+@dataclass(frozen=True, slots=True)
+class Claim(JobInfo):
+    lease: str
+    payload: JSON
+    lease_until: int
+    steps: list[Step]
+    signals: list[Signal]
+
+
+@dataclass(frozen=True, slots=True)
+class SignalResult(Generic[T]):
+    timed_out: bool
+    payload: T | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Counts:
+    ready: int
+    active: int
+    waiting: int
+    completed: int
+    failed: int
+    cancelled: int
+
+
+@dataclass(frozen=True, slots=True)
+class Queue:
+    name: str
+    paused: bool
+    max_active: int
+    max_active_per_group: int
+    rate_limit: RateLimit | None
+    push: dict[str, str] | None
+    counts: Counts
+
+
+@dataclass(frozen=True, slots=True)
+class Schedule:
+    name: str
+    cron: str | None
+    every_ms: int | None
+    timezone: str | None
+    job: dict[str, JSON]
+    paused: bool
+    next_at: int
+    last_at: int | None
+    last_job: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PushedJob:
+    id: str
+    queue: str
+    name: str
+    attempt: int
+    payload: JSON

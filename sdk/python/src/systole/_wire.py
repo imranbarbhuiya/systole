@@ -1,0 +1,269 @@
+import json
+import re
+from collections.abc import Callable
+from dataclasses import fields as attributes
+from typing import TypeVar, cast, get_args
+from urllib.parse import quote
+
+from .errors import ErrorCode, JobError, SystoleError
+from .models import (
+    JSON,
+    Attempt,
+    Backoff,
+    Claim,
+    Counts,
+    Enqueued,
+    Job,
+    JobState,
+    JobSummary,
+    PushedJob,
+    Queue,
+    Schedule,
+    Signal,
+    Step,
+    Validator,
+)
+
+T = TypeVar("T")
+_STATES = frozenset(get_args(JobState))
+_STATUS = {
+    "invalid": 400,
+    "unauthorized": 401,
+    "not_found": 404,
+    "conflict": 409,
+    "lease_lost": 409,
+    "too_large": 413,
+    "overloaded": 503,
+    "commit_unknown": 503,
+}
+
+
+def check_name(value: str, limit: int = 200) -> str:
+    if not 0 < len(value.encode()) <= limit or value in (".", "..") or re.search(r"[\x00-\x1f\x7f]", value):
+        raise ValueError(f"Expected a name of 1 to {limit} bytes without control characters, got {value!r}")
+    return value
+
+
+def segment(name: str) -> str:
+    return quote(check_name(name), safe="")
+
+
+_encoder = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def encode(value: object) -> bytes:
+    return _encoder.encode(value).encode()
+
+
+def _invalid_number(value: str) -> None:
+    raise ValueError(value)
+
+
+_decoder = json.JSONDecoder(parse_constant=_invalid_number)
+
+
+def decode(data: bytes) -> JSON:
+    return cast(JSON, _decoder.decode(data.decode()))
+
+
+def validate(validator: Validator[T], value: JSON) -> T:
+    try:
+        return validator(value)
+    except Exception as error:
+        raise JobError(f"Invalid payload: {error}", retry=False) from error
+
+
+def unexpected(what: str) -> SystoleError:
+    return SystoleError("unexpected_response", f"Expected {what} in the server's answer")
+
+
+def refusal(data: JSON, status: int | None = None) -> SystoleError:
+    if isinstance(data, dict) and isinstance(error := data.get("error"), dict):
+        code, message = error.get("code"), error.get("message")
+        if (
+            isinstance(code, str)
+            and code in _STATUS
+            and isinstance(message, str)
+            and (status is None or _STATUS[code] == status)
+        ):
+            return SystoleError(cast(ErrorCode, code), message, status)
+    return SystoleError("unexpected_response", f"Unrecognized error (HTTP {status})", status)
+
+
+def fields(value: JSON) -> dict[str, JSON]:
+    if not isinstance(value, dict):
+        raise unexpected("an object")
+    return value
+
+
+def read(obj: dict[str, JSON], key: str, kind: type[T]) -> T:
+    value = obj.get(key)
+    if type(value) is not kind:
+        raise unexpected(key)
+    return value
+
+
+def optional(obj: dict[str, JSON], key: str, kind: type[T]) -> T | None:
+    return None if obj.get(key) is None else read(obj, key, kind)
+
+
+def items(obj: dict[str, JSON], key: str, parse: Callable[[dict[str, JSON]], T]) -> list[T]:
+    values = obj.get(key)
+    if not isinstance(values, list):
+        raise unexpected(key)
+    return [parse(fields(v)) for v in values]
+
+
+def state(obj: dict[str, JSON]) -> JobState:
+    value = read(obj, "state", str)
+    if value not in _STATES:
+        raise unexpected("a job state")
+    return cast(JobState, value)
+
+
+def ok(obj: dict[str, JSON]) -> None:
+    if obj.get("ok") is not True:
+        raise unexpected("ok")
+
+
+def enqueued(obj: dict[str, JSON]) -> Enqueued:
+    return Enqueued(read(obj, "id", str), read(obj, "duplicate", bool))
+
+
+def enqueued_many(obj: dict[str, JSON], count: int) -> list[Enqueued]:
+    jobs = items(obj, "jobs", enqueued)
+    if len(jobs) != count:
+        raise unexpected(f"{count} jobs")
+    return jobs
+
+
+def _step(obj: dict[str, JSON]) -> Step:
+    return Step(read(obj, "key", str), obj.get("result"))
+
+
+def _signal(obj: dict[str, JSON]) -> Signal:
+    return Signal(read(obj, "name", str), obj.get("payload"))
+
+
+def _attempt(obj: dict[str, JSON]) -> Attempt:
+    return Attempt(
+        read(obj, "attempt", int),
+        read(obj, "worker", str),
+        read(obj, "started_at", int),
+        read(obj, "ended_at", int),
+        read(obj, "error", str),
+    )
+
+
+def claim(obj: dict[str, JSON]) -> Claim:
+    try:
+        job_id = check_name(read(obj, "id", str))
+    except ValueError as error:
+        raise unexpected("a valid job id") from error
+    return Claim(
+        job_id,
+        read(obj, "queue", str),
+        optional(obj, "group", str),
+        read(obj, "name", str),
+        read(obj, "attempt", int),
+        read(obj, "max_attempts", int),
+        read(obj, "lease", str),
+        obj.get("payload"),
+        read(obj, "lease_until", int),
+        items(obj, "steps", _step),
+        items(obj, "signals", _signal),
+    )
+
+
+def summary(obj: dict[str, JSON]) -> JobSummary:
+    b = fields(obj.get("backoff"))
+    kind = read(b, "kind", str)
+    if kind not in ("fixed", "exponential"):
+        raise unexpected("backoff kind")
+    return JobSummary(
+        read(obj, "id", str),
+        read(obj, "queue", str),
+        optional(obj, "group", str),
+        read(obj, "name", str),
+        read(obj, "attempt", int),
+        read(obj, "max_attempts", int),
+        state(obj),
+        read(obj, "priority", int),
+        read(obj, "run_at", int),
+        optional(obj, "worker", str),
+        optional(obj, "lease_until", int),
+        Backoff(
+            "fixed" if kind == "fixed" else "exponential", read(b, "base_ms", int), read(b, "max_ms", int)
+        ),
+        optional(obj, "unique_key", str),
+        optional(obj, "schedule", str),
+        read(obj, "created_at", int),
+        optional(obj, "started_at", int),
+        optional(obj, "finished_at", int),
+        read(obj, "progress", int),
+        optional(obj, "error", str),
+    )
+
+
+def job(obj: dict[str, JSON]) -> Job:
+    overview = summary(obj)
+    attrs = {field.name: getattr(overview, field.name) for field in attributes(overview)}
+    return Job(
+        **attrs,
+        payload=obj.get("payload"),
+        result=obj.get("result"),
+        attempts=items(obj, "attempts", _attempt),
+        steps=items(obj, "steps", _step),
+        signals=items(obj, "signals", _signal),
+    )
+
+
+def queue(obj: dict[str, JSON]) -> Queue:
+    rate = fields(obj.get("rate_limit")) if obj.get("rate_limit") is not None else None
+    push = fields(obj.get("push")) if obj.get("push") is not None else None
+    counts = fields(obj.get("counts"))
+    return Queue(
+        read(obj, "name", str),
+        read(obj, "paused", bool),
+        read(obj, "max_active", int),
+        optional(obj, "max_active_per_group", int) or 0,
+        None if rate is None else {"limit": read(rate, "limit", int), "per_ms": read(rate, "per_ms", int)},
+        None if push is None else {"url": read(push, "url", str)},
+        Counts(
+            read(counts, "ready", int),
+            read(counts, "active", int),
+            read(counts, "waiting", int),
+            read(counts, "completed", int),
+            read(counts, "failed", int),
+            read(counts, "cancelled", int),
+        ),
+    )
+
+
+def schedule(obj: dict[str, JSON]) -> Schedule:
+    template = fields(obj.get("job"))
+    read(template, "queue", str)
+    optional(template, "group", str)
+    return Schedule(
+        read(obj, "name", str),
+        optional(obj, "cron", str),
+        optional(obj, "every_ms", int),
+        optional(obj, "timezone", str),
+        template,
+        read(obj, "paused", bool),
+        read(obj, "next_at", int),
+        optional(obj, "last_at", int),
+        optional(obj, "last_job", str),
+    )
+
+
+def pushed(obj: dict[str, JSON]) -> PushedJob:
+    if "payload" not in obj:
+        raise unexpected("payload")
+    return PushedJob(
+        read(obj, "id", str),
+        read(obj, "queue", str),
+        read(obj, "name", str),
+        read(obj, "attempt", int),
+        obj["payload"],
+    )

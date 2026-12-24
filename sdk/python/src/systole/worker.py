@@ -1,0 +1,353 @@
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import signal
+import threading
+import traceback
+import uuid
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from types import FrameType
+from typing import Any, Self, TypedDict, TypeVar, Unpack, cast
+
+from . import _wire as wire
+from ._batch import completer
+from ._http import backoff
+from ._run import AsyncContext, Context, Parked, Run
+from .client import AsyncClient, Client, run_sync
+from .errors import (
+    JobCancelledError,
+    JobError,
+    LeaseLostError,
+    SwallowedParkError,
+    SystoleError,
+    WorkerStoppedError,
+)
+from .models import JobInfo
+
+Handler = Callable[[Any, Context], object]
+AsyncHandler = Callable[[Any, AsyncContext], Awaitable[object]]
+H = TypeVar("H", bound=Handler | AsyncHandler)
+F = TypeVar("F", bound=Handler)
+_log = logging.getLogger("systole")
+
+
+class WorkerOptions(TypedDict, total=False):
+    concurrency: int
+    lease_ms: int
+    poll_interval_ms: int
+    name: str
+    on_error: Callable[[Exception, JobInfo | None], None]
+
+
+@contextmanager
+def _signals(stop: Callable[[], object]) -> Iterator[None]:
+    def handle(signum: int, frame: FrameType | None) -> None:
+        stop()
+
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = {sig: signal.signal(sig, handle) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, old in previous.items():
+            signal.signal(sig, old)
+
+
+def _positive(value: int, name: str, minimum: int = 1, maximum: int = 3600000) -> int:
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(f"Expected {name} between {minimum} and {maximum}")
+    return value
+
+
+class AsyncWorker:
+    def __init__(self, client: AsyncClient, queues: Sequence[str], **options: Unpack[WorkerOptions]):
+        if isinstance(queues, str) or not 1 <= len(queues) <= 100:
+            raise ValueError("Pass a list of 1 to 100 queues")
+        self._queues = [wire.check_name(q) for q in queues]
+        self.name = wire.check_name(options.get("name", "worker-" + uuid.uuid4().hex[:8]))
+        self._concurrency = _positive(options.get("concurrency", 10), "concurrency")
+        self._lease_ms = _positive(options.get("lease_ms", 30000), "lease_ms", 1000)
+        self._poll = _positive(options.get("poll_interval_ms", 15000), "poll_interval_ms") / 1000
+        self._on_error = options.get("on_error")
+        self._http = client._http
+        self._validators = client._validators
+        self._handlers: dict[str, Handler | AsyncHandler] = {}
+        self._pool = ThreadPoolExecutor(max_workers=self._concurrency, thread_name_prefix="systole-job")
+        self._completer = completer(self._http, min(10, self._lease_ms / 2000))
+        self._runs: dict[Run, asyncio.Task[None]] = {}
+        self._stopping = asyncio.Event()
+        self._wake = asyncio.Event()
+        self._work = True
+        self._claiming: asyncio.Task[None] | None = None
+        self._stream: asyncio.Task[None] | None = None
+        self._shutdown: asyncio.Task[None] | None = None
+
+    def handler(self, name: str = "") -> Callable[[H], H]:
+        """Register a handler by job name. Use no name for unnamed jobs."""
+
+        def register(fn: H) -> H:
+            if name in self._handlers:
+                raise ValueError(f"A handler for {name!r} is already registered")
+            self._handlers[name] = fn
+            return fn
+
+        return register
+
+    @property
+    def running(self) -> int:
+        return len(self._runs)
+
+    async def __aenter__(self) -> Self:
+        return await self.start()
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.stop()
+
+    async def start(self) -> Self:
+        if self._stopping.is_set():
+            raise RuntimeError("A stopped worker cannot start again")
+        if not self._claiming:
+            self._stream = asyncio.create_task(self._listen())
+            self._claiming = asyncio.create_task(self._claim_loop())
+        return self
+
+    async def run(self) -> None:
+        """Serve until stopped. In the main thread, SIGINT and SIGTERM request a clean stop."""
+        loop = asyncio.get_running_loop()
+        with _signals(lambda: loop.call_soon_threadsafe(self._stopping.set)):
+            await self.start()
+            try:
+                await self._stopping.wait()
+            finally:
+                await self.stop()
+
+    async def stop(self, timeout: float = 25) -> None:
+        if self._shutdown is None:
+            self._stopping.set()
+            self._wake.set()
+            self._shutdown = asyncio.create_task(self._drain(timeout))
+        await asyncio.shield(self._shutdown)
+
+    async def _drain(self, timeout: float) -> None:
+        if self._stream:
+            self._stream.cancel()
+            await asyncio.gather(self._stream, return_exceptions=True)
+
+        async def idle() -> None:
+            if self._claiming:
+                await self._claiming
+            if self._runs:
+                await asyncio.wait(self._runs.values())
+
+        done = asyncio.create_task(idle())
+        finished, _ = await asyncio.wait([done], timeout=timeout)
+        if not finished:
+            for run in self._runs:
+                run.interrupt(WorkerStoppedError("Worker stopping"))
+            finished, _ = await asyncio.wait([done], timeout=1)
+            if not finished:
+                for run, task in self._runs.items():
+                    reason = WorkerStoppedError(
+                        "Handler still running. The job will resume when its lease ends."
+                    )
+                    self._report(reason, run.job)
+                    run.close(reason)
+                    task.cancel()
+                done.cancel()
+        try:
+            await done
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await self._completer.close()
+            self._pool.shutdown(wait=False, cancel_futures=True)
+
+    def _report(self, error: Exception, job: JobInfo | None = None) -> None:
+        if self._on_error:
+            try:
+                self._on_error(error, job)
+            except Exception:
+                _log.exception("The worker's error callback raised an exception")
+        else:
+            about = f"Job {job.id}" if job else "Worker"
+            _log.error("%s: %s", about, error, exc_info=error)
+
+    async def _listen(self) -> None:
+        failures = 0
+        loop = asyncio.get_running_loop()
+        while not self._stopping.is_set():
+            opened = None
+            try:
+                async for event, data in self._http.events(self._queues):
+                    if event == "open":
+                        opened = loop.time()
+                    if event in ("open", "ready", "refresh"):
+                        self._work = True
+                        self._wake.set()
+                    elif event == "cancelled":
+                        for run in self._runs:
+                            if run.job.id == data.get("id"):
+                                run.check()
+            except SystoleError as error:
+                if not failures:
+                    self._report(error)
+            if opened is not None and loop.time() - opened > 5:
+                failures = 0
+            await asyncio.sleep(backoff(failures, 0.25, 15))
+            failures += 1
+
+    async def _claim_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        failures = 0
+        last = 0.0
+        while not self._stopping.is_set():
+            free = self._concurrency - self.running
+            if not free or not self._work:
+                self._wake.clear()
+                try:
+                    async with asyncio.timeout_at(last + self._poll if free else None):
+                        await self._wake.wait()
+                except TimeoutError:
+                    self._work = True
+                continue
+
+            self._work = False
+            limit = min(free, 100)
+            body = wire.encode(
+                {"queues": self._queues, "limit": limit, "worker": self.name, "lease_ms": self._lease_ms}
+            )
+            last = loop.time()
+            try:
+                answer = await self._http.request(
+                    "POST", "/v1/claim", body, retries=0, timeout=min(10, self._lease_ms / 1000)
+                )
+                jobs = wire.items(answer, "jobs", wire.claim)
+                if len(jobs) > limit:
+                    raise wire.unexpected("no more than the requested number of jobs")
+                failures = 0
+                for job in jobs:
+                    run = Run(self._http, job, self._lease_ms, last)
+                    self._runs[run] = asyncio.create_task(self._execute(run))
+                if len(jobs) == limit:
+                    self._work = True
+            except SystoleError as error:
+                if not failures:
+                    self._report(error)
+                self._work = True
+                try:
+                    async with asyncio.timeout(backoff(failures, 0.25, 15)):
+                        await self._stopping.wait()
+                except TimeoutError:
+                    pass
+                failures += 1
+
+    async def _handle(self, run: Run) -> object:
+        job = run.job
+        fn = self._handlers.get(job.name)
+        if fn is None:
+            raise JobError(f"No handler for {job.name!r}")
+        validator = self._validators.get(job.name)
+        payload = wire.validate(validator, job.payload) if validator is not None else job.payload
+        if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None)):
+            return await cast(AsyncHandler, fn)(payload, AsyncContext(run))
+        context = Context(run)
+        return await run.loop.run_in_executor(self._pool, cast(Handler, fn), payload, context)
+
+    async def _execute(self, run: Run) -> None:
+        try:
+            run.ensure_lease()
+            if self._stopping.is_set():
+                await run.write("wait", timeout_ms=1)
+                return
+            await self._finish(run)
+        except (Parked, JobCancelledError):
+            pass
+        except asyncio.CancelledError:
+            if isinstance(run.ended, LeaseLostError):
+                self._report(run.ended, run.job)
+        except Exception as error:
+            self._report(error, run.job)
+        finally:
+            run.close(LeaseLostError("The worker released the job"))
+            del self._runs[run]
+            self._wake.set()
+
+    async def _finish(self, run: Run) -> None:
+        failure: Exception | None = None
+        result: object = None
+        try:
+            result = await self._handle(run)
+        except Exception as error:
+            failure = error
+
+        async with run.parking:
+            run.settling = True
+        if isinstance(run.ended, Parked):
+            raise SwallowedParkError("Handler continued after parking. Its result was ignored.")
+        run.ensure_lease()
+        if failure is not None:
+            if isinstance(run.reason, WorkerStoppedError) and (
+                failure is run.reason or failure.__cause__ is run.reason
+            ):
+                await run.write("wait", timeout_ms=1)
+                return
+            self._report(failure, run.job)
+            retry = True
+            options: dict[str, object] = {}
+            if isinstance(failure, JobError):
+                retry = failure.retry
+                if retry and failure.retry_in_ms is not None:
+                    options["retry_in_ms"] = failure.retry_in_ms
+            elif isinstance(failure, SystoleError):
+                retry = failure.code not in ("invalid", "too_large")
+            text = "".join(traceback.format_exception(failure))[-4000:]
+            await run.write("fail", error=text, retry=retry, **options)
+            return
+
+        try:
+            body = wire.encode({"id": run.job.id, "lease": run.job.lease, "result": result})
+            if len(body) > 1024 * 1024:
+                raise ValueError("Result larger than 1 MiB")
+        except (ValueError, TypeError, RecursionError) as error:
+            self._report(error, run.job)
+            await run.write("fail", error=f"Can't save result: {error}", retry=False)
+            return
+        run.completion = self._completer.add(body)
+        await run.completion
+
+
+class Worker:
+    def __init__(self, client: Client, queues: Sequence[str], **options: Unpack[WorkerOptions]):
+        self._loop = client._loop
+        self._worker = AsyncWorker(client._client, queues, **options)
+        self.name = self._worker.name
+
+    def handler(self, name: str = "") -> Callable[[F], F]:
+        return self._worker.handler(name)
+
+    @property
+    def running(self) -> int:
+        return self._worker.running
+
+    def __enter__(self) -> Self:
+        return self.start()
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()
+
+    def start(self) -> Self:
+        run_sync(self._loop, self._worker.start())
+        return self
+
+    def run(self) -> None:
+        with _signals(lambda: self._loop.call_soon_threadsafe(self._worker._stopping.set)):
+            run_sync(self._loop, self._worker.run())
+
+    def stop(self, timeout: float = 25) -> None:
+        run_sync(self._loop, self._worker.stop(timeout))

@@ -161,7 +161,9 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
       body: encode({ jobs: bodies }),
       repeatable: bodies.every((body) => body.unique_key !== undefined),
     });
-    return new Fields(answer).list("jobs", readEnqueued);
+    const added = new Fields(answer).list("jobs", readEnqueued);
+    if (added.length !== jobs.length) throw new SystoleError("unexpected_response", `The server answered for ${added.length} of ${jobs.length} jobs`);
+    return added;
   }
 
   /** Sends a signal to a job. It is kept if the job isn't waiting yet. The first one with a name wins. */

@@ -1,7 +1,7 @@
 import { isBadRequest, SystoleError } from "./errors.ts";
 import { byteLength } from "./json.ts";
 import type { Completion, LeaseApi } from "./lease-api.ts";
-import { backoff, delay } from "./time.ts";
+import { backoff, delay, soon } from "./time.ts";
 
 const MAX_ITEMS = 1_000;
 /** Half of what the server takes. */
@@ -43,7 +43,7 @@ export class Completer {
       if (!this.#sending) {
         this.#sending = true;
         // Handlers that finish in the same turn share the first request.
-        setTimeout(() => void this.#send(), 0);
+        soon(() => void this.#send());
       }
     });
   }

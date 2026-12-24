@@ -6,7 +6,7 @@ A push touching `bench/**` on the `bench` branch runs one quick validation round
 
 ## Reproduce
 
-After placing the Linux Systole binary as described below (or selecting only external tools), run from this directory with Docker (including Buildx and cgroup v2), Python 3.10+, Node 24.19.0 and Go 1.27.5:
+After placing the Linux Systole binary as described below (or selecting only external tools), run from this directory with Docker (including Buildx and cgroup v2), Python 3.10+, Node 24.24.0 and Go 1.27.5:
 
 ```sh
 npm ci --ignore-scripts

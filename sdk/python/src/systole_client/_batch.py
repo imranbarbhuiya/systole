@@ -94,7 +94,7 @@ class Batch(Generic[T]):
 
 
 def enqueuer(http: Transport, keyed: bool) -> Batch[Enqueued]:
-    async def send(batch: list[Item[Enqueued]]) -> None:
+    async def send(batch: list[Item[Enqueued]], answer_lost: bool = False) -> None:
         try:
             if len(batch) == 1:
                 answer = await http.request("POST", "/v1/jobs", batch[0].body, repeatable=keyed)
@@ -103,11 +103,13 @@ def enqueuer(http: Transport, keyed: bool) -> Batch[Enqueued]:
                 answer = await http.request("POST", "/v1/jobs/batch", _body(batch), repeatable=keyed)
                 jobs = enqueued_many(answer, len(batch))
         except SystoleError as exc:
-            if len(batch) > 1 and not exc.outcome_unknown and exc.code in ("invalid", "too_large"):
-                # Only a definite refusal of the entire batch lets us isolate a bad job.
+            exc._answer_lost |= answer_lost
+            if len(batch) > 1 and exc.code in ("invalid", "too_large"):
+                # The server added none of them. Halve until the bad job is alone with its error. After
+                # a lost answer the jobs have keys, or there would have been no second try.
                 half = len(batch) // 2
-                await send(batch[:half])
-                await send(batch[half:])
+                await send(batch[:half], exc.outcome_unknown)
+                await send(batch[half:], exc.outcome_unknown)
                 return
             _reject(batch, exc)
             return

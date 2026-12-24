@@ -159,23 +159,84 @@ class Fake(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(caught.exception.outcome_unknown)
         self.assertEqual(list(self.calls.values()), [2] * 5)
 
-    async def test_ambiguous_batch_refusal_does_not_resubmit_individual_jobs(self) -> None:
+    async def test_a_bad_job_fails_alone_after_a_lost_answer(self) -> None:
         async def reply(req: web.Request) -> web.Response:
             if len(self.bodies) == 1:
                 return cut(req)
-            return refused("invalid", 400)
+            body = self.bodies[-1]
+            jobs = body.get("jobs", [body])
+            if any(job["payload"] == 1 for job in jobs):
+                return refused("invalid", 400)
+            rows = [dict(id=str(job["payload"]), duplicate=False) for job in jobs]
+            return web.json_response({"jobs": rows} if "jobs" in body else rows[0])
 
         self.reply = reply
-        results = await asyncio.gather(
-            self.client.enqueue("q", unique_key="a"),
-            self.client.enqueue("q", unique_key="b"),
-            return_exceptions=True,
+        good, bad, other = await asyncio.gather(
+            *(self.client.enqueue("q", i, unique_key=str(i)) for i in range(3)), return_exceptions=True
         )
-        self.assertEqual(self.calls, {"/v1/jobs/batch": 2})
-        for result in results:
-            assert isinstance(result, SystoleError)
-            self.assertTrue(result.outcome_unknown)
-            self.assertEqual(result.code, "invalid")
+        self.assertEqual((good, other), (Enqueued("0", False), Enqueued("2", False)))
+        assert isinstance(bad, SystoleError)
+        self.assertEqual((bad.code, bad.outcome_unknown), ("invalid", True))
+
+    async def test_a_step_can_be_tried_again_after_its_result_was_refused(self) -> None:
+        done = asyncio.Event()
+
+        async def reply(req: web.Request) -> web.Response:
+            if req.path == "/v1/claim":
+                return web.json_response({"jobs": [claim(1)] if self.calls[req.path] == 1 else []})
+            if req.path.endswith("/steps/save"):
+                if self.bodies[-1]["result"] == "big":
+                    return refused("too_large", 413)
+                return web.json_response({"result": self.bodies[-1]["result"]})
+            done.set()
+            return web.json_response({"results": [{"ok": True}]})
+
+        self.reply = reply
+        worker = self.worker()
+
+        @worker.handler("test")
+        async def handle(value: int, ctx: AsyncContext) -> object:
+            try:
+                return await ctx.step("save", lambda: "big")
+            except SystoleError:
+                return await ctx.step("save", lambda: "small")
+
+        await worker.start()
+        await asyncio.wait_for(done.wait(), 4)
+        await worker.stop()
+        self.assertEqual(self.bodies[-1]["jobs"][0]["result"], "small")
+        self.assertEqual(self.errors, [])
+
+    async def test_a_sleep_can_be_tried_again_after_its_save_was_cut_short(self) -> None:
+        done = asyncio.Event()
+
+        async def reply(req: web.Request) -> web.Response:
+            if req.path == "/v1/claim":
+                return web.json_response({"jobs": [claim(1)] if self.calls[req.path] == 1 else []})
+            if "/steps/" in req.path:
+                if self.calls[req.path] == 1:
+                    await asyncio.sleep(0.3)
+                return web.json_response({"result": self.bodies[-1]["result"]})
+            done.set()
+            return web.json_response({"state": "waiting"})
+
+        self.reply = reply
+        worker = self.worker()
+
+        @worker.handler("test")
+        async def handle(value: int, ctx: AsyncContext) -> object:
+            try:
+                async with asyncio.timeout(0.05):
+                    await ctx.sleep("nap", 60_000)
+            except TimeoutError:
+                await ctx.sleep("nap", 60_000)
+            return None
+
+        await worker.start()
+        await asyncio.wait_for(done.wait(), 4)
+        await worker.stop()
+        self.assertEqual(self.calls["/v1/jobs/1/wait"], 1)
+        self.assertEqual(self.errors, [])
 
     async def test_refused_job_in_shared_request(self) -> None:
         async def reply(req: web.Request) -> web.Response:

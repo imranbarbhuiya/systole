@@ -220,7 +220,12 @@ class Run:
             raise JobError(f"Can't save step {key!r}: {error}", retry=False) from error
 
     async def save(self, key: str) -> JSON:
-        answer = await self._write("steps/" + wire.segment(key), self.unsaved[key])
+        try:
+            answer = await self._write("steps/" + wire.segment(key), self.unsaved[key])
+        except SystoleError as error:
+            if error.code in ("invalid", "too_large"):
+                del self.unsaved[key]  # Never saved as it is. Other work may have a result that fits.
+            raise
         self.ensure_lease()
         self.steps[key] = answer["result"]
         del self.unsaved[key]
@@ -253,7 +258,11 @@ class Run:
             if deadline_key not in self.steps:
                 if deadline_key not in self.unsaved:
                     self.remember(deadline_key, self._now() + ms)
-                await self.save(deadline_key)
+                try:
+                    await self.save(deadline_key)
+                except BaseException:
+                    self.used.discard(deadline_key)  # The handler may ask again.
+                    raise
             deadline = self.steps[deadline_key]
             if type(deadline) is not int:
                 raise JobError(f"Invalid saved deadline for {key}", retry=False)

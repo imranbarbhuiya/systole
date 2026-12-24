@@ -90,6 +90,7 @@ jobs:
       - run: cargo publish --locked --dry-run
       - name: Test with the oldest Rust it supports
         run: cargo +1.88.0 test --locked --lib --test it
+
   python:
     strategy:
       fail-fast: false

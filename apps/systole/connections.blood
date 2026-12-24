@@ -2,8 +2,9 @@ namespace systole.app
 
 // The HTTP transport's whole-request timeout also covers time between
 // requests. Keep separate deadlines for the first header and for reuse.
+// Everything written so far can be sent in the middle of a download, so that isn't idle.
 @derive(Copy)
-priv enum Peer { First(u64), Busy, Get, Idle(u64), Stream }
+priv enum Peer { First(u64), Busy, Get, Idle(u64), Stream, Download }
 
 // The peer may already be gone. Leave close and deregistration to the reactor.
 priv fn disconnect(raw: i32) needs { std.os.Libc } {
@@ -70,7 +71,7 @@ priv layer Connections(limit: u64, peers: std.sync.Mutex<std.Map<i32,Peer>>): st
                 // Include a delimiter split across two reads.
                 let from = if before >= 3 { before - 3 } else { 0 }
                 if from > data.len || std.bytes.find(data,from,data.len,"\r\n\r\n") == data.len { return }
-            } else if !(peer is .Idle) { return }
+            } else if !(peer is .Idle | .Download) { return }
             table.insert(raw,if std.bytes.starts_with(data,"GET ") { Peer.Get } else { Peer.Busy })
         })
         n
@@ -91,6 +92,9 @@ priv layer Connections(limit: u64, peers: std.sync.Mutex<std.Map<i32,Peer>>): st
                 std.os.set_option(fd,std.os.SOL_SOCKET,std.os.SO_SNDBUF,8192) ?? fail std.sys.IoError { kind: .Denied, path: "" }
                 std.sync.Mutex.with(peers, |mut table: std.Map<i32,Peer>| { table.insert(raw,.Stream) })
                 stream = true
+            } else if std.bytes.find(data,0,end,"\r\nTransfer-Encoding: chunked") < end {
+                std.sync.Mutex.with(peers, |mut table: std.Map<i32,Peer>| { table.insert(raw,.Download) })
+                peer = .Download
             }
         }
         let n = std.sys.Net.send_from(fd,tx,from) catch {
@@ -107,7 +111,7 @@ priv layer Connections(limit: u64, peers: std.sync.Mutex<std.Map<i32,Peer>>): st
             disconnect(raw)
             return n
         }
-        if !stream && from + n == data.len && !std.bytes.starts_with(data,"HTTP/1.1 100") {
+        if !stream && !(peer is .Download) && from + n == data.len && !std.bytes.starts_with(data,"HTTP/1.1 100") {
             let now = std.sys.Clock.now()
             std.sync.Mutex.with(peers, |mut table: std.Map<i32,Peer>| { table.insert(raw,.Idle(now)) })
         }

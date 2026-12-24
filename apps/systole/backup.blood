@@ -1,0 +1,335 @@
+namespace systole.app
+
+// A copy of the running server's database, for `GET /v1/backup`.
+//
+// A reader holds a snapshot while the files are copied. SQLite then moves nothing from the log to
+// the main file that is newer than the snapshot, and doesn't start the log over. So the main file
+// and after it the log, up to any later moment, make a whole database, and writes go on meanwhile.
+// The copy lies beside the database, readable only by its owner. The log is folded into it, it is
+// checked, and it loses its name before the first byte is sent, so it is gone whatever happens to
+// the server or the connection after that. A copy that a crash leaves before is removed at the
+// next start.
+
+priv const UNFINISHED: str = ".backup-unfinished"
+priv const COPY_BYTES: u64 = 1_048_576
+/// What a backup leaves free. A commit that finds the disk full stops the server.
+priv const SPARE_BYTES: u64 = 67_108_864
+/// Commits fail once the log has a gigabyte of pages, and it can't shrink during the copy.
+priv const MAX_LOG_BYTES: u64 = 536_870_912
+/// Small enough that two fit in what the HTTP library queues.
+priv const PIECE_BYTES: u64 = 98_304
+priv const PIECES: u64 = 4
+/// How long a client may take no byte.
+priv const STALLED_NS: u64 = 60_000_000_000
+
+/// Tests fill the disk, stop the server and write in between.
+priv service Surroundings {
+    /// Bytes that the server may still write to the file's disk. `.None` if the system can't say.
+    fn free(fd: std.os.Fd) -> Option<u64>
+    /// Asked before each step. The backup gives up on `true`.
+    fn given_up() -> bool
+}
+
+priv enum BackupError {
+    NoRoom { need: u64, free: u64 },
+    LogTooLong,
+    GivenUp,
+    Failed { why: str },
+}
+
+priv fn broken(why: str) -> BackupError { BackupError.Failed { why: why.clone() } }
+
+/// Removes what a backup left that was cut off.
+priv fn remove_unfinished(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for suffix in ["","-wal","-shm","-journal"] {
+        let name = "$path$UNFINISHED$suffix"
+        // Also a link that leads nowhere.
+        if (try std.sys.Fs.lstat(name)).is_ok() { std.sys.Fs.remove(name)? }
+    }
+}
+
+priv fn check_room(to: std.os.Fd, need: u64) needs { Surroundings } fails { BackupError } {
+    let free = Surroundings.free(to) ?? return
+    if free < need + SPARE_BYTES { fail BackupError.NoRoom { need: need + SPARE_BYTES, free } }
+}
+
+/// Copies up to `len` bytes, or all there are. `log` is watched meanwhile.
+priv fn copy_file(from: std.os.Fd, to: std.os.Fd, len: u64, log: str) needs { std.sys.Fs, Surroundings } fails { BackupError, std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < len {
+        if Surroundings.given_up() { fail BackupError.GivenUp }
+        if file_size(log) > MAX_LOG_BYTES { fail BackupError.LogTooLong }
+        check_room(to,COPY_BYTES)?
+        buf.clear()
+        let n = std.sys.Fs.read_at(from,at,std.num.min(COPY_BYTES,len - at),mut buf)?
+        if n == 0 { break }
+        std.sys.Fs.write_all(to,buf)?
+        at += n
+    }
+}
+
+priv fn create_private(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNew,0o600)?
+}
+
+/// The generation of the log. Another one starts when everything in it is in the main file.
+priv fn log_header(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd,0,32,mut buf)?
+    buf.view_of().to_vec()
+}
+
+priv fn copy_files(path: str, copy: str) needs { std.sys.Fs, Surroundings } fails { BackupError, std.sys.IoError } {
+    let log = "$path-wal"
+    let from = std.sys.Fs.open(path,.Read)?
+    defer { std.sys.Fs.close_quiet(move from) }
+    let to = create_private(copy)?
+    defer { std.sys.Fs.close_quiet(move to) }
+    let len = std.sys.Fs.size(from)?
+    // The log once beside the copy and once folded into it.
+    check_room(to,len + 2 * file_size(log))?
+    copy_file(from,to,len,log)?
+    // The snapshot can lie wholly in the main file. The log may then start over once, and only once,
+    // because nothing gets into the main file any more. Half of each log would be neither.
+    for _ in 0..3 {
+        if !std.sys.Fs.exists(log)? { return }
+        let wal = std.sys.Fs.open(log,.Read)?
+        defer { std.sys.Fs.close_quiet(move wal) }
+        let before = log_header(wal)?
+        let out = create_private("$copy-wal")?
+        defer { std.sys.Fs.close_quiet(move out) }
+        copy_file(wal,out,std.sys.Fs.size(wal)?,log)?
+        if log_header(wal)? == before {
+            // It has grown since the first look, and is still to be folded in.
+            check_room(to,std.sys.Fs.size(out)?)?
+            return
+        }
+        std.sys.Fs.remove("$copy-wal")?
+    }
+    fail broken("the log kept starting over")
+}
+
+priv fn try_snapshot(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    errdefer { db.close() }
+    let _ = db.exec("BEGIN")?
+    let _ = db.query("SELECT version FROM schema_migrations")?
+    move db
+}
+
+/// A reader can find the log's locks taken while a commit starts it over.
+priv fn snapshot(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, Surroundings } fails { BackupError } {
+    for _ in 0..200 {
+        match move (try try_snapshot(path)) {
+            .Ok(db) => return move db,
+            .Err(bsqlite.Error.Busy) => (),
+            .Err(e) => fail broken("$e"),
+        }
+        if Surroundings.given_up() { fail BackupError.GivenUp }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail broken("the database stayed busy")
+}
+
+/// Holds the snapshot for as long as the files are being copied.
+priv fn copy_snapshot(path: str, copy: str) needs { std.sys.Fs, std.sys.Clock, Surroundings } fails { BackupError, std.sys.IoError } {
+    let pin = snapshot(path)?
+    defer pin.close()
+    copy_files(path,copy)?
+}
+
+/// Folds the log into the copy. Opening it this way checks every page, and `integrity_check` then
+/// compares the indexes with their tables.
+priv fn finish_copy(copy: str) needs { std.sys.Fs, std.sys.Clock } fails { BackupError, sql.Error } {
+    provide { sql.sqlite.Open(copy, readers: 1) } {
+        if sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?.busy != 0 { fail broken("the log could not be folded in") }
+        if sql.sqlite.Sqlite.pragma_str("integrity_check")? != "ok" { fail broken("the copy is damaged, and so may be the database") }
+    }
+}
+
+priv fn build_copy(path: str, copy: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock, Surroundings } fails { BackupError } {
+    try {
+        remove_unfinished(path)?
+        copy_snapshot(path,copy)?
+        if Surroundings.given_up() { fail BackupError.GivenUp }
+        finish_copy(copy)?
+        std.sys.Fs.open(copy,.Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail broken("$kind"),
+        BackupError.NoRoom { need, free } => fail BackupError.NoRoom { need, free },
+        BackupError.LogTooLong => fail BackupError.LogTooLong,
+        BackupError.GivenUp => fail BackupError.GivenUp,
+        BackupError.Failed { why } => fail broken(why),
+        e => fail broken("$e"),
+    }
+}
+
+/// Makes a copy and opens it. By then it has no name any more.
+priv fn make_backup(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock, Surroundings } fails { BackupError } {
+    let made = try build_copy(path,"$path$UNFINISHED")
+    if (try remove_unfinished(path)).is_err() {
+        if move made is .Ok(fd) { std.sys.Fs.close_quiet(move fd) }
+        fail broken("the copy could not be removed")
+    }
+    match move made { .Ok(fd) => move fd, .Err(e) => fail e }
+}
+
+priv enum Piece { Data(Vec<u8>), End, Broken }
+
+/// The one backup that may run, from its request to its last byte.
+priv struct Backup {
+    busy: std.sync.Atomic<bool>,
+    /// Which one it is. A connection that still asks for an earlier one gets nothing more.
+    turn: std.sync.Atomic<u64>,
+    /// Who gets it.
+    conn: std.sync.Atomic<u64>,
+    /// They have left.
+    gone: std.sync.Atomic<bool>,
+    /// They have taken the last piece.
+    taken: std.sync.Atomic<bool>,
+    pieces: std.sync.Channel<Piece>,
+}
+
+priv fn new_backup() -> Backup {
+    Backup {
+        busy: std.sync.Atomic.new<bool>(false), turn: std.sync.Atomic.new<u64>(0), conn: std.sync.Atomic.new<u64>(0),
+        gone: std.sync.Atomic.new<bool>(false), taken: std.sync.Atomic.new<bool>(false),
+        pieces: std.sync.Channel.new<Piece>(PIECES),
+    }
+}
+
+priv fn close_backup(move b: Backup) {
+    let Backup { pieces, .. } = move b
+    pieces.release()
+}
+
+priv layer Server(backup: Backup, handle: Control): Surroundings needs { Disk } {
+    fn free(fd: std.os.Fd) -> Option<u64> { disk_free(fd.borrow().raw_fd()) }
+    fn given_up() -> bool { backup.gone.load(.Acquire) || stopping(handle) }
+}
+
+/// Starts a backup for this request, unless one is running.
+priv fn ask_backup(backup: Backup, turns: std.sync.Channel<http.OffloadJob<http.Outcome>>, handle: Control, move job: http.OffloadJob<http.Outcome>) {
+    if backup.busy.swap(true,.AcqRel) {
+        let _ = job.complete(.Reply(response(error(409,"conflict","A backup is already running"))))
+        wake_server(handle)
+        return
+    }
+    backup.gone.store(false,.Release)
+    backup.taken.store(false,.Release)
+    backup.conn.store(job.conn().raw(),.Release)
+    if turns.try_send(move job) is .Err(e) {
+        backup.busy.store(false,.Release)
+        let back = match move e { .Full(j) => move j, .Closed(j) => move j }
+        let _ = back.complete(.Reply(response(overloaded())))
+        wake_server(handle)
+    }
+}
+
+priv fn backup_refused(e: BackupError) -> Answer {
+    match e {
+        .NoRoom { need, free } => error(409,"conflict","A backup needs $need free bytes beside the database, and there are $free"),
+        .LogTooLong => error(503,"overloaded","Too much was written during the backup. Try again when there is less to do"),
+        .GivenUp => overloaded(),
+        .Failed { why } => error(503,"overloaded","The backup failed: $why"),
+    }
+}
+
+priv fn backup_head() -> http.ResponseHead fails { http.InvalidHeader } {
+    http.ResponseHead.ok()
+        .with_content_type("application/vnd.sqlite3")?
+        .with_header("Content-Disposition","attachment; filename=\"systole-backup.db\"")?
+        .with_header("Cache-Control","no-store")?
+}
+
+/// Hands a piece to the reactor. `false` when nobody takes it any more.
+priv fn offer_piece(backup: Backup, handle: Control, move piece: Piece) -> bool needs { std.sys.Clock, Surroundings } {
+    let next = move piece
+    let since = std.sys.Clock.now()
+    while true {
+        if Surroundings.given_up() { return false }
+        match backup.pieces.try_send(move next) {
+            .Ok(_) => { wake_server(handle); return true },
+            .Err(e) => next = match move e { .Full(p) => move p, .Closed(_) => return false },
+        }
+        if std.sys.Clock.now() - since > STALLED_NS { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+priv fn send_copy(backup: Backup, handle: Control, copy: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Clock, Surroundings } fails { std.sys.IoError } {
+    let len = std.sys.Fs.size(copy)?
+    let at: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    while at < len {
+        buf.clear()
+        let n = std.sys.Fs.read_at(copy,at,std.num.min(PIECE_BYTES,len - at),mut buf)?
+        if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } }
+        if !offer_piece(backup,handle,.Data(buf.view_of().to_vec())) { return false }
+        at += n
+    }
+    if !offer_piece(backup,handle,.End) { return false }
+    let since = std.sys.Clock.now()
+    while !backup.taken.load(.Acquire) {
+        if Surroundings.given_up() || std.sys.Clock.now() - since > STALLED_NS { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}
+
+/// Makes the copy, answers and sends it.
+priv fn back_up(backup: Backup, handle: Control, path: str, move job: http.OffloadJob<http.Outcome>) -> BackedUp
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Surroundings }
+{
+    let copy = match move (try make_backup(path)) {
+        .Ok(fd) => move fd,
+        .Err(e) => {
+            if e is .Failed { why } { std.sys.Stdio.eprintln("Backup failed ($why)") }
+            let _ = job.complete(.Reply(response(backup_refused(e))))
+            wake_server(handle)
+            return if e is .GivenUp { BackedUp.Interrupted } else { BackedUp.Failed }
+        },
+    }
+    defer { std.sys.Fs.close_quiet(move copy) }
+    let turn = backup.turn.fetch_add(1,.AcqRel) + 1
+    let head = backup_head() ?? http.ResponseHead.ok()
+    let answered = job.complete(.Pull { head, flight: http.FlightId.new(turn) }).is_ok()
+    wake_server(handle)
+    if !answered { return .Interrupted }
+    let sent = send_copy(backup,handle,copy) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Backup failed ($kind)")
+            let _ = offer_piece(backup,handle,.Broken)
+            return .Failed
+        },
+    }
+    if sent { .Ok } else { .Interrupted }
+}
+
+priv fn backup_loop(turns: std.sync.Channel<http.OffloadJob<http.Outcome>>, backup: Backup, handle: Control, path: str, stats: std.sync.Mutex<Stats>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Disk }
+{
+    provide { Server(backup,handle) } {
+        while true {
+            let job = turns.recv() ?? break
+            backed_up(stats,back_up(backup,handle,path,move job))
+            // The reactor may still take a piece of this turn. It must not get one of the next.
+            let _ = backup.turn.fetch_add(1,.AcqRel)
+            while backup.pieces.try_recv().is_ok() {}
+            backup.busy.store(false,.Release)
+        }
+    }
+}
+
+/// The reactor's side. It never waits.
+priv fn pull_piece(backup: Backup, turn: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    if backup.turn.load(.Acquire) != turn { return .Abort }
+    match backup.pieces.try_recv() {
+        .Ok(.Data(bytes)) => { out.push_bytes(bytes); .More },
+        .Ok(.End) => { backup.taken.store(true,.Release); .Done },
+        .Ok(.Broken) => .Abort,
+        .Err(_) => .Wait,
+    }
+}

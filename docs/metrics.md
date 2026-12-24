@@ -40,6 +40,7 @@ A queue's counters appear with its first job after a start. The first 1,000 queu
 |---|---|---|
 | `systole_commit_seconds` | histogram | Time to commit a group of writes and flush it to disk |
 | `systole_webhook_deliveries_total{result}` | counter | Webhook requests. `ok`, `http_error` (any status but 2xx), `timeout`, `dns`, `refused_address`, `connect`, `tls`, `bad_reply` or `other` |
+| `systole_backups_total{result}` | counter | [Backups](backups.md). `ok` was sent to the end, `failed` was not made, and `interrupted` means that the client left or the server stopped |
 | `systole_event_streams` | gauge | Open event streams |
 | `systole_database_size_bytes` | gauge | Size of the database file |
 | `systole_wal_size_bytes` | gauge | Size of the write-ahead log beside it |
@@ -93,6 +94,13 @@ groups:
         expr: systole_jobs{state="held"} > 0
         annotations:
           summary: "{{ $value }} jobs in {{ $labels.queue }} are held. Check whether their work was done, then settle, retry or cancel them"
+
+      # Only if you take a backup every night.
+      - alert: SystoleBackupMissing
+        expr: sum by (instance) (increase(systole_backups_total{result="ok"}[26h])) < 0.5
+        for: 1h
+        annotations:
+          summary: "No backup of Systole for more than a day"
 
       - alert: SystoleDatabaseGrowing
         expr: |

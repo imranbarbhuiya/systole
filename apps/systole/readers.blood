@@ -34,7 +34,8 @@ priv fn read_metrics(stats: std.sync.Mutex<Stats>, hub: std.sync.Mutex<std.Map<u
 }
 
 priv fn reader(reads: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: Control, door: Door,
-               stats: std.sync.Mutex<Stats>, hub: std.sync.Mutex<std.Map<u64,Subscriber>>, about: Vitals)
+               stats: std.sync.Mutex<Stats>, hub: std.sync.Mutex<std.Map<u64,Subscriber>>, about: Vitals,
+               backup: Backup, turns: std.sync.Channel<http.OffloadJob<http.Outcome>>)
     needs { sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
 {
     while true {
@@ -47,6 +48,10 @@ priv fn reader(reads: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, han
                 wake_server(handle)
                 continue
             },
+        }
+        if route == BACKUP && req.method() is .Get {
+            ask_backup(backup,turns,handle,move job)
+            continue
         }
         if route == METRICS {
             let _ = job.complete(.Reply(read_metrics(stats,hub,about)))

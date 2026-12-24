@@ -172,7 +172,7 @@ priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, h
     }
 }
 
-priv layer Api(door: Door, queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, max_streams: u64, hub: std.sync.Mutex<std.Map<u64,Subscriber>>): http.Exchange {
+priv layer Api(door: Door, queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, max_streams: u64, hub: std.sync.Mutex<std.Map<u64,Subscriber>>, backup: Backup): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register(mut b)? }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -193,7 +193,12 @@ priv layer Api(door: Door, queries: http.OffloadQueue<http.Outcome>, mutations: 
         .Proceed
     }
 
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        pull_piece(backup,flight.raw(),mut out)
+    }
+
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id == BACKUP && meta.conn_id.raw() == backup.conn.load(.Acquire) { backup.gone.store(true,.Release) }
         std.sync.Mutex.with(hub, |mut subs: std.Map<u64,Subscriber>| { let _ = subs.remove(meta.conn_id.raw()) })
     }
 

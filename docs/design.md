@@ -186,6 +186,7 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `GET /healthz`, `/readyz`, `/metrics` | [Metrics](metrics.md) in Prometheus text |
 | `GET /` | Dashboard, embedded in the program |
 | `POST /mcp` | MCP server for agents |
+| `GET /v1/backup` | [A copy of the database](#backups). Only the main token |
 | `GET /v1/tokens`, `PUT/DELETE /v1/tokens/{name}` | [Tokens for apps](#tokens-for-apps). `PUT` takes `{"queues":["mail","billing-*"],"access":["enqueue","read"],"renew"?: bool}` |
 
 Enqueue body:
@@ -327,6 +328,18 @@ Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp
 - A scrape reads the `queues` rows and, for up to 1,000 queues with a ready job, seeks that job through `jobs_ready`: one row for each priority in use, among plain and grouped jobs apart. How many jobs a full group holds back doesn't matter. A job added with a `run_at` in the past sorts before others that waited longer, so behind one the seek reads up to 256 rows more for each priority. With more such jobs than that, the age can be too low.
 - Labels never hold a job's name, id or error.
 
+## Backups
+
+`GET /v1/backup` answers with a copy of the database, `application/vnd.sqlite3`. [How to use it](backups.md).
+
+- A reader of its own holds a snapshot while the main file and then the log are copied. SQLite moves nothing newer than the oldest reader's snapshot into the main file, so its pages stay whole for the copy, and the log only grows. If all of the log was already in the main file, the next commit may start it over once. The copy compares the log's header before and after, and takes the log again if it changed.
+- Automatic checkpoints stay on. Nothing has to be switched back after a failure: when the reader closes, they go on.
+- The log is copied last and up to its end at that time, so every commit from before the request is in the copy. A half-written frame at the end doesn't count, as after a crash.
+- The copy lies beside the database as `<database>.backup-unfinished`, mode 0600. The log is folded in there, then SQLite opens it with its full check and runs `integrity_check`. Before the first byte is sent the file loses its name, so nothing is left whatever happens later. The start removes what a crash leaves, after it has the lock.
+- One at a time, another gets a `conflict`. It is also a `conflict` if the disk lacks room for the main file, twice the log and 64 MiB, or runs short of it on the way: a commit that finds the disk full stops the server. It gives up with `overloaded` if the log passes 512 MiB, since commits fail at 1 GiB.
+- It gives up when the client leaves or takes nothing for a minute, and when the server stops. The answer is chunked and then ends without its last chunk, so the client can tell.
+- Without a main token it is a `conflict`, because any local program could take everything.
+
 ## MCP
 
 `POST /mcp` (streamable HTTP, JSON replies, no sessions) and `systole mcp` (stdio, talks to a running server). Tools: `list_queues`, `list_jobs`, `get_job`, `enqueue_job`, `retry_job`, `cancel_job`, `run_job`, `settle_job`, `pause_queue`, `resume_queue`, `send_signal`, `list_schedules`, `run_schedule`. Read tools carry `readOnlyHint`, `cancel_job` `destructiveHint`. Same auth as the API, and a token for an app sees only the tools it may use. JSON-RPC errors echo a readable string or number request id, otherwise the id is null.
@@ -340,10 +353,11 @@ systole enqueue <queue> [json] [--group G] [--name N] [--delay 5m] [--key K] [--
 systole queues | jobs [--queue Q] [--group G] [--key K] [--state S] | job <id>
 systole run <id> | retry <id> | cancel <id> | settle <id> [json]
 systole token add <name> --access A,A [--queue Q]... [--renew] | token list | token remove <name>
+systole backup <file> [--force]
 systole mcp | version
 ```
 
-`token add` for an existing name changes its rights. The caller's own token comes only from `SYSTOLE_TOKEN`, never a flag, because process lists show flags. Clients read the server from `SYSTOLE_URL`. `SIGTERM` stops claims, finishes the current group, answers what is waiting and exits 0.
+`token add` for an existing name changes its rights. `backup` writes to `<file>.part`, checks the length against the first page, flushes and only then gives it its name. It never replaces a file without `--force`, and never one that has a log or a server's lock beside it. The caller's own token comes only from `SYSTOLE_TOKEN`, never a flag, because process lists show flags. Clients read the server from `SYSTOLE_URL`. `SIGTERM` stops claims, finishes the current group, answers what is waiting and exits 0.
 
 ## Security
 
@@ -361,6 +375,8 @@ systole mcp | version
 - Power cut at every disk write (`std.sim.sim_fs_cut_sweep`): after reopening, the file holds every confirmed group whole, and at most the next one, compared row by row. It covers every op, ticks, retention, a checkpoint, wake-ups spread over transactions, and separate sweeps for the upgrades from migrations 1 and 2 and the first grouped enqueue, with the server's own settings. `PRAGMA integrity_check` is `ok`.
 - `kill -9` of the real server under load: every `201` is still there.
 - Tokens: every op that names a job, with a job of another queue in every state, answers as for an id that never was and writes nothing. Every route is tried with a token for another queue, from the route table itself, so a route without a case fails.
+- Backups: jobs added and checkpoints run between the steps of the copy. The copy has every job confirmed before, `integrity_check` is `ok`, and the log folds in again afterwards. A power cut at every disk write meanwhile leaves the original as after any other cut, and the next start removes the rest.
+- `node apps/systole/tests/backup.mjs ./systole`: backups under load, read by the SQLite inside Node, a server started from one, clients that leave, `SIGTERM` and `kill -9` in the middle.
 - Metrics: the model test also checks every group's counts and each queue's oldest ready job. Rolled-back groups count nothing.
 - Two workers, one job: only one current lease.
 - `node apps/systole/tests/outcomes.mjs ./systole`: held jobs, unique keys, `after` and `then` over HTTP, webhooks that are out while the server stops, and `kill -9` between the transactions of a wake-up.

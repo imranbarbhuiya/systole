@@ -10,6 +10,25 @@ priv extern service ProcessLimits {
     fn umask(mask: u32) -> u32 = "umask"
 }
 
+/// Apart from the others, since the backup calls it beside the rest of the server.
+priv shareable extern service Disk {
+    fn fstatvfs(fd: i32, mut out: DiskWords) -> i32 = "fstatvfs"
+}
+
+/// `struct statvfs`, which is shorter on every system.
+@repr(C)
+@derive(Copy)
+priv struct DiskWords { words: [u64; 32] }
+
+/// What the owner of the file can still write to its disk.
+priv fn disk_free(raw: i32) -> Option<u64> needs { Disk } {
+    let d = DiskWords { words: [0; 32] }
+    if Disk.fstatvfs(raw,mut d) != 0 { return .None }
+    // The blocks are counted in 32 bits on macOS and in 64 on Linux.
+    let blocks = if std.os.target() is .MacOs { d.words[3] & 0xffff_ffff } else { d.words[4] }
+    .Some(blocks.saturating_mul(d.words[1]))
+}
+
 priv const CONNECTIONS: u64 = 2048
 // Leave room for SQLite, the listener, wake pipes, signals and outgoing hooks.
 priv const RESERVED: u64 = 64

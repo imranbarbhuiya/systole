@@ -108,6 +108,10 @@ Or name the jobs: `./systole enqueue publish --after 12,13`. If one of them fail
 
 This prints the token once. To the app, all other queues and their jobs don't exist. There is also `work` for workers, `manage` to cancel, retry or pause, and `metrics`. `token list` shows what there is, and `token remove shop` ends it at once. [All the rules](docs/design.md#tokens-for-apps).
 
+## Backups
+
+`./systole backup copy.db` downloads a checked copy of the database while jobs go on (from 0.3.0, not released yet). [Every night, to other storage, and how to restore](docs/backups.md).
+
 ## What it promises
 
 - **A confirmed job is never lost.** The server answers only after the job is flushed to disk. Tests cut the power at every disk write, and kill the server under load.

@@ -3,7 +3,7 @@ namespace systole.app
 priv const VERSION: str = "0.2.0"
 
 priv fn usage() -> Stop {
-    Stop { message: "Usage: systole serve | enqueue <queue> [json] [--group G] [--name N] [--key K] [--on-duplicate keep|replace] [--delay 5m] [--on-lost retry|hold] [--after ID,ID] [--when completed|finished] | queues | jobs [--queue Q] [--group G] [--key K] [--state S] | job <id> | run <id> | retry <id> | cancel <id> | settle <id> [json] | token add <name> --access A,A [--queue Q]... [--renew] | token list | token remove <name> | mcp | version" }
+    Stop { message: "Usage: systole serve | enqueue <queue> [json] [--group G] [--name N] [--key K] [--on-duplicate keep|replace] [--delay 5m] [--on-lost retry|hold] [--after ID,ID] [--when completed|finished] | queues | jobs [--queue Q] [--group G] [--key K] [--state S] | job <id> | run <id> | retry <id> | cancel <id> | settle <id> [json] | token add <name> --access A,A [--queue Q]... [--renew] | token list | token remove <name> | backup <file> [--force] | mcp | version" }
 }
 
 priv fn duration(s: str) -> i64 fails { Stop } {
@@ -181,6 +181,7 @@ priv fn client(args: Vec<str>, token: str) needs { std.sys.Host } fails { Stop, 
     if parsed.scheme is .Https { fail Stop { message: "The CLI requires an http SYSTOLE_URL" } }
     provide { http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
         if cmd == "mcp" { stdio(base,token)?; return }
+        if cmd == "backup" { save_backup(args,base,token)?; return }
         let body = call_server(client_request(args,base)?,token)?
         std.sys.Stdio.write_out("$body\n")?
     }

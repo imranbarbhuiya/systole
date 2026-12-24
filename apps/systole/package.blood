@@ -3,7 +3,7 @@ Package {
     name: "systole.app"
     version: "0.2.0"
     entry: "systole.app.main"
-    ffi: Ffi { symbols: ["getrlimit", "setrlimit", "umask"] }
+    ffi: Ffi { symbols: ["getrlimit", "setrlimit", "umask", "fstatvfs"] }
     deps: [
         Dep { name: "systole.core", caps: [.Clock, .Fs] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }

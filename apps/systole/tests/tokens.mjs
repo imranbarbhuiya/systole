@@ -214,6 +214,7 @@ try {
     DELETE_TOKEN: async () => {
       for (const name of ["other", "nobody"]) await forbidden("DELETE", "/v1/tokens/" + name);
     },
+    BACKUP: () => forbidden("GET", "/v1/backup"),
   };
 
   const narrow = {};

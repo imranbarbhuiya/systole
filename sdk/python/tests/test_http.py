@@ -157,7 +157,7 @@ class Fake(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SystoleError) as caught:
             await self.client.list_queues()
         self.assertFalse(caught.exception.outcome_unknown)
-        self.assertEqual(list(self.calls.values()), [2] * 5)
+        self.assertEqual(list(self.calls.values()), [2] * (len(codes) + 1))
 
     async def test_a_bad_job_fails_alone_after_a_lost_answer(self) -> None:
         async def reply(req: web.Request) -> web.Response:

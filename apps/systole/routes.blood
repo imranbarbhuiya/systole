@@ -34,11 +34,12 @@ priv const SETTLE: u32 = 31
 priv const TOKENS: u32 = 32
 priv const PUT_TOKEN: u32 = 33
 priv const DELETE_TOKEN: u32 = 34
+priv const BACKUP: u32 = 35
 
 priv struct Route { method: http.Method, path: str, id: u32, need: Need }
 
 // tests/tokens.mjs reads this table, and fails for a route that it has no case for.
-priv const ROUTES: [Route; 34] = [
+priv const ROUTES: [Route; 35] = [
     Route { method: .Get, path: "/", id: ROOT, need: .Public },
     Route { method: .Get, path: "/healthz", id: HEALTH, need: .Public },
     Route { method: .Get, path: "/readyz", id: READY, need: .Valid },
@@ -73,6 +74,7 @@ priv const ROUTES: [Route; 34] = [
     Route { method: .Get, path: "/v1/tokens", id: TOKENS, need: .Main },
     Route { method: .Put, path: "/v1/tokens/{name}", id: PUT_TOKEN, need: .Main },
     Route { method: .Delete, path: "/v1/tokens/{name}", id: DELETE_TOKEN, need: .Main },
+    Route { method: .Get, path: "/v1/backup", id: BACKUP, need: .Main },
 ]
 
 priv fn need_of(route: u32) -> Need {

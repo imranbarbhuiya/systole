@@ -32,15 +32,15 @@ priv struct Config {
 priv struct Stop { message: str }
 
 priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<std.Map<u64,Subscriber>>,
-              peers: std.sync.Mutex<std.Map<i32,Peer>>, stats: std.sync.Mutex<Stats>, about: Vitals)
-    needs { std.sys.Host, std.tasks.Tasks, sql.Db, sql.sqlite.Sqlite, std.os.Libc, systole.core.Zones }
+              peers: std.sync.Mutex<std.Map<i32,Peer>>, stats: std.sync.Mutex<Stats>, about: Vitals, backup: Backup)
+    needs { std.sys.Host, std.tasks.Tasks, Disk, sql.Db, sql.sqlite.Sqlite, std.os.Libc, systole.core.Zones }
     fails { Stop, std.sys.IoError }
 {
     // On Linux new carrier threads must inherit the watched signal mask.
     let signals = std.sys.Signals.open([.Int,.Term])?
     defer { signals.close() ?? () }
     if config.workers == 0 || config.workers > http.WorkerPool.max_workers() ||
-        config.workers + 6 + MAX_DELIVERIES > std.tasks.Tasks.carrier_limit() {
+        config.workers + 7 + MAX_DELIVERIES > std.tasks.Tasks.carrier_limit() {
         fail Stop { message: "Invalid worker count for this host" }
     }
     let mutations = http.OffloadQueue.new<http.Outcome>(.{ max_in_flight: CONNECTIONS + 512 })
@@ -55,6 +55,10 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
     defer scheduler_done.close()
     let delivery_done = std.sync.WaitFlag.new()
     defer delivery_done.close()
+    let backup_done = std.sync.WaitFlag.new()
+    defer backup_done.close()
+    let turns = std.sync.Channel.new<http.OffloadJob<http.Outcome>>(1)
+    defer { turns.close_drain { move job => job.cancel() } }
     let wake = std.sync.Channel.new<bool>(512)
     defer wake.release()
     let reads = std.sync.Channel.new<Work>(64)
@@ -79,8 +83,8 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
         let writer_task = fork {
             provide { Outgoing(handle,notices) } { writer(stats,wake,ch,door,config.keep,handle) }
         }
-        let r1 = fork { reader(reads,ch,handle,door,stats,hub,about) }
-        let r2 = fork { reader(reads,ch,handle,door,stats,hub,about) }
+        let r1 = fork { reader(reads,ch,handle,door,stats,hub,about,backup,turns) }
+        let r2 = fork { reader(reads,ch,handle,door,stats,hub,about,backup,turns) }
         let workers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         for _ in 0u64..config.workers {
             let task = fork { decoder(writes,ch,handle,door,config.tls) }
@@ -90,7 +94,11 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
             push_loop(stats,wake,ch,handle,config.tls,scheduler_done)
             delivery_done.notify_all()
         }
-        let clean = provide { Connections(connections,peers), Lane(reads,writes,queries,mutations,handle), Api(door,queries,mutations,stream_limit(connections),hub), http.SseHub.None, http.PipeLane.None } {
+        let backups = fork {
+            backup_loop(turns,backup,handle,about.path,stats)
+            backup_done.notify_all()
+        }
+        let clean = provide { Connections(connections,peers), Lane(reads,writes,queries,mutations,handle), Api(door,queries,mutations,stream_limit(connections),hub,backup), http.SseHub.None, http.PipeLane.None } {
             try {
                 let router = http.compile_exchange()?
                 let session = http.ExchangeSession.new()
@@ -147,25 +155,32 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
         reads.close()
         r1.join_ok()
         r2.join_ok()
+        turns.close()
         ch.close()
         let committed = writer_task.join_ok()
         notices.close()
-        // A system resolver or connect call can outlive cancellation. Only
-        // transport tasks remain here. The scheduler, readers and writer have
-        // drained, so no task can access SQLite after the checkpoint.
-        if !delivery_done.wait_timeout(1_000_000_000) {
-            std.sys.Stdio.eprintln("Stopping with interrupted webhook deliveries")
+        // A system resolver or connect call can outlive cancellation, and checking a large copy
+        // takes a while. A backup lets go of the database before that. The scheduler, readers and
+        // writer have drained, so no task can access SQLite after the checkpoint.
+        let delivered = delivery_done.wait_timeout(1_000_000_000)
+        let copied = backup_done.wait_timeout(1_000_000_000)
+        if !delivered || !copied {
+            if !delivered { std.sys.Stdio.eprintln("Stopping with interrupted webhook deliveries") }
+            if !copied { std.sys.Stdio.eprintln("Stopping with an interrupted backup") }
+            // The next start removes it too, if this can't.
+            remove_unfinished(about.path) ?? ()
             if clean && committed && (try checkpoint()).is_ok() {
                 std.sys.Process.exit(0)
             } else { std.sys.Process.exit(1) }
         }
         delivery.join_ok()
+        backups.join_ok()
         clean && committed
     }
     if !ok { fail Stop { message: "Server stopped" } }
 }
 
-priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks, ProcessLimits, std.os.Libc }
+priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks, ProcessLimits, Disk, std.os.Libc }
     fails { sql.Error, std.sys.IoError, Stop }
 {
     if !can_bind(config.addr,token) { fail Stop { message: "Set SYSTOLE_TOKEN to listen outside 127.0.0.1" } }
@@ -183,6 +198,7 @@ priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks,
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking) ?? fail Stop { message: "Data file is locked" }
 
     protect(path,file,lock)?
+    remove_unfinished(path)?
 
     // Only open a locally owned Systole database. On a 98 MiB, 100k-row file with two
     // readers, sh apps/systole/tests/open.sh measured 72 ms warm vs 0.8 ms trusted. Skip the full tree walk
@@ -196,16 +212,18 @@ priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks,
             defer { let _ = peers.into_inner() }
             let counts = std.sync.Mutex.new(stats()?)
             defer { let _ = counts.into_inner() }
+            let backup = new_backup()
+            defer close_backup(move backup)
             let door = open_door(token)?
             defer close_door(move door)
-            serve(config,door,connections,hub,peers,counts,Vitals { path: path.clone(), started_ms: now_ms() })?
+            serve(config,door,connections,hub,peers,counts,Vitals { path: path.clone(), started_ms: now_ms() },backup)?
         }
         checkpoint()?
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ProcessLimits, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ProcessLimits, Disk, std.os.Libc } {
         let token = std.sys.Env.var("SYSTOLE_TOKEN") ?? ""
         let args = std.os.args()
         try {

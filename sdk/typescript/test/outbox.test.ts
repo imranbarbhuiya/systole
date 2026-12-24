@@ -78,6 +78,8 @@ test("add checks payloads and types like enqueue", async () => {
   const run: RunSql = async (_sql, params) => void ran.push(params);
   await outbox.add(run, { queue: "q", name: "welcome", payload: { to: "ada" }, uniqueKey: "a", uniqueForMs: 60_000 });
   assert.deepEqual(ran, [['{"queue":"q","name":"welcome","payload":{"to":"ada"}}', "a", "60000", ""]]);
+  // Unlike a queue, a key is never a part of a path.
+  await outbox.add(run, { queue: "q", name: "welcome", payload: { to: "ada" }, uniqueKey: "..", uniqueForMs: 60_000 });
   // @ts-expect-error A payload of another job.
   await outbox.add(run, { queue: "q", name: "welcome", payload: { width: 1 } });
   // @ts-expect-error A key without a window.
@@ -87,7 +89,7 @@ test("add checks payloads and types like enqueue", async () => {
   // @ts-expect-error An unknown job.
   await assert.rejects(outbox.add(run, { queue: "q", name: "other" }), /not one of the defined jobs/);
   await assert.rejects(outbox.add(run, { queue: "q", name: "resize", payload: { width: "1" as unknown as number } }), /width: expected a number/);
-  assert.equal(ran.length, 2);
+  assert.equal(ran.length, 3);
 });
 
 test("a table can have a name that SQL reserves", real, async (t) => {

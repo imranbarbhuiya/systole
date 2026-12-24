@@ -14,6 +14,7 @@ import {
   type JobContext,
   type JobState,
 } from "../src/index.ts";
+import { asksToHold } from "../src/errors.ts";
 import { Network, newQueue, sleep, until, work } from "./harness.ts";
 import { Server, binary } from "./server.ts";
 
@@ -26,17 +27,6 @@ const fast = { kind: "fixed", baseMs: 1 } as const;
 const connect = (network = new Network()) => new Systole({ url: server.url, token: "", fetch: network.fetch });
 const code = (expected: string) => (error: unknown) => error instanceof SystoleError && error.code === expected;
 const inState = (client: Systole, id: string, state: JobState) => until(`job ${id} is ${state}`, async () => (await client.jobs.get(id))?.state === state);
-
-/** A network whose claims say what `onLost` is, which the server doesn't send yet. */
-function tellingNetwork(): Network {
-  const network = new Network();
-  network.answer = ({ path }, text) => {
-    if (path !== "/v1/claim") return text;
-    const { jobs } = JSON.parse(text) as { jobs: { name: string }[] };
-    return JSON.stringify({ jobs: jobs.map((job) => ({ ...job, on_lost: job.name.startsWith("pay") ? "hold" : "retry" })) });
-  };
-  return network;
-}
 
 test("the options of a job reach the server, in a batch and in a schedule too", real, async () => {
   const client = connect();
@@ -78,6 +68,12 @@ test("a job is found, run and cancelled by its key", real, async () => {
   assert.equal(await client.jobs.getByKey(queue, uniqueKey), null);
   await assert.rejects(client.jobs.cancelByKey(queue, uniqueKey), code("not_found"));
   await assert.rejects(client.jobs.runByKey(queue, uniqueKey), code("not_found"));
+
+  for (const dots of [".", ".."]) {
+    const { id } = await client.enqueue({ queue, uniqueKey: dots, delayMs: 60_000 });
+    assert.equal((await client.jobs.getByKey(queue, dots))?.id, id);
+    assert.deepEqual([await client.jobs.runByKey(queue, dots), await client.jobs.cancelByKey(queue, dots)], ["ready", "cancelled"]);
+  }
 
   const later = await client.enqueue({ queue, delayMs: 60_000 });
   assert.equal(await client.jobs.run(later.id), "ready");
@@ -172,7 +168,7 @@ test("a handler that doesn't know whether its work happened holds the job", real
   const network = new Network();
   const client = connect(network);
   const queue = newQueue();
-  const names = ["plain", "wrapped", "step", "busy"];
+  const names = ["plain", "wrapped", "gathered", "step", "busy"];
   const added = await client.enqueueMany(names.map((name) => ({ queue, name, backoff: fast })));
   const decided = await client.enqueue({ queue, name: "decided" });
   let runs = 0;
@@ -197,6 +193,10 @@ test("a handler that doesn't know whether its work happened holds the job", real
       wrapped: () => {
         runs++;
         throw new Error("paying failed", { cause: unknown() });
+      },
+      gathered: async () => {
+        runs++;
+        await Promise.any([Promise.reject(new Error("no")), Promise.reject(unknown())]);
       },
       step: async (_, ctx) => {
         runs++;
@@ -224,11 +224,11 @@ test("a handler that doesn't know whether its work happened holds the job", real
   for (const { id } of added) {
     const job = await client.jobs.get(id);
     assert.deepEqual([job?.state, job?.onLost, job?.attempts.length], ["held", "retry", 1], job?.name);
-    assert.match(job?.error ?? "", /the bank did not answer|paying failed/);
+    assert.match(job?.error ?? "", /the bank did not answer|paying failed|All promises were rejected/);
   }
-  assert.equal(runs, 4);
-  assert.equal((await client.queues.get(queue)).counts.held, 4);
-  assert.equal(errors.length, 5);
+  assert.equal(runs, 5);
+  assert.equal((await client.queues.get(queue)).counts.held, 5);
+  assert.equal(errors.length, 6);
 
   assert.equal(await client.jobs.settle(added[0]!.id, { receipt: 7 }), "completed");
   assert.deepEqual((await client.jobs.get(added[0]!.id))?.result, { receipt: 7 });
@@ -259,6 +259,153 @@ test("not knowing still holds the job when only our own clock says that the leas
   assert.deepEqual([(await client.jobs.get(id))?.state, runs], ["held", 1]);
 });
 
+test("what asks to hold a job", () => {
+  const unknown = new OutcomeUnknownError("no answer");
+  assert.ok(asksToHold(new AggregateError([1, new Error("a", { cause: new AggregateError([unknown]) })])));
+  assert.ok(!asksToHold(new AggregateError([new JobError("the bank said no", { cause: unknown })])));
+  const circle = new AggregateError([]);
+  circle.errors.push(new Error("a", { cause: circle }), circle);
+  assert.ok(!asksToHold(circle));
+});
+
+test("a refused repeat of a hold means that the first one worked", real, async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const { id } = await client.enqueue({ queue, name: "job" });
+  let holds = 0;
+  network.fault = ({ path }) => {
+    if (!path.endsWith("/fail")) return undefined;
+    return ++holds === 1 ? "unanswered" : Response.json({ error: { code: "lease_lost", message: "over" } }, { status: 409 });
+  };
+  const { worker, errors } = work(t, client, {
+    queues: [queue],
+    handlers: {
+      job: () => {
+        throw new OutcomeUnknownError("no answer");
+      },
+    },
+  });
+  await inState(client, id, "held");
+  await until("the worker is done", () => holds === 2 && worker.running === 0);
+  assert.deepEqual(errors.map(({ error }) => (error as Error).name), ["OutcomeUnknownError"]);
+});
+
+test("a hold waits for everything else that uses the lease", real, async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const beats = await client.enqueue({ queue, name: "beats" });
+  const saves = await client.enqueue({ queue, name: "saves" });
+  const out: Record<string, number> = { [beats.id]: 0, [saves.id]: 0 };
+  const outAtHold: Record<string, number | undefined> = {};
+  let beating = () => {};
+  const beat = new Promise<void>((resolve) => (beating = resolve));
+  const about = (path: string) => path.split("/")[3]!;
+  network.fault = ({ path }) => {
+    if (path.endsWith("/fail")) outAtHold[about(path)] = out[about(path)];
+    if (!/heartbeat|steps/.test(path)) return undefined;
+    out[about(path)]!++;
+    if (path.startsWith(`/v1/jobs/${beats.id}/`)) beating();
+    return { late: sleep(150) };
+  };
+  network.answer = ({ path }, text) => {
+    if (/heartbeat|steps/.test(path)) out[about(path)]!--;
+    return text;
+  };
+  const { worker } = work(t, client, {
+    queues: [queue],
+    leaseMs: 1_000,
+    handlers: {
+      beats: async () => {
+        await beat;
+        throw new OutcomeUnknownError("no answer");
+      },
+      saves: async (_, ctx) => {
+        void ctx.step("left behind", () => "done");
+        await until("the step is on its way", () => network.count("/steps/") === 1);
+        throw new OutcomeUnknownError("no answer");
+      },
+    },
+  });
+  for (const { id } of [beats, saves]) await inState(client, id, "held");
+  await until("the worker is done", () => worker.running === 0);
+  assert.deepEqual(outAtHold, { [beats.id]: 0, [saves.id]: 0 });
+  assert.deepEqual((await client.jobs.get(saves.id))?.steps.map(({ result }) => result), ["done"]);
+});
+
+test("a hold that is on its way when the lease ends still arrives", real, async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const { id } = await client.enqueue({ queue, name: "job", backoff: fast });
+  let over = () => {};
+  const leaseOver = new Promise<void>((resolve) => (over = resolve));
+  network.fault = ({ path }) => {
+    if (path.endsWith("/heartbeat")) return "unanswered"; // The server does extend the lease.
+    return path.endsWith("/fail") ? { late: leaseOver.then(() => sleep(20)) } : undefined;
+  };
+  const { worker, errors } = work(t, client, {
+    queues: [queue],
+    leaseMs: 1_000,
+    handlers: {
+      job: async (_, ctx) => {
+        ctx.signal.addEventListener("abort", over);
+        await sleep(750);
+        assert.ok(!ctx.signal.aborted);
+        throw new OutcomeUnknownError("no answer");
+      },
+    },
+  });
+  await inState(client, id, "held");
+  await until("the worker is done", () => worker.running === 0);
+  assert.match((await client.jobs.get(id))?.error ?? "", /no answer/);
+  assert.deepEqual(errors.map(({ error }) => (error as Error).name), ["OutcomeUnknownError"]);
+});
+
+test("a handler that doesn't know is heard even if its job is gone", real, async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const names = ["cancelled", "lost", "quiet"];
+  const added = await client.enqueueMany(names.map((name) => ({ queue, name })));
+  const cutOff = async (_: unknown, ctx: JobContext) => {
+    await new Promise((resolve) => ctx.signal.addEventListener("abort", resolve));
+    throw ctx.name === "quiet" ? new Error("aborted") : new OutcomeUnknownError("no answer", { cause: ctx.signal.reason });
+  };
+  network.fault = ({ path }) =>
+    path.endsWith(`/${added[1]!.id}/heartbeat`) ? Response.json({ error: { code: "lease_lost", message: "over" } }, { status: 409 }) : undefined;
+  const { worker, errors } = work(t, client, { queues: [queue], leaseMs: 1_000, handlers: { cancelled: cutOff, lost: cutOff, quiet: cutOff } });
+  await until("all run", () => worker.running === 3);
+  await client.jobs.cancel(added[0]!.id);
+  await client.jobs.cancel(added[2]!.id);
+  await until("the worker is done", () => added.every(({ id }) => network.count(`/${id}/heartbeat`) > 0) && errors.length >= 3);
+  const heard = (id: string) => errors.filter((report) => report.id === id).map(({ error }) => (error as Error).name);
+  assert.deepEqual(added.map(({ id }) => heard(id)), [["OutcomeUnknownError"], ["OutcomeUnknownError", "LeaseLostError"], []]);
+});
+
+test("a handler doesn't start before its lease is sure", real, async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const pay = await client.enqueue({ queue, name: "pay", onLost: "hold" });
+  const plain = await client.enqueue({ queue, name: "plain", backoff: fast });
+  const seen: unknown[] = [];
+  let blocks = true;
+  network.answer = ({ path }, text) => {
+    if (path !== "/v1/claim" || !blocks) return text;
+    blocks = false;
+    for (const end = Date.now() + 1_100; Date.now() < end; ); // A blocked process reads the answer only after the lease.
+    return text;
+  };
+  const handler = (_: unknown, ctx: JobContext) => void seen.push([ctx.name, ctx.attempt, network.count(`/${ctx.id}/heartbeat`) > 0]);
+  const { errors } = work(t, client, { queues: [queue], leaseMs: 1_000, handlers: { pay: handler, plain: handler } });
+  await inState(client, pay.id, "completed");
+  await inState(client, plain.id, "completed");
+  assert.deepEqual(seen.sort(), [["pay", 1, true], ["plain", 2, false]]);
+  assert.deepEqual(errors.map(({ error, id }) => [(error as Error).name, id]), [["LeaseLostError", plain.id]]);
+});
+
 test("stop holds a job whose handler says that it doesn't know", real, async (t) => {
   const client = connect();
   const queue = newQueue();
@@ -279,7 +426,7 @@ test("stop holds a job whose handler says that it doesn't know", real, async (t)
 
 /** Runs a `pay` and a `plain` job, and cuts the network while both run. */
 async function cutOff(t: TestContext, handler: (ctx: JobContext, name: string) => Promise<unknown>) {
-  const network = tellingNetwork();
+  const network = new Network();
   const client = connect(network);
   const direct = connect();
   const queue = newQueue();
@@ -301,9 +448,11 @@ test("a network break stops an ordinary job, but one that is held goes on", real
   let finish = () => {};
   const over = new Promise<void>((resolve) => (finish = resolve));
   const reasons: Record<string, unknown> = {};
+  const said: Record<string, unknown> = {};
   let steps = 0;
   let undisturbed = false;
   const { network, direct, worker, errors, pay, plain } = await cutOff(t, async (ctx, name) => {
+    said[name] = ctx.onLost;
     ctx.signal.addEventListener("abort", () => (reasons[name] = ctx.signal.reason));
     await over;
     await ctx.step("charge", () => ++steps);
@@ -312,6 +461,7 @@ test("a network break stops an ordinary job, but one that is held goes on", real
   });
   await until("the ordinary one stops", () => reasons["plain"] !== undefined);
   assert.ok(reasons["plain"] instanceof LeaseLostError);
+  assert.deepEqual(said, { pay: "hold", plain: "retry" });
   finish();
   await sleep(400);
   assert.equal(steps, 0, "a step started on a lease that nobody confirmed");
@@ -339,6 +489,23 @@ test("a finished result of a held job is sent until the network is back", real, 
   network.fault = () => undefined;
   await inState(direct, pay, "completed");
   assert.deepEqual([(await direct.jobs.get(pay))?.result, (await direct.jobs.get(pay))?.attempts], ["paid", []]);
+});
+
+test("a job that is held because its lease ran out still gets the handler's own words", real, async (t) => {
+  let finish = () => {};
+  const over = new Promise<void>((resolve) => (finish = resolve));
+  const { network, direct, worker, pay } = await cutOff(t, async () => {
+    await over;
+    throw new OutcomeUnknownError("the bank did not answer");
+  });
+  assert.match((await direct.jobs.get(pay))?.error ?? "", /lease expired/);
+  finish();
+  await until("some tries fail", () => network.count(`/v1/jobs/${pay}/fail`) >= 2);
+  network.fault = () => undefined;
+  await until("the worker is done", () => worker.running === 0);
+  const job = await direct.jobs.get(pay);
+  assert.equal(job?.state, "held");
+  assert.match(job?.error ?? "", /the bank did not answer/);
 });
 
 test("a held job that a person settled stops its handler when the network is back", real, async (t) => {
@@ -383,7 +550,7 @@ test("a claim that doesn't say what onLost is gets no more time than an ordinary
 });
 
 test("stop holds a cut-off job that must not silently run twice, and puts back others", real, async (t) => {
-  const client = connect(tellingNetwork());
+  const client = connect();
   const queue = newQueue();
   const pay = await client.enqueue({ queue, name: "pay", onLost: "hold" });
   const plain = await client.enqueue({ queue, name: "plain" });
@@ -396,6 +563,32 @@ test("stop holds a cut-off job that must not silently run twice, and puts back o
   const [held, back] = await Promise.all([client.jobs.get(pay.id), client.jobs.get(plain.id)]);
   assert.deepEqual([held?.state, held?.attempts.length, back?.attempt], ["held", 1, 0]);
   assert.deepEqual(errors.map(({ error, id }) => [error instanceof WorkerStoppedError, id]), [[true, pay.id]]);
+});
+
+test("stop holds such a job whatever its handler throws then, unless that is final", real, async (t) => {
+  const client = connect();
+  const queue = newQueue();
+  const ways: Record<string, (reason: unknown) => unknown> = {
+    deep: (reason) => new Error("a", { cause: new Error("b", { cause: reason }) }),
+    own: () => new Error("the request was aborted"),
+    group: (reason) => new AggregateError([reason]),
+    later: () => new JobError("busy", { retryInMs: 1 }),
+    value: () => "no error at all",
+    final: () => new JobError("the bank said no", { retry: false }),
+  };
+  const names = Object.keys(ways);
+  const added = await client.enqueueMany(names.map((name) => ({ queue, name, onLost: "hold" as const })));
+  const plain = await client.enqueue({ queue, name: "own" });
+  const handler = async (_: unknown, ctx: JobContext) => {
+    await new Promise((resolve) => ctx.signal.addEventListener("abort", resolve));
+    throw ways[ctx.name]!(ctx.signal.reason);
+  };
+  const { worker } = work(t, client, { queues: [queue], handlers: Object.fromEntries(names.map((name) => [name, handler])) });
+  await until("all run", () => worker.running === names.length + 1);
+  await worker.stop({ timeoutMs: 0 });
+  const states = await Promise.all(added.map(async ({ id }) => (await client.jobs.get(id))?.state));
+  assert.deepEqual(states, ["held", "held", "held", "held", "held", "failed"]);
+  assert.equal((await client.jobs.get(plain.id))?.state, "scheduled");
 });
 
 /** What 0.1.0 answers: it has no groups either. */
@@ -440,7 +633,7 @@ test("works with older servers", { skip: older.length === 0 ? "needs SYSTOLE_TES
     work(t, client, {
       queues: [queue],
       handlers: {
-        good: (_, ctx) => void seen.push(ctx.after),
+        good: (_, ctx) => void seen.push(ctx.after, ctx.onLost),
         unsure: () => {
           runs++;
           throw new OutcomeUnknownError("no answer");
@@ -452,7 +645,7 @@ test("works with older servers", { skip: older.length === 0 ? "needs SYSTOLE_TES
     await inState(client, unsure!.id, "failed");
     const job = await client.jobs.get(unsure!.id);
     assert.match(job?.error ?? "", /no answer[^]*can't hold jobs/);
-    assert.deepEqual([runs, seen, job?.onLost, job?.after], [1, [null], null, null]);
+    assert.deepEqual([runs, seen, job?.onLost, job?.after], [1, [null, null], null, null]);
     assert.deepEqual((await client.jobs.list({ queue })).length, 2);
     const { counts } = await client.queues.get(queue);
     assert.deepEqual([counts.held, counts.blocked], [0, 0]);

@@ -83,7 +83,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     this.#options = options;
     this.#definitions = client.definitions;
     this.#transport = getTransport(client);
-    this.#api = new LeaseApi(this.#transport);
+    this.#api = new LeaseApi(this.#transport, this.#leaseMs);
     this.#completer = new Completer(this.#api, Math.min(this.#leaseMs / 2, 10_000));
   }
 
@@ -169,7 +169,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       const askedAt = monotonic();
       this.#lastClaim = askedAt;
       try {
-        const jobs = await this.#api.claim(this.#options.queues, limit, this.name, this.#leaseMs);
+        const jobs = await this.#api.claim(this.#options.queues, limit, this.name);
         failures = 0;
         for (const job of jobs) this.#begin(job, askedAt);
         if (jobs.length >= limit) this.#mayHaveWork = true;
@@ -209,16 +209,22 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   }
 
   async #run(run: Run, job: Claimed): Promise<void> {
+    const { signal: handlerSignal } = run.context;
+    const lease = run.leaseSignal;
+    try {
+      await run.ready(); // The answer to the claim may have taken longer than the lease.
+    } catch {
+      return lease.aborted ? this.#reportLost(run) : this.#putBack(run); // The handler never started.
+    }
     let outcome: { value: unknown } | { error: unknown };
     try {
       outcome = { value: await this.#handle(run, job) };
     } catch (error) {
       outcome = { error };
     }
+    const toldToStop = handlerSignal.aborted; // Not later: an abort from here on didn't cause the error.
     await run.settle();
 
-    const { signal: handlerSignal } = run.context;
-    const lease = run.leaseSignal;
     const hold = "error" in outcome && asksToHold(outcome.error);
     // Work that is done, or may be, is still sent when only our own clock ended the lease: the server
     // decides. Any other error may come from the abort itself, so it says nothing about the work.
@@ -234,21 +240,21 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
             run,
           );
         }
-      } else if (!(lease.reason instanceof JobCancelledError)) {
-        this.#report(lease.reason, run);
+      } else {
+        // The one thing worth hearing about a job that is gone. Other errors mostly repeat why it is.
+        if ("error" in outcome && hold) this.#report(outcome.error, run);
+        this.#reportLost(run);
       }
       return;
     }
 
     if ("error" in outcome) {
       const { error } = outcome;
-      if (hold) return this.#hold(run, error, lease);
-      if (handlerSignal.aborted && causedBy(error, handlerSignal.reason)) {
-        // It was cut off in the middle, so for a job that must not silently run twice this is as good as lost.
-        return run.holdsWhenLost ? this.#hold(run, error, lease) : this.#putBack(run);
-      }
-      this.#report(error, run);
       const { retry, retryInMs, note = "" } = retryOf(error);
+      // Cut off in the middle. For a job that must not silently run twice, that is as good as lost.
+      if (hold || (toldToStop && retry && run.holdsWhenLost)) return this.#hold(run, error, lease);
+      if (toldToStop && causedBy(error, handlerSignal.reason)) return this.#putBack(run);
+      this.#report(error, run);
       return this.#api.fail(run.lease, run.id, { error: describe(error) + note, ...(retry ? {} : { retry }), retryInMs }, lease);
     }
 
@@ -267,6 +273,11 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       if (!isBadRequest(error)) throw error;
       return this.#refuseResult(run, error, lease);
     }
+  }
+
+  #reportLost(run: Run): void {
+    const { reason } = run.leaseSignal;
+    if (!(reason instanceof JobCancelledError)) this.#report(reason, run);
   }
 
   /** Nobody knows whether the work is done, so a person has to decide. */

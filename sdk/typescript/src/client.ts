@@ -1,7 +1,7 @@
 import { Enqueuer } from "./enqueuer.ts";
 import { SystoleError } from "./errors.ts";
 import { Transport, type Call, type Fetch } from "./http.ts";
-import { checkName, decode, encode, segment, type Json } from "./json.ts";
+import { checkName, checkText, decode, encode, segment, type Json } from "./json.ts";
 import { validate, type JobDefinitions, type PayloadInput, type UntypedJobs } from "./schema.ts";
 import {
   Fields,
@@ -241,7 +241,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
      * one. Needs server 0.3.
      */
     getByKey: async (queue: string, uniqueKey: string): Promise<JobSummary | null> => {
-      const query = new URLSearchParams({ queue: checkName("queue", queue), unique_key: checkName("uniqueKey", uniqueKey) });
+      const query = new URLSearchParams({ queue: checkName("queue", queue), unique_key: checkText("uniqueKey", uniqueKey) });
       return new Fields(await this.#get(`/v1/jobs?${query}`)).list("jobs", readSummary)[0] ?? null;
     },
 
@@ -330,7 +330,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
   }
 
   #byKey(action: "cancel" | "run", queue: string, uniqueKey: string): Promise<JobState> {
-    const body = encode({ queue: checkName("queue", queue), unique_key: checkName("uniqueKey", uniqueKey) });
+    const body = encode({ queue: checkName("queue", queue), unique_key: checkText("uniqueKey", uniqueKey) });
     return this.#state({ method: "POST", path: `/v1/jobs/${action}`, body, repeatable: false });
   }
 

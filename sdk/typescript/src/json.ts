@@ -43,16 +43,19 @@ export function byteLength(text: string): number {
   return encoder.encode(text).length;
 }
 
-/**
- * Checks a queue, job, step or signal name against the server's rules. `.` and `..` are refused too,
- * because a URL can't carry them as a path segment.
- */
-export function checkName(kind: string, value: string, maxBytes = 200): string {
+/** Checks a name or a key against the server's rules. */
+export function checkText(kind: string, value: string, maxBytes = 200): string {
   const bytes = byteLength(value);
-  if (bytes < 1 || bytes > maxBytes || /[\u0000-\u001f\u007f-\u009f]/.test(value) || value === "." || value === "..") {
+  if (bytes < 1 || bytes > maxBytes || /[\u0000-\u001f\u007f-\u009f]/.test(value)) {
     throw new TypeError(`${kind} must be 1 to ${maxBytes} bytes without control characters: ${JSON.stringify(value.slice(0, 80))}`);
   }
   return value;
+}
+
+/** Also refuses `.` and `..`, because a URL can't carry them as a path segment. Not for a unique key, which never is one. */
+export function checkName(kind: string, value: string, maxBytes = 200): string {
+  if (value === "." || value === "..") throw new TypeError(`${kind} must not be "${value}"`);
+  return checkText(kind, value, maxBytes);
 }
 
 /** A name as one segment of a URL's path. */

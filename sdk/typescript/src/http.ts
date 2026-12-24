@@ -22,7 +22,9 @@ export interface Call {
   retries?: number;
   timeoutMs?: number;
   /** Gives up at once, throwing the signal's reason. */
-  signal?: AbortSignal;
+  signal?: AbortSignal | undefined;
+  /** The first try runs to its end whatever `signal` says. */
+  insist?: boolean;
 }
 
 export class Transport {
@@ -36,12 +38,16 @@ export class Transport {
     this.#base = `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
   }
 
+  get timeoutMs(): number {
+    return this.#options.timeoutMs;
+  }
+
   async call(call: Call): Promise<Json> {
     const retries = call.retries ?? this.#options.retries;
     let answerLost = false;
     for (let failures = 0; ; failures++) {
       try {
-        return await this.#once(call);
+        return await this.#once(call.insist && failures === 0 ? { ...call, signal: undefined } : call);
       } catch (error) {
         // The server refuses with `overloaded` before it writes anything.
         const again = worthRepeating(error) && (call.repeatable || error.code === "overloaded");

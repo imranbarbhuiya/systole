@@ -1,7 +1,7 @@
 import { getJobBody, getTransport, type NewJob, type Systole } from "./client.ts";
 import { Enqueuer } from "./enqueuer.ts";
 import { isBadRequest, SystoleError } from "./errors.ts";
-import { byteLength, checkName, decode, encode, whole } from "./json.ts";
+import { byteLength, checkText, decode, encode, whole } from "./json.ts";
 import type { JobDefinitions, UntypedJobs } from "./schema.ts";
 import { backoff, delay } from "./time.ts";
 
@@ -150,7 +150,7 @@ export type { Relay };
 function check(job: OutboxJob): void {
   if ("then" in job) throw new TypeError("An outbox can't add a job after others with `then`, because it sends each job by itself. Use enqueueManyThen.");
   if (job.uniqueKey !== undefined) {
-    checkName("uniqueKey", job.uniqueKey);
+    checkText("uniqueKey", job.uniqueKey);
     if (job.uniqueForMs === undefined) {
       throw new TypeError("In an outbox, a uniqueKey needs uniqueForMs. Without it, the key is free as soon as the job finishes, and sending the job again would add it twice.");
     }
@@ -172,8 +172,8 @@ function check(job: OutboxJob): void {
     if (when !== undefined) oneOf("after.when", when, ["completed", "finished"]);
     if (job.delayMs !== undefined || job.runAt !== undefined) throw new TypeError("Use after or a delay, not both");
   }
-  if (job.group !== undefined) checkName("group", job.group);
-  if (job.name !== undefined) checkName("name", job.name);
+  if (job.group !== undefined) checkText("group", job.group);
+  if (job.name !== undefined) checkText("name", job.name);
   if (job.priority !== undefined) whole("priority", job.priority, -100, 100);
   if (job.maxAttempts !== undefined) whole("maxAttempts", job.maxAttempts, 1, 1_000);
   if (job.backoff?.baseMs !== undefined) whole("backoff.baseMs", job.backoff.baseMs, 0, TEN_YEARS_MS);

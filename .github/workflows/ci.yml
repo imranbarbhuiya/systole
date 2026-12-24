@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main, python]
+    branches: [main]
   pull_request:
 permissions:
   contents: read
@@ -90,6 +90,30 @@ jobs:
       - run: cargo publish --locked --dry-run
       - name: Test with the oldest Rust it supports
         run: cargo +1.88.0 test --locked --lib --test it
+
+  python:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.15"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: ./.github/actions/setup-blood
+      - run: blood build systole.app.main -o systole
+      - name: Build and test the Python wheel
+        working-directory: sdk/python
+        run: |
+          python -m pip install build mypy
+          python -m build --wheel
+          python -m pip install dist/*.whl
+          python -m mypy
+          SYSTOLE_BIN=../../systole python -m unittest
+
   outbox:
     strategy:
       fail-fast: false

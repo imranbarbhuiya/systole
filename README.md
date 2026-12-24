@@ -53,6 +53,8 @@ new Worker(systole, {
 }).start();
 ```
 
+With the [Rust client](sdk/rust/README.md), `cargo add systole`: the same client, worker and workflows for Tokio, with your own `serde` types.
+
 From any other language, a worker is three calls: `POST /v1/claim`, do the work, `POST /v1/jobs/{id}/complete` or `/fail`. `GET /v1/events` tells it when to claim. The [HTTP API](docs/design.md#http-api) has every route.
 
 ## Limits per customer

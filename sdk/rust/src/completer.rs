@@ -1,0 +1,172 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::error::{Code, Error, StopReason};
+use crate::model::{Json, Refusal};
+use crate::run::Run;
+use crate::time::backoff;
+use crate::transport::{Call, Transport};
+
+const MAX_ITEMS: usize = 1_000;
+/// Half of what the server takes.
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Sends results in batches without ever waiting to fill one: whatever finishes while a request is
+/// out goes with the next.
+#[derive(Clone)]
+pub(crate) struct Completer {
+    items: mpsc::UnboundedSender<Item>,
+}
+
+struct Item {
+    run: Arc<Run>,
+    result: Json,
+    /// An earlier request with this result got no answer.
+    unsure: bool,
+    /// The server refused a whole batch with this in it. Send it by itself, to find the culprit.
+    alone: bool,
+    reply: oneshot::Sender<Result<(), Error>>,
+}
+
+#[derive(Serialize)]
+struct Completion<'a> {
+    id: &'a str,
+    lease: &'a str,
+    result: &'a Json,
+}
+
+#[derive(Serialize)]
+struct Batch<'a> {
+    jobs: Vec<Completion<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    results: Vec<Outcome>,
+}
+
+#[derive(Deserialize)]
+struct Outcome {
+    error: Option<Refusal>,
+}
+
+const PATH: &str = "/v1/complete";
+
+impl Completer {
+    /// Also returns what does the sending. It ends when every `Completer` is gone.
+    pub(crate) fn new(transport: Arc<Transport>, timeout: Duration) -> (Self, impl Future<Output = ()> + Send) {
+        let (items, queue) = mpsc::unbounded_channel();
+        (Completer { items }, send_all(transport, timeout, queue))
+    }
+
+    /// Returns once the server has saved the result, or the lease has ended.
+    pub(crate) async fn complete(&self, run: &Arc<Run>, result: Json) -> Result<(), Error> {
+        let (reply, answer) = oneshot::channel();
+        let item = Item { run: Arc::clone(run), result, unsure: false, alone: false, reply };
+        if self.items.send(item).is_err() {
+            return Err(Error::Stopped(StopReason::Shutdown));
+        }
+        let answer = tokio::select! {
+            biased;
+            answer = answer => answer.unwrap_or(Err(Error::Stopped(StopReason::Shutdown))),
+            reason = run.until_gone() => Err(Error::Stopped(reason)),
+        };
+        match answer {
+            Err(error) if error.lease_gone() => Err(run.lost().await),
+            answer => answer,
+        }
+    }
+}
+
+async fn send_all(transport: Arc<Transport>, timeout: Duration, mut items: mpsc::UnboundedReceiver<Item>) {
+    let mut queue = VecDeque::new();
+    let mut failures = 0;
+    loop {
+        if queue.is_empty() {
+            let Some(item) = items.recv().await else { return };
+            queue.push_back(item);
+            // Handlers that finish together share the first request.
+            tokio::task::yield_now().await;
+        }
+        while let Ok(item) = items.try_recv() {
+            queue.push_back(item);
+        }
+        queue.retain(|item| item.run.gone().is_none());
+        let mut batch = take(&mut queue);
+        if batch.is_empty() {
+            continue;
+        }
+        match send(&transport, timeout, &batch).await {
+            Ok(results) => {
+                failures = 0;
+                let mut results = results.into_iter();
+                for item in batch {
+                    let outcome = match results.next() {
+                        None => Err(odd("the server skipped a result")),
+                        Some(Outcome { error: None }) => Ok(()),
+                        // After a lost answer, a refusal within the lease means that the first request got through.
+                        Some(Outcome { error: Some(Refusal { code, .. }) }) if item.unsure && code == "lease_lost" => Ok(()),
+                        Some(Outcome { error: Some(Refusal { code, message }) }) => {
+                            Err(Error::Api { code: Code::parse(&code), status: 200, message, request: request() })
+                        }
+                    };
+                    let _ = item.reply.send(outcome);
+                }
+            }
+            Err(error) if error.worth_repeating(true) => {
+                for mut item in batch.into_iter().rev() {
+                    item.unsure |= error.outcome_unknown();
+                    queue.push_front(item); // Fencing makes the repeat safe.
+                }
+                tokio::time::sleep(backoff(failures, Duration::from_millis(100), Duration::from_secs(2))).await;
+                failures += 1;
+            }
+            Err(error) if batch.len() == 1 => {
+                if let Some(item) = batch.pop() {
+                    let _ = item.reply.send(Err(error));
+                }
+            }
+            Err(_) => {
+                for mut item in batch.into_iter().rev() {
+                    item.alone = true;
+                    queue.push_front(item);
+                }
+            }
+        }
+    }
+}
+
+async fn send(transport: &Transport, timeout: Duration, batch: &[Item]) -> Result<Vec<Outcome>, Error> {
+    let jobs = batch.iter().map(|item| Completion { id: &item.run.info.id, lease: &item.run.lease, result: &item.result }).collect();
+    let answer: Answer = transport.once(&Call::post(PATH).body(&Batch { jobs })?, timeout).await?;
+    Ok(answer.results)
+}
+
+fn take(queue: &mut VecDeque<Item>) -> Vec<Item> {
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    while let Some(item) = queue.front() {
+        bytes += item.result.get().len() + 200;
+        if !batch.is_empty() && (batch.len() == MAX_ITEMS || bytes > MAX_BYTES || item.alone) {
+            break;
+        }
+        let alone = item.alone;
+        batch.extend(queue.pop_front());
+        if alone {
+            break;
+        }
+    }
+    batch
+}
+
+fn request() -> String {
+    format!("POST {PATH}")
+}
+
+fn odd(message: &str) -> Error {
+    Error::UnexpectedResponse { status: 200, message: message.into(), request: request() }
+}

@@ -10,10 +10,12 @@ def percentile(samples, p):
     return sorted(samples)[math.ceil(p * len(samples) / 100) - 1] / 1000
 
 
-def summary(values):
+def summary(values, mark=""):
     if values[0] is None:
         return "—"
     text = f"{statistics.median(values):,.2f}"
+    if mark:
+        text = f"**{text}**" if mark == "best" else text + " †"
     if len(values) > 1:
         text += f" [{min(values):,.2f}–{max(values):,.2f}]"
     return text
@@ -41,7 +43,8 @@ def report(folder):
             runs[tool] = group
     print("# Queue benchmarks")
     print("\n`" + meta["command"].strip() + "` in the benchmark directory. "
-          f"{profile['runs']} run(s) per tool. Values are medians with [min–max] across runs.")
+          f"{profile['runs']} run(s) per tool. Values are medians with [min–max] across runs. "
+          "**Bold** is the best of a column. If that system lost confirmed jobs in the crash test, † is the best that lost none.")
     if meta["mode"] == "quick":
         print("\n**Smoke test only.** Short samples include startup effects and cannot establish performance.")
     if invalid:
@@ -54,19 +57,29 @@ def report(folder):
         for tool, group in runs.items():
             print("| " + tool + " | " + " | ".join(row(tool, group)) + " |")
 
-    def metrics(title, columns, extract):
-        def rows(_, group):
-            values = [extract(r) for r in group]
-            return [summary(v) for v in zip(*values, strict=True)]
-        table(title, columns, rows)
+    safe = {tool for tool, group in runs.items() if not any(r["crash"]["missing"] for r in group)}
+
+    def metrics(title, columns, extract, best=min):
+        """Marks the best median of each column, and the best among the systems that lost nothing."""
+        values = {tool: list(zip(*map(extract, group), strict=True)) for tool, group in runs.items()}
+        marks = {}
+        for column in range(len(columns)):
+            medians = {tool: statistics.median(v[column]) for tool, v in values.items() if v[column][0] is not None}
+            if not medians:
+                continue
+            winner = best(medians, key=medians.get)
+            marks[winner, column] = "best"
+            if winner not in safe and safe & medians.keys():
+                marks[best(safe & medians.keys(), key=medians.get), column] = "safe"
+        table(title, columns, lambda tool, _: [summary(v, marks.get((tool, i), "")) for i, v in enumerate(values[tool])])
 
     keys = list(map(str, cfg["concurrency"]))
     n = profile["jobs"]
     metrics("Enqueue, jobs/s", keys + ["Batch × 100, one producer"],
             lambda r: [n / r["timings"][k]["producer"]["seconds"] if k in r["timings"] else None
-                       for k in keys + ["batch"]])
+                       for k in keys + ["batch"]], max)
     metrics("Claim through confirmed completion, jobs/s", keys,
-            lambda r: [(n + profile["warm"]) / r["timings"][k]["worker"]["seconds"] for k in keys])
+            lambda r: [(n + profile["warm"]) / r["timings"][k]["worker"]["seconds"] for k in keys], max)
     metrics(f"Pickup at {cfg['rate']} jobs/s, ms", ["p50", "p95", "p99", "Max send lag"],
             lambda r: [percentile(r["pickup"]["worker"]["latency"], p) for p in (50, 95, 99)]
             + [r["pickup"]["producer"]["lagMs"]])

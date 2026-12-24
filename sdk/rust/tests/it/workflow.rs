@@ -2,6 +2,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use systole::{Backoff, Context, Error, JobError, JobState, NewJob, StopReason};
+use tokio::sync::oneshot;
 use tokio::time::sleep;
 
 use crate::harness::{Counter, Fault, Network, Seen, Server, finished, get, ms, until, work};
@@ -199,7 +200,10 @@ async fn a_wait_that_timed_out_stays_timed_out() {
 #[tokio::test]
 async fn parallel_sleeps_take_as_long_as_the_longest() {
     let server = Server::start().await;
-    let client = server.client();
+    let network = Network::to(&server).await;
+    // The others are ready to park long before this one has saved its deadline.
+    network.fault_once("sleep%3Ac", Fault::Late(ms(300)));
+    let client = network.client();
     let id = client.enqueue(flow()).await.unwrap().id;
     let working = work(&client, |worker| {
         worker.handle("flow", |(): (), ctx: Context| async move {
@@ -294,10 +298,14 @@ async fn a_parked_handler_is_dropped_and_can_neither_complete_nor_fail_its_job()
 #[tokio::test]
 async fn a_task_that_outlives_its_handler_can_do_nothing() {
     let server = Server::start().await;
+    let network = Network::to(&server).await;
     let client = server.client();
+    // While the job's result is still on the way.
+    let (release, answered) = oneshot::channel();
+    network.fault_once("/v1/complete", Fault::Slow(answered));
     let id = client.enqueue(flow()).await.unwrap().id;
     let seen = Seen::new();
-    let _working = work(&client, |worker| {
+    let working = work(&network.client(), |worker| {
         let seen = seen.clone();
         worker.handle("flow", move |(): (), ctx: Context| {
             let seen = seen.clone();
@@ -312,6 +320,10 @@ async fn a_task_that_outlives_its_handler_can_do_nothing() {
     });
     assert_eq!(finished(&client, &id).await.result.get(), "\"done\"");
     until("the task fails", async || seen.all() == ["the handler has already returned"]).await;
+    release.send(()).unwrap();
+    let reports = working.reports.clone();
+    working.stop().await;
+    assert!(reports.kinds().is_empty(), "{:?}", reports.kinds());
     assert!(get(&client, &id).await.steps.is_empty());
 }
 

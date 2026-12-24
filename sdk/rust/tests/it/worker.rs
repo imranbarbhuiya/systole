@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use systole::{Backoff, Client, Context, Error, JobError, JobState, NewJob, StopReason, Worker};
@@ -11,6 +11,9 @@ use crate::harness::{Counter, Fault, Network, Seen, Server, answer, finished, ge
 fn job(name: &str) -> NewJob {
     NewJob::new("q").name(name)
 }
+
+/// Leaves only the events to tell a worker of new work.
+const NEVER: Duration = Duration::from_secs(3_600);
 
 fn fast() -> Backoff {
     Backoff::fixed(ms(1))
@@ -88,14 +91,13 @@ async fn an_idle_worker_waits_for_events_and_survives_a_cut_stream() {
     let server = Server::start().await;
     let network = Network::to(&server).await;
     let client = network.client();
-    let _working = work(&client, |worker| worker.handle("job", |(): (), _| async { Ok("done") }));
+    let _working = work(&client, |worker| worker.poll_interval(NEVER).handle("job", |(): (), _| async { Ok("done") }));
     until("the stream opens", async || network.count("/v1/events") == 1 && network.count("/v1/claim") >= 1).await;
     sleep(ms(300)).await;
     let claims = network.count("/v1/claim");
     sleep(ms(400)).await;
     assert_eq!(network.count("/v1/claim"), claims, "claimed without an event");
 
-    let start = Instant::now();
     let first = client.enqueue(job("job")).await.unwrap().id;
     assert_eq!(finished(&client, &first).await.result.get(), "\"done\"");
 
@@ -104,18 +106,15 @@ async fn an_idle_worker_waits_for_events_and_survives_a_cut_stream() {
     let second = client.enqueue(job("job")).await.unwrap().id;
     finished(&client, &second).await;
     assert_eq!(network.count("/v1/events"), 2);
-    assert!(start.elapsed() < ms(10_000), "the fallback poll did it, not the events");
 }
 
 #[tokio::test]
 async fn a_refresh_event_leads_to_a_claim() {
     let server = Server::start().await;
     let network = Network::to(&server).await;
-    network.fault_once("/v1/events", Fault::Instead("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nevent: refresh\ndata: {}\n\n"));
-    // The opening of the stream and its event are two hints. A slow claim keeps them apart.
-    let _working = work(&network.client(), |worker| worker.handle("job", |(): (), _| async { Ok(()) }));
-    until("the stream opens again", async || network.count("/v1/events") == 2).await;
-    sleep(ms(200)).await;
+    let _working = work(&network.client(), |worker| worker.poll_interval(NEVER).handle("job", |(): (), _| async { Ok(()) }));
+    until("the stream opens", async || network.count("/v1/events") == 1).await;
+    sleep(ms(300)).await;
     network.forget();
     // The real server sends `refresh` when more than 64 queues get work at once.
     let elsewhere = (0..100).map(|n| NewJob::new(format!("other-{n}")));
@@ -144,13 +143,11 @@ async fn hears_of_work_in_a_queue_whose_name_has_a_comma() {
     let server = Server::start().await;
     let network = Network::to(&server).await;
     let client = network.client();
-    let _working = work(&client, |worker| worker.queue("a,b").handle("job", |(): (), _| async { Ok(()) }));
+    let _working = work(&client, |worker| worker.poll_interval(NEVER).queue("a,b").handle("job", |(): (), _| async { Ok(()) }));
     until("the stream opens", async || network.count("/v1/events") == 1).await;
     sleep(ms(300)).await;
-    let start = Instant::now();
     let id = client.enqueue(NewJob::new("a,b").name("job")).await.unwrap().id;
     finished(&client, &id).await;
-    assert!(start.elapsed() < ms(8_000), "only the fallback poll found it");
 }
 
 #[tokio::test]

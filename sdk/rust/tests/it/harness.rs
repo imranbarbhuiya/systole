@@ -130,6 +130,8 @@ pub(crate) enum Fault {
     Lost,
     /// It takes effect, but the answer is lost.
     Unanswered,
+    /// The request arrives this much later.
+    Late(Duration),
     /// The answer waits for this.
     Slow(oneshot::Receiver<()>),
     /// The server never sees it, and this comes back.
@@ -235,6 +237,7 @@ async fn relay(
     match &fault {
         Fault::Lost => return None,
         Fault::Instead(answer) => return stream.write_all(answer.as_bytes()).await.ok(),
+        Fault::Late(delay) => sleep(*delay).await,
         _ => {}
     }
     let mut server = TcpStream::connect(("127.0.0.1", upstream)).await.ok()?;

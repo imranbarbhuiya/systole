@@ -31,7 +31,9 @@ async function hold() {
   for (const on_lost of ["no", null, true]) await post("jobs", { queue: "hold", on_lost }, 400, "invalid");
   assert.equal((await get("jobs/" + (await add("plain")).id)).on_lost, "retry");
   const { id } = await add("hold", { on_lost: "hold" });
-  const [{ lease }] = await claim("hold", { lease_ms: 1000 });
+  const [{ lease, on_lost }] = await claim("hold", { lease_ms: 1000 });
+  assert.equal(on_lost, "hold");
+  assert.equal((await claim("plain"))[0].on_lost, "retry");
   await eventually(async () => (await state(id)) === "held");
   const held = await get("jobs/" + id);
   assert.deepEqual([held.on_lost, held.finished_at, held.lease_until, held.error, held.attempts.length], ["hold", null, null, "lease expired", 1]);

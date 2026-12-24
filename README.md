@@ -82,7 +82,7 @@ Medians of five runs on one GitHub Linux machine, with 16 clients or workers:
 
 ## Security
 
-It listens on `127.0.0.1` unless you set `SYSTOLE_TOKEN`. There is no TLS yet, so put Caddy or nginx in front of it on a network. Payloads are stored as plain text. Report problems through [a private advisory](https://github.com/imranbarbhuiya/systole/security/advisories/new).
+It listens on `127.0.0.1` unless you set `SYSTOLE_TOKEN`. There is no TLS yet, so put Caddy or nginx in front of it on a network. Push queues send to `http` addresses only. `https` works with `--allow-unaudited-tls`, because nobody has audited Blood's TLS yet. Payloads are stored as plain text. Report problems through [a private advisory](https://github.com/imranbarbhuiya/systole/security/advisories/new).
 
 ## Build it yourself
 

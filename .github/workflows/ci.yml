@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main, server]
+    branches: [main, groups, metrics, rust]
   pull_request:
 permissions:
   contents: read

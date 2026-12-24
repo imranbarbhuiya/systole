@@ -106,7 +106,7 @@ def enqueuer(http: Transport, keyed: bool) -> Batch[Enqueued]:
                 jobs = enqueued_many(answer, len(batch))
         except SystoleError as exc:
             exc._answer_lost |= answer_lost
-            if len(batch) > 1 and exc.code in ("invalid", "too_large", "conflict"):
+            if len(batch) > 1 and (exc._bad_request or exc.code == "conflict"):
                 # The server added none of them. Halve until the bad job is alone with its error. After
                 # a lost answer the jobs have keys, or there would have been no second try. A conflict
                 # means that too many jobs wait for one that is in some `after`.
@@ -146,7 +146,7 @@ def completer(http: Transport, timeout: float) -> Batch[None]:
                 return
             except SystoleError as exc:
                 if not exc.outcome_unknown and exc.code != "overloaded":
-                    if len(batch) > 1 and exc.code in ("invalid", "too_large"):
+                    if len(batch) > 1 and exc._bad_request:
                         half = len(batch) // 2
                         await send(batch[:half], unsure)
                         await send([item for item in batch[half:] if not item.future.done()], unsure)

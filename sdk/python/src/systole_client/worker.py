@@ -342,7 +342,12 @@ class AsyncWorker:
             if self._stopping.is_set():
                 await run.write("wait", timeout_ms=1)
                 return
-            await run.confirm()
+            try:
+                # The answer to the claim may have taken longer than the lease.
+                await run.confirm()
+            except WorkerStoppedError:
+                await run.write("wait", timeout_ms=1)  # The handler never started.
+                return
             await self._finish(run)
         except (Parked, JobCancelledError):
             pass
@@ -379,30 +384,33 @@ class AsyncWorker:
             failure.__cause__ = cause
         except Exception as error:
             failure = error
+        # Not later: a shutdown from here on didn't cause the error.
+        told_to_stop = isinstance(run.reason, WorkerStoppedError)
 
         async with run.parking:
             run.settling = True
         if isinstance(run.ended, Parked):
-            raise SwallowedParkError("Handler continued after parking. Its result was ignored.")
+            raise SwallowedParkError("Handler continued after parking. Its result was ignored.") from failure
         hold = asks_to_hold(failure)
         try:
             run.ensure_lease()
-        except LeaseLostError:
+        except (LeaseLostError, JobCancelledError):
             # Work that is done, or may be, is still sent when only our own clock ended the lease: the
             # server decides. Any other error may come from the lost lease itself.
             if not run.lapsed or (failure is not None and not hold):
+                if failure is not None and hold:
+                    # The one thing worth hearing about a job that is gone. Other errors mostly repeat why it is.
+                    self._report(failure, run.job)
                 raise
         if failure is not None:
             if (
-                not hold
-                and isinstance(run.reason, WorkerStoppedError)
+                told_to_stop
+                and not hold
+                and not run.goes_on
                 and (failure is run.reason or failure.__cause__ is run.reason)
             ):
-                if not run.goes_on:
-                    await run.write("wait", timeout_ms=1)
-                    return
-                # Cut off in the middle. For a job that must not silently run twice, that is as good as lost.
-                hold = True
+                await run.write("wait", timeout_ms=1)
+                return
             if (
                 isinstance(failure, JobError)
                 and failure.retry_in_ms is not None
@@ -413,7 +421,6 @@ class AsyncWorker:
                 )
                 invalid.__cause__ = failure
                 failure = invalid
-            self._report(failure, run.job)
             retry = True
             options: dict[str, object] = {}
             if isinstance(failure, JobError):
@@ -421,9 +428,11 @@ class AsyncWorker:
                 if retry and failure.retry_in_ms is not None:
                     options["retry_in_ms"] = failure.retry_in_ms
             elif isinstance(failure, SystoleError):
-                retry = failure.code not in ("invalid", "too_large")
+                retry = not failure._bad_request
+            self._report(failure, run.job)
             text = "".join(traceback.format_exception(failure))[-4000:]
-            if hold:
+            # Cut off in the middle. For a job that must not silently run twice, that is as good as lost.
+            if hold or (told_to_stop and retry and run.goes_on):
                 await run.hold(text)
                 return
             await run.write("fail", error=text, retry=retry, **options)
@@ -440,7 +449,7 @@ class AsyncWorker:
             run.completion = self._completer.add(body, lambda: run.lapsed)
             await run.completion
         except (ValueError, TypeError, RecursionError, SystoleError) as error:
-            if isinstance(error, SystoleError) and error.code not in ("invalid", "too_large"):
+            if isinstance(error, SystoleError) and not error._bad_request:
                 raise
             self._report(error, run.job)
             await run.write("fail", error=f"Can't save result: {error}", retry=False)

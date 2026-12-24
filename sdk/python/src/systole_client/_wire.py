@@ -274,6 +274,7 @@ def queue(obj: dict[str, JSON]) -> Queue:
             optional(counts, "held", int) or 0,
             optional(counts, "blocked", int) or 0,
         ),
+        optional(obj, "oldest_ready_at", int),
     )
 
 

@@ -208,6 +208,8 @@ class Queue:
     rate_limit: RateLimit | None
     push: dict[str, str] | None
     counts: Counts
+    #: Since when the oldest job that could run has been able to. None without one, and before server 0.2.
+    oldest_ready_at: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

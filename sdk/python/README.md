@@ -109,6 +109,8 @@ In the main thread, the first SIGTERM or SIGINT asks `worker.run()` to stop. A s
 
 `stop(timeout=25)` stops claiming and gives running jobs that many seconds to finish. After that, `ctx.check_cancelled()` raises `WorkerStoppedError`. Let it through to give the job back without spending an attempt. After one more second the worker releases outstanding leases to expire. Calling `stop()` from a handler requests shutdown and lets that handler finish.
 
+A job with `on_lost="hold"` was cut off in the middle then. So any error from its handler makes it `held`, unless that is a `JobError` with `retry=False`, and a person has to decide. Give `stop` enough time for such jobs to finish.
+
 Python waits for handler threads to exit even after `run()` returns. A stuck thread can keep the process alive. Use timeouts and check `ctx.cancelled` in long loops.
 
 The worker listens for events, takes up to `concurrency` jobs (default 10) and renews each lease every third of `lease_ms` (default 30,000). `ctx.wait_cancelled()` wakes on cancellation, lease loss or shutdown. `ctx.reason` says why. Use `ctx.progress(40)` to report progress. Raise `JobError("bad address", retry=False)` to stop retries or set `retry_in_ms` for a delay.
@@ -136,11 +138,11 @@ def pay(order: dict[str, str], ctx: Context) -> str:
         raise OutcomeUnknownError(f"No answer for {order['id']}") from error
 ```
 
-`OutcomeUnknownError` makes the job `held`, whatever its `on_lost` is. It stays so until somebody calls `settle`, `retry` or `cancel`. It also counts inside an exception group, and when another exception is raised from it or while handling it. `raise ... from None` or a `JobError` overrules that.
+`OutcomeUnknownError` makes the job `held`. It stays so until somebody calls `settle`, `retry` or `cancel`. It also counts inside an exception group, and when another exception is raised from it or while handling it. `raise ... from None` or a `JobError` overrules that. The server has to hear of it, though: if it can't be reached until the lease is over, an ordinary job runs again. Only `on_lost="hold"` rules that out. `on_error` gets the error in any case, also when the job was cancelled meanwhile.
 
 The worker never decides this for you. Look for it where a request changes something elsewhere and you got no clear answer: a timeout, a closed connection, a 502 or 504 from a proxy, a `SystoleError` with `outcome_unknown`, or a request you cut off because of `ctx.cancelled`. A server before 0.3 can't hold jobs, so there the job fails for good instead.
 
-For a worker that dies in the middle, add the job with `on_lost="hold"`. It is then held when its lease ends, instead of running again. Its last worker may still finish it, as long as nobody else settled it. The Python worker keeps such a handler going through a network break if the claim says that the job is one of these. Servers don't send that yet, so for now `ctx.cancelled` turns true when the lease is over, as for any job. A finished result and an `OutcomeUnknownError` are sent even then.
+For a worker that dies in the middle, add the job with `on_lost="hold"`. It is then held when its lease ends, instead of running again. Its last worker may still finish it, as long as nobody else settled it. So the worker lets such a handler go on through a network break, and sends its result when the server is back. No new step starts until then. In a handler, `ctx.on_lost` says which kind of job it is.
 
 [examples/payout.py](examples/payout.py) shows all of this.
 

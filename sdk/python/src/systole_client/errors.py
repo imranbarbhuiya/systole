@@ -38,6 +38,11 @@ class SystoleError(Exception):
             )
         )
 
+    @property
+    def _bad_request(self) -> bool:
+        """Will nobody ever take this request as it is? A proxy may have a size limit of its own."""
+        return self.code in ("invalid", "too_large") or self.status == 413
+
 
 class JobError(Exception):
     """Raise in a handler to choose whether and when the job runs again."""
@@ -52,9 +57,10 @@ class OutcomeUnknownError(Exception):
     """Raise in a handler that can't tell whether its work happened.
 
     A payment request that got no answer is one. The job is then `held` until a person settles,
-    retries or cancels it, whatever its `on_lost` says, and never runs again by itself. It also counts
-    as the cause or context of another error, unless that is a `JobError`. Servers before 0.3 can't
-    hold a job, so there it fails for good.
+    retries or cancels it. It also counts as the cause or context of another error, unless that is a
+    `JobError`. If the server can't be reached until the lease is over, it doesn't hear of this, and
+    only a job with `on_lost="hold"` is sure not to run again. Servers before 0.3 can't hold a job, so
+    there it fails for good.
     """
 
 
@@ -85,7 +91,11 @@ class LeaseLostError(Exception):
 
 
 class WorkerStoppedError(Exception):
-    """The worker's shutdown deadline passed."""
+    """The worker's shutdown deadline passed.
+
+    Let it through to give the job back without using an attempt. A job with `on_lost="hold"` is held
+    instead, because it was cut off in the middle.
+    """
 
 
 class SwallowedParkError(Exception):

@@ -105,7 +105,7 @@ class Run:
     def _expire(self) -> None:
         if not self.expired:
             self._deadline = self.loop.call_at(self.expires, self._expire)
-        elif self.ended is None and (self.quieting or not self.goes_on):
+        elif self.ended is None and not self.goes_on:
             self.lapsed = True
             self.close(LeaseLostError("No heartbeat was confirmed before the lease ended"))
 
@@ -150,16 +150,14 @@ class Run:
     async def _quiet(self) -> None:
         """Stop the heartbeats and wait for every request that is out.
 
-        A held job becomes active again with any use of its lease, so none may follow the request that
-        holds it.
+        Holding a job ends its lease, so nothing may come after it: the result of a step, for one, would
+        be lost.
         """
         self.quieting = True
         self._timer.cancel()
         while self.sending:
             self.silent.clear()
             await self.silent.wait()
-        self._deadline.cancel()
-        self._deadline = self.loop.call_at(self.expires, self._expire)
 
     async def hold(self, error: str) -> None:
         """Leave the job for a person, because nobody knows whether its work happened."""
@@ -216,8 +214,8 @@ class Run:
     async def write(self, action: str, **values: object) -> dict[str, JSON]:
         """A lease fences retries. Stop at its deadline even during an outage.
 
-        The last request of a run goes out once even after that. The server may still count the lease,
-        and would otherwise run the job again.
+        How the job ended is tried once to its end even after that. The server may still count the lease,
+        and would otherwise not learn what happened.
         """
         if action == "fail" and isinstance(text := values.get("error"), str):
             values["error"] = text.encode(errors="backslashreplace").decode()
@@ -229,7 +227,7 @@ class Run:
         unsure = False
         failures = 0
         while True:
-            if not (last and self.lapsed and failures == 0):
+            if not (last and failures == 0 and (self.ended is None or self.lapsed)):
                 self.ensure_lease()
             if self.quieting and not last:
                 raise LeaseLostError("The handler is already over")
@@ -298,7 +296,7 @@ class Run:
         try:
             answer = await self._write("steps/" + wire.segment(key), self.unsaved[key])
         except SystoleError as error:
-            if error.code in ("invalid", "too_large"):
+            if error._bad_request:
                 del self.unsaved[key]  # Never saved as it is. Other work may have a result that fits.
             raise
         self.ensure_lease()
@@ -370,6 +368,9 @@ class _Context:
         self.max_attempts = job.max_attempts
         #: The jobs that this one waited for, with how each ended. None without any.
         self.after = job.after
+        #: What happens to the job when its worker is lost: "hold" keeps it for a person instead of running
+        #: it again. None before server 0.3.
+        self.on_lost = job.on_lost
 
     @property
     def cancelled(self) -> bool:

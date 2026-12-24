@@ -1,9 +1,26 @@
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Literal
 
 from aiohttp import ClientSession, web
 
-Fault = Literal["lost", "unanswered"] | None
+
+@dataclass
+class Late:
+    """The request arrives after this."""
+
+    until: Awaitable[object]
+
+
+@dataclass
+class Reply:
+    """The server never sees the request, and this comes back."""
+
+    status: int
+    text: str
+
+
+Fault = Literal["lost", "unanswered"] | Late | Reply | None
 
 
 class Relay:
@@ -30,6 +47,10 @@ class Relay:
         if fault == "lost":
             req.transport.close()
             return web.Response()
+        if isinstance(fault, Reply):
+            return web.Response(status=fault.status, text=fault.text)
+        if isinstance(fault, Late):
+            await fault.until
         headers = {k: v for k, v in req.headers.items() if k in ("Authorization", "Content-Type", "Accept")}
         async with self.session.request(
             req.method, self.url + req.path_qs, data=body or None, headers=headers

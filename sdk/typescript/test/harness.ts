@@ -23,6 +23,9 @@ export class Network {
   /** `lost`: never arrives. `unanswered`: takes effect, but the answer is lost. */
   fault: (request: Sent) => "lost" | "unanswered" | Promise<void> | undefined = () => undefined;
 
+  /** Rewrites the text of an answer. */
+  answer: (request: Sent, text: string) => string = (_, text) => text;
+
   readonly fetch: Fetch = async (address, init) => {
     const { pathname, search } = new URL(address);
     const request = { method: init.method ?? "GET", path: pathname + search, body: typeof init.body === "string" ? init.body : "" };
@@ -44,7 +47,7 @@ export class Network {
       throw new TypeError("fetch failed");
     }
     await fault; // A slow answer.
-    return response;
+    return new Response(this.answer(request, await response.text()), { status: response.status });
   };
 
   cutStreams(): void {

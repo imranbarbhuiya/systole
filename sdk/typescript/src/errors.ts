@@ -86,6 +86,28 @@ export class JobError extends Error {
   }
 }
 
+/**
+ * Throw this from a handler when you can't tell whether its work happened. The job is then `held`
+ * until a person settles, retries or cancels it, whatever its `onLost` says, and doesn't run again
+ * by itself. A server before 0.3 can't hold jobs, so there it fails for good.
+ *
+ * Nothing else a handler throws holds its job, so look for these cases yourself: a request that
+ * timed out, lost its connection or was aborted after it was sent, an answer you can't read, a 5xx
+ * from something in between, or a `SystoleError` with `outcomeUnknown`.
+ */
+export class OutcomeUnknownError extends Error {
+  override readonly name = "OutcomeUnknownError";
+}
+
+/** Whether the handler asked to hold the job, also through an error it wrapped around that. */
+export function asksToHold(error: unknown): boolean {
+  for (let depth = 0; depth < 32 && error instanceof Error && !(error instanceof JobError); depth++) {
+    if (error instanceof OutcomeUnknownError) return true;
+    error = error.cause;
+  }
+  return false;
+}
+
 /** `ctx.signal.reason` when somebody cancelled the job. */
 export class JobCancelledError extends Error {
   override readonly name = "JobCancelledError";

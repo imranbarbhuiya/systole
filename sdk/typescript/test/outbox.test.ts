@@ -37,6 +37,14 @@ const refused: [string, object][] = [
   ["a delay and a time", { delayMs: 1, runAt: 1 }],
   ["a time after 2200", { runAt: 7_258_118_400_001 }],
   ["a negative backoff", { backoff: { baseMs: -1 } }],
+  ["a replacement without a key", { onDuplicate: "replace" }],
+  ["an unknown onDuplicate", { uniqueKey: "a", uniqueForMs: 60_000, onDuplicate: "merge" }],
+  ["an unknown onLost", { onLost: "drop" }],
+  ["a wait for nothing", { after: { jobs: [] } }],
+  ["a wait for too many", { after: { jobs: Array(1_001).fill("1") } }],
+  ["a wait for something else than an id", { after: { jobs: ["order-1"] } }],
+  ["an unknown when", { after: { jobs: ["1"], when: "started" } }],
+  ["a wait and a delay", { after: { jobs: ["1"] }, delayMs: 1 }],
   ["a large payload", { payload: "x".repeat(1024 * 1024) }],
 ];
 
@@ -74,6 +82,8 @@ test("add checks payloads and types like enqueue", async () => {
   await outbox.add(run, { queue: "q", name: "welcome", payload: { width: 1 } });
   // @ts-expect-error A key without a window.
   await assert.rejects(outbox.add(run, { queue: "q", name: "welcome", payload: { to: "ada" }, uniqueKey: "a" }), /needs uniqueForMs/);
+  // @ts-expect-error A job after others needs their ids, which the outbox doesn't have.
+  await assert.rejects(outbox.add(run, { queue: "q", name: "welcome", payload: { to: "ada" }, then: { job: { queue: "q" } } }), /enqueueManyThen/);
   // @ts-expect-error An unknown job.
   await assert.rejects(outbox.add(run, { queue: "q", name: "other" }), /not one of the defined jobs/);
   await assert.rejects(outbox.add(run, { queue: "q", name: "resize", payload: { width: "1" as unknown as number } }), /width: expected a number/);
@@ -228,6 +238,34 @@ test("a delay counts from the call, however long the job waits in the table", re
   const left = later.runAt - later.createdAt;
   assert.ok(left > 50_000 && left <= 60_000, `${left} ms left`);
   assert.equal(overdue.state, "ready");
+});
+
+test("a job waits for others that Systole has, and one that nobody has stays in the table", real, async (t) => {
+  const client = shared.client();
+  const { outbox, table } = await newOutbox(t);
+  const queue = newQueue();
+  const first = await client.enqueue({ queue, name: "first" });
+  await outbox.add(onPool, { queue, name: "second", onLost: "hold", after: { jobs: [first.id], when: "finished" } });
+  await outbox.add(onPool, { queue, name: "lost", after: { jobs: ["9000000000000000000"] } });
+  const { problems } = relay(t, outbox);
+  await until("the relay is done with both", async () => (await rows(table)).every((row) => row.ready_at === null));
+  assert.deepEqual(problems.map(({ row }) => row?.refused), [true]);
+  assert.match((await rows(table))[0]!.error!, /9000000000000000000/);
+  const [, second, ...others] = await jobsIn(client, queue);
+  assert.ok(second && others.length === 0);
+  assert.deepEqual([second.name, second.state, second.onLost], ["second", "blocked", "hold"]);
+  assert.deepEqual((await client.jobs.get(second.id))?.after, [{ id: first.id, state: "ready", waiting: true }]);
+});
+
+test("a job can replace the waiting one that has its key", real, async (t) => {
+  const client = shared.client();
+  const { outbox, table } = await newOutbox(t);
+  const queue = newQueue();
+  for (const name of ["first", "second"]) await outbox.add(onPool, { queue, name, uniqueKey: "same", uniqueForMs: 60_000, onDuplicate: "replace" });
+  const { problems } = relay(t, outbox);
+  await empty(table);
+  assert.deepEqual(await namesIn(client, queue), ["second"]);
+  assert.deepEqual(problems, []);
 });
 
 test("a job whose own key is taken is dropped, as enqueue does", real, async (t) => {

@@ -26,7 +26,10 @@ export interface OutboxOptions {
 /** A key without a window is free again when its job finishes, so a repeat after that would add a second job. */
 type Key = { uniqueKey?: undefined; uniqueForMs?: undefined } | { uniqueKey: string; uniqueForMs: number };
 
-/** What `client.enqueue` takes, but a `uniqueKey` needs `uniqueForMs`. */
+/**
+ * What `client.enqueue` takes, but a `uniqueKey` needs `uniqueForMs`. `after` can only name jobs that
+ * Systole already has: one that still waits in the outbox has no id yet.
+ */
 export type OutboxJob<Jobs extends JobDefinitions = UntypedJobs> = NewJob<Jobs> & Key;
 
 /** The row an error is about. */
@@ -120,7 +123,7 @@ export class Outbox<Jobs extends JobDefinitions = UntypedJobs> {
   /**
    * Adds a job in the transaction that `run` belongs to. It reaches Systole only if that commits.
    * A job over one of Systole's limits throws here, before any SQL runs. `delayMs` counts from this
-   * call, by Postgres's clock.
+   * call, by Postgres's clock. There is no `then` here, because the relay sends every job by itself.
    */
   async add(run: RunSql, job: OutboxJob<Jobs>): Promise<void> {
     const { delayMs, uniqueKey, uniqueForMs, ...rest } = job;
@@ -145,6 +148,7 @@ export type { Relay };
 
 /** The server's limits, so that a mistake fails the caller's transaction and not the relay. */
 function check(job: OutboxJob): void {
+  if ("then" in job) throw new TypeError("An outbox can't add a job after others with `then`, because it sends each job by itself. Use enqueueManyThen.");
   if (job.uniqueKey !== undefined) {
     checkName("uniqueKey", job.uniqueKey);
     if (job.uniqueForMs === undefined) {
@@ -153,6 +157,20 @@ function check(job: OutboxJob): void {
     whole("uniqueForMs", job.uniqueForMs, MIN_WINDOW_MS, TEN_YEARS_MS);
   } else if (job.uniqueForMs !== undefined) {
     throw new TypeError("uniqueForMs needs a uniqueKey");
+  }
+  if (job.onDuplicate !== undefined) {
+    // The outbox gives a job without a key one of its own, so Systole wouldn't notice.
+    if (job.uniqueKey === undefined) throw new TypeError("onDuplicate needs a uniqueKey");
+    oneOf("onDuplicate", job.onDuplicate, ["keep", "replace"]);
+  }
+  if (job.onLost !== undefined) oneOf("onLost", job.onLost, ["retry", "hold"]);
+  if (job.after !== undefined) {
+    const { jobs, when } = job.after;
+    if (!Array.isArray(jobs) || jobs.length < 1 || jobs.length > 1_000) throw new TypeError("after.jobs must name 1 to 1,000 jobs");
+    const bad = jobs.find((id) => !/^[1-9][0-9]{0,18}$/.test(id));
+    if (bad !== undefined) throw new TypeError(`after.jobs must be ids that Systole gave out, not ${JSON.stringify(bad)}`);
+    if (when !== undefined) oneOf("after.when", when, ["completed", "finished"]);
+    if (job.delayMs !== undefined || job.runAt !== undefined) throw new TypeError("Use after or a delay, not both");
   }
   if (job.group !== undefined) checkName("group", job.group);
   if (job.name !== undefined) checkName("name", job.name);
@@ -165,6 +183,10 @@ function check(job: OutboxJob): void {
     if (job.delayMs !== undefined) throw new TypeError("Use delayMs or runAt, not both");
     whole("runAt", Number(job.runAt), 0, YEAR_2200_MS);
   }
+}
+
+function oneOf(what: string, value: string, allowed: readonly string[]): void {
+  if (!allowed.includes(value)) throw new TypeError(`${what} must be ${allowed.map((one) => `"${one}"`).join(" or ")}, not ${JSON.stringify(value)}`);
 }
 
 function checkSize(body: string): void {

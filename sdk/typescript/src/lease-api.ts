@@ -1,6 +1,6 @@
-import type { Transport } from "./http.ts";
+import type { Call, Transport } from "./http.ts";
 import { encode, segment, type Json } from "./json.ts";
-import type { ApiErrorCode } from "./errors.ts";
+import { hasCode, SystoleError, type ApiErrorCode } from "./errors.ts";
 import { Fields, readClaimed, readCompletion, type Claimed } from "./wire.ts";
 
 export interface Completion {
@@ -50,7 +50,40 @@ export class LeaseApi {
 
   async fail(lease: string, id: string, failure: { error: string; retry?: boolean; retryInMs?: number | undefined }, signal: AbortSignal): Promise<void> {
     const body = encode({ lease, error: failure.error, retry: failure.retry, retry_in_ms: failure.retryInMs });
-    await this.#repeat(`/v1/jobs/${segment("job id", id)}/fail`, body, signal);
+    await this.#settled({ method: "POST", path: `/v1/jobs/${segment("job id", id)}/fail`, body, repeatable: true, retries: Infinity, signal });
+  }
+
+  /**
+   * Holds the job. Sent once even if the lease seems over, because the server may still count it and
+   * would run the job again. Nothing else may use the lease meanwhile: that would make a held job
+   * active again.
+   */
+  async hold(lease: string, id: string, error: string, signal: AbortSignal): Promise<void> {
+    const send = async (fields: { error: string; hold?: true; retry?: false }) => {
+      const how = signal.aborted ? { retries: 0 } : { retries: Infinity, signal };
+      await this.#settled({ method: "POST", path: `/v1/jobs/${segment("job id", id)}/fail`, body: encode({ lease, ...fields }), repeatable: true, ...how });
+    };
+    try {
+      await send({ error, hold: true });
+    } catch (refusal) {
+      if (!hasCode(refusal, "invalid")) throw refusal;
+      await send({ error: `${error}\n(Failed for good, because this server can't hold jobs)`, retry: false });
+    }
+  }
+
+  /** Completes one job by itself, for as long as it takes. A request it shared would hold up the others too. */
+  async completeAlone({ id, lease, result }: Completion, signal: AbortSignal): Promise<void> {
+    const body = `{"lease":${encode(lease)}${result === undefined ? "" : `,"result":${result}`}}`;
+    await this.#settled({ method: "POST", path: `/v1/jobs/${segment("job id", id)}/complete`, body, repeatable: true, retries: Infinity, signal });
+  }
+
+  /** After a lost answer, a refusal means that the first request got through. */
+  async #settled(call: Call): Promise<void> {
+    try {
+      await this.#transport.call(call);
+    } catch (error) {
+      if (!(hasCode(error, "lease_lost") && (error as SystoleError).outcomeUnknown)) throw error;
+    }
   }
 
   async heartbeat(

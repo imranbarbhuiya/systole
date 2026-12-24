@@ -11,7 +11,7 @@ import { checkName, encode, type Json, type Jsonify } from "./json.ts";
 import type { LeaseApi } from "./lease-api.ts";
 import { validate, type StandardSchema } from "./schema.ts";
 import { MAX_DELAY_MS, MAX_TIME_MS, delay, monotonic } from "./time.ts";
-import type { Claimed } from "./wire.ts";
+import type { AwaitedJob, Claimed } from "./wire.ts";
 
 export interface JobInfo {
   readonly id: string;
@@ -31,6 +31,9 @@ export interface JobContext extends JobInfo {
    * it to `fetch` and the like: after that, another worker may be running this job.
    */
   readonly signal: AbortSignal;
+
+  /** The jobs that this one waited for, with how each ended. `null` without any. */
+  readonly after: readonly AwaitedJob[] | null;
 
   /** Shows how far the job is, as a whole number from 0 to 100. */
   progress(value: number): Promise<void>;
@@ -67,11 +70,18 @@ export class Run implements JobInfo {
 
   readonly #api: LeaseApi;
   readonly #leaseMs: number;
+  /**
+   * The server holds this job when its lease runs out, and then still takes the lease until a person
+   * decides. So nobody else can have the job, and our own clock doesn't end the run.
+   */
+  readonly #outlivesLease: boolean;
   readonly #steps = new Map<string, Json>();
   readonly #signals = new Map<string, Json>();
   readonly #used = new Set<string>();
   readonly #running = new Set<string>();
   readonly #waiting = new Set<Promise<unknown>>();
+  /** Requests with the lease that are on their way for the handler. */
+  readonly #requests = new Set<Promise<unknown>>();
   /** Aborts `signal`. The lease may still be ours, when the worker is stopping. */
   readonly #handler = new AbortController();
   /** Aborts when the lease is gone, and with it every request that needs it. */
@@ -83,6 +93,8 @@ export class Run implements JobInfo {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #beating: Promise<void> | undefined;
   #settling = false;
+  /** Nothing but the worker's last request may use the lease any more. */
+  #quiet = false;
   #parking: Promise<void> | undefined;
   /** Why the server says that the lease is gone. */
   #gone: Error | undefined;
@@ -99,6 +111,7 @@ export class Run implements JobInfo {
     this.lease = claimed.lease;
     this.#api = api;
     this.#leaseMs = leaseMs;
+    this.#outlivesLease = claimed.onLost === "hold";
     this.#claimedAt = claimed.leaseUntil - leaseMs;
     for (const { key, result } of claimed.steps) this.#steps.set(key, result);
     for (const { name, payload } of claimed.signals) this.#signals.set(name, payload);
@@ -112,6 +125,7 @@ export class Run implements JobInfo {
       attempt: this.attempt,
       maxAttempts: this.maxAttempts,
       signal: this.#handler.signal,
+      after: claimed.after,
       progress: (value) => this.#progress(value),
       step: (key, fn) => this.#step(key, fn),
       sleep: (key, ms) => this.#track(this.#sleep(key, ms)),
@@ -126,6 +140,11 @@ export class Run implements JobInfo {
   /** Aborts when the lease is gone. Its reason says why. */
   get leaseSignal(): AbortSignal {
     return this.#lease.signal;
+  }
+
+  /** Whether a lost worker means a held job. */
+  get holdsWhenLost(): boolean {
+    return this.#outlivesLease;
   }
 
   /** Whether the server may still hold the lease for us, although it is over by our own clock. */
@@ -150,6 +169,7 @@ export class Run implements JobInfo {
     checkKey("step key", key);
     this.#checkLease(); // A blocked event loop holds up the timer that would notice.
     await this.#mayGoOn();
+    await this.#confirmLease();
     this.#handler.signal.throwIfAborted();
     this.#use(key, "step key");
     const saved = this.#steps.get(key);
@@ -211,6 +231,18 @@ export class Run implements JobInfo {
   async #mayGoOn(): Promise<void> {
     if (this.#parking) await this.#parking;
     this.#lease.signal.throwIfAborted();
+  }
+
+  /**
+   * Waits until the server confirms a lease that is over by our own clock. Work that already runs may
+   * go on, but a person may have given the job to another worker, so nothing new starts before that.
+   */
+  async #confirmLease(): Promise<void> {
+    while (monotonic() >= this.#leaseEnds) {
+      await this.check();
+      if (monotonic() >= this.#leaseEnds) await delay(this.#leaseMs / 10, this.#handler.signal);
+      this.#handler.signal.throwIfAborted();
+    }
   }
 
   async #mayPark(): Promise<void> {
@@ -285,6 +317,16 @@ export class Run implements JobInfo {
     this.#settling = true;
   }
 
+  /**
+   * Stops the heartbeats and waits for every request that is out. A held job becomes active again with
+   * any use of its lease, so none may follow the request that holds it.
+   */
+  async quiet(): Promise<void> {
+    this.#quiet = true;
+    this.#schedule(Infinity); // Only for the end of the lease.
+    await Promise.allSettled([...this.#requests, this.#beating]);
+  }
+
   /** Aborts the handler's signal but keeps the lease. */
   interrupt(): void {
     this.#handler.abort(new WorkerStoppedError("The worker is stopping"));
@@ -297,7 +339,7 @@ export class Run implements JobInfo {
 
   /** Asks the server now whether the job is still ours. */
   check(): Promise<void> {
-    if (this.#lease.signal.aborted) return Promise.resolve();
+    if (this.#lease.signal.aborted || this.#quiet) return Promise.resolve();
     this.#beating ??= this.#beat().finally(() => (this.#beating = undefined));
     return this.#beating;
   }
@@ -325,18 +367,21 @@ export class Run implements JobInfo {
   #schedule(ms: number): void {
     if (this.#lease.signal.aborted) return;
     clearTimeout(this.#timer);
-    const left = this.#leaseEnds - monotonic();
+    if (this.#quiet) ms = Infinity;
+    const left = this.#outlivesLease && !this.#quiet ? Infinity : this.#leaseEnds - monotonic();
     this.#timer = setTimeout(
       () => {
-        if (!this.#checkLease()) void this.check();
+        if (this.#checkLease()) return;
+        if (this.#quiet) this.#schedule(Infinity); // The timer was early, or a last heartbeat had moved the end.
+        else void this.check();
       },
       Math.max(0, Math.min(ms, left)),
     );
   }
 
-  /** Whether the lease has run out by our own clock. */
+  /** Whether the lease has run out by our own clock, and with it the run. */
   #checkLease(): boolean {
-    if (monotonic() < this.#leaseEnds) return false;
+    if (monotonic() < this.#leaseEnds || (this.#outlivesLease && !this.#quiet)) return false;
     this.#expired ||= !this.#lease.signal.aborted;
     this.#detach(new LeaseLostError("No heartbeat reached the server before the lease ended"));
     return true;
@@ -350,8 +395,13 @@ export class Run implements JobInfo {
 
   /** Runs a request that needs the lease. When the server refuses it, finds out why. */
   async #leased<T>(request: () => Promise<T>, parks = false): Promise<T> {
+    if (this.#quiet) throw new LeaseLostError("The handler is already over");
+    const sent = request();
+    this.#requests.add(sent);
+    const over = () => void this.#requests.delete(sent);
+    sent.then(over, over);
     try {
-      return await request();
+      return await sent;
     } catch (error) {
       this.#lease.signal.throwIfAborted();
       if (!hasCode(error, "lease_lost")) throw error;

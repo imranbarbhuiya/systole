@@ -8,6 +8,7 @@ import {
   SwallowedParkError,
   isBadRequest,
   WorkerStoppedError,
+  asksToHold,
 } from "./errors.ts";
 import { listen, type ServerEvent } from "./events.ts";
 import { byteLength, checkName, encode, whole } from "./json.ts";
@@ -111,7 +112,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   /**
    * Stops claiming, and resolves when the running jobs are done. After `timeoutMs` (default 25 s) it
    * aborts their `ctx.signal`, gives them one more second and lets go of the rest, which run again
-   * elsewhere once their lease ends.
+   * elsewhere once their lease ends, or are `held` with `onLost: "hold"`.
    */
   stop(options: { timeoutMs?: number } = {}): Promise<void> {
     this.#stopped ??= this.#stop(options.timeoutMs ?? 25_000);
@@ -126,7 +127,8 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     for (const run of this.#runs.keys()) run.interrupt();
     if (await within(idle, GRACE_MS)) return;
     for (const run of this.#runs.keys()) {
-      this.#report(new WorkerStoppedError("The handler did not stop in time. The job runs again when its lease ends."), run);
+      const then = run.holdsWhenLost ? "is held" : "runs again";
+      this.#report(new WorkerStoppedError(`The handler did not stop in time. The job ${then} when its lease ends.`), run);
       run.close();
     }
   }
@@ -217,8 +219,10 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
 
     const { signal: handlerSignal } = run.context;
     const lease = run.leaseSignal;
-    // Work that is done is still sent when only our own clock ended the lease: the server decides.
-    if (lease.aborted && ("error" in outcome || !run.mayStillCount)) {
+    const hold = "error" in outcome && asksToHold(outcome.error);
+    // Work that is done, or may be, is still sent when only our own clock ended the lease: the server
+    // decides. Any other error may come from the abort itself, so it says nothing about the work.
+    if (lease.aborted && (("error" in outcome && !hold) || !run.mayStillCount)) {
       // Whatever the handler made of it, the job is no longer ours to complete or fail.
       if (lease.reason instanceof ParkSignal) {
         if (!("error" in outcome) || !causedBy(outcome.error, lease.reason)) {
@@ -238,7 +242,11 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
 
     if ("error" in outcome) {
       const { error } = outcome;
-      if (handlerSignal.aborted && causedBy(error, handlerSignal.reason)) return this.#putBack(run);
+      if (hold) return this.#hold(run, error, lease);
+      if (handlerSignal.aborted && causedBy(error, handlerSignal.reason)) {
+        // It was cut off in the middle, so for a job that must not silently run twice this is as good as lost.
+        return run.holdsWhenLost ? this.#hold(run, error, lease) : this.#putBack(run);
+      }
       this.#report(error, run);
       const { retry, retryInMs, note = "" } = retryOf(error);
       return this.#api.fail(run.lease, run.id, { error: describe(error) + note, ...(retry ? {} : { retry }), retryInMs }, lease);
@@ -251,12 +259,21 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     } catch (error) {
       return this.#refuseResult(run, error, lease);
     }
+    const completion = { id: run.id, lease: run.lease, result };
     try {
-      await this.#completer.complete({ id: run.id, lease: run.lease, result }, lease);
+      // The result of a job that waits for us is sent until the server answers, and must not hold up others.
+      await (run.holdsWhenLost ? this.#api.completeAlone(completion, lease) : this.#completer.complete(completion, lease));
     } catch (error) {
       if (!isBadRequest(error)) throw error;
       return this.#refuseResult(run, error, lease);
     }
+  }
+
+  /** Nobody knows whether the work is done, so a person has to decide. */
+  async #hold(run: Run, error: unknown, lease: AbortSignal): Promise<void> {
+    this.#report(error, run);
+    await run.quiet();
+    await this.#api.hold(run.lease, run.id, describe(error), lease);
   }
 
   /** The work is done, so running it again would only repeat it. */

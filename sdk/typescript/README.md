@@ -46,8 +46,12 @@ const systole = new Systole({ jobs });
 | Call | Does |
 |---|---|
 | `enqueue(job)`, `enqueueMany(jobs)` | Add one job, or up to 1,000, all or none |
+| `enqueueManyThen(jobs, then, { when })` | The same, and one more job that runs after them |
 | `signal(id, name, payload?)` | Wake a job that waits for a signal |
 | `jobs.get`, `.list`, `.cancel`, `.retry` | |
+| `jobs.run(id)` | Start a delayed job now, or one that waits for its next retry |
+| `jobs.settle(id, result?)` | Complete a held job by hand |
+| `jobs.getByKey`, `.runByKey`, `.cancelByKey` | The same for the job that has a `uniqueKey` now: `(queue, uniqueKey)` |
 | `queues.list`, `.get`, `.update` | Pause, cap, rate limit or push |
 | `schedules.list`, `.put`, `.delete`, `.run` | Cron or fixed interval |
 
@@ -56,6 +60,10 @@ Failed calls throw a `SystoleError`. Its `code` is the server's (`not_found`, `c
 **Speed.** Jobs you add at the same time share requests, so `Promise.all` over many `enqueue` calls is fine. Each call still succeeds or fails on its own. Use `enqueueMany` when they must be added all or none.
 
 **Retries.** Reads and other calls that are safe to repeat are tried again after a network failure. `enqueue` is only when the job has a `uniqueKey`: without one, a lost answer could mean two jobs, so you get the error and decide. The key blocks duplicates only until its job finishes: a retry after that adds a second job, unless `uniqueForMs` covers the retries. A signal that is sent again after a lost answer can reach a later run of the same job, if somebody retried the job by hand in between.
+
+`jobs.cancel`, `.retry`, `.run`, `.settle` and the calls by key are not repeated after a lost answer, because by then they could hit something else: the next job with that key, or a later attempt. The error then has `outcomeUnknown: true`. Look at the job before you try again.
+
+**Newer servers.** A job state this version doesn't know reads as `"unknown"`, so handle that in a `switch` over states.
 
 ### Limits per customer
 
@@ -67,6 +75,26 @@ const jobs = await systole.jobs.list({ queue: "mail", group: "customer-42" });
 
 Groups need server 0.2 or newer. Each group gets up to two running jobs within the queue's ten slots. `enqueueMany` and a schedule's `job` accept the same optional `group`. Read it on jobs or as `ctx.group` in a handler. Ungrouped jobs return `null` and only share the queue limit. Set `maxActivePerGroup` to zero to remove the group limit.
 
+### Replace a waiting job
+
+From here to the worker, everything needs server 0.3. Older ones refuse these options with `invalid`.
+
+```ts
+await systole.enqueue({ queue: "mail", name: "digest", payload: { items }, delayMs: 60_000, uniqueKey: "digest:ada", onDuplicate: "replace" });
+```
+
+If a job with this key still waits and no worker has had it, it gets the new values, and the answer says `replaced: true`. Otherwise nothing changes, as without the option. The last write wins: a call that is repeated after a lost answer can undo values that somebody else wrote in between.
+
+### Run a job after others
+
+```ts
+await systole.enqueue({ queue: "mail", name: "summary", after: { jobs: [a.id, b.id] } });
+
+const { jobs, then } = await systole.enqueueManyThen(pages, { queue: "books", name: "bind" });
+```
+
+The job is `blocked` until all of them have completed. If one fails or is cancelled, it stays blocked, because a retry can still complete that one. With `when: "finished"` it runs however they ended, and its handler sees that in `ctx.after`. `after` doesn't work together with a delay, or in a schedule. `enqueueManyThen` is only repeated after a lost answer if every job and the last one have a `uniqueKey`.
+
 ## Worker
 
 It keeps one event stream open, claims when the server reports work, and never claims more jobs than it has free slots (`concurrency`, default 10).
@@ -76,6 +104,25 @@ It keeps one event stream open, claims when the server reports work, and never c
 `throw new JobError("no such user", { retry: false })` fails a job for good. `{ retryInMs: 60_000 }` picks the delay.
 
 `stop({ timeoutMs })` lets running jobs finish, for 25 s by default. Then it aborts their signals. A handler that throws the signal's reason, as `fetch` does, puts its job back without using an attempt.
+
+### When you don't know whether it happened
+
+A payment request that times out may have gone through. If a second try could pay twice, don't let the job run again by itself:
+
+```ts
+pay: async ({ order }, ctx) => {
+  try {
+    return await bank.pay(order, { signal: ctx.signal });
+  } catch (cause) {
+    if (cause instanceof BankRefused) throw cause; // It surely didn't happen, so an ordinary retry is fine.
+    throw new OutcomeUnknownError(`No answer for order ${order}`, { cause });
+  }
+}
+```
+
+`OutcomeUnknownError` makes the job `held`, whatever its `onLost` is, also as the `cause` of another error. It stays so until somebody calls `jobs.settle`, `.retry` or `.cancel`. The worker never decides this for you. Look for it where a request changes something elsewhere and you got no clear answer: a timeout, a closed connection, a 502 or 504 from a proxy, a `SystoleError` with `outcomeUnknown`, or `ctx.signal` that aborted your request half way. A server before 0.3 can't hold jobs, so there the job fails for good instead.
+
+For a worker that dies in the middle, add the job with `onLost: "hold"`. It is then held when its lease ends, instead of running again. Its last worker may still finish it, as long as nobody else settled it. The TypeScript worker keeps such a handler running through a network break if the claim says that the job is one of these. Servers don't send that yet, so for now its signal aborts when the lease is over, as for any job. A finished result and an `OutcomeUnknownError` are sent even then.
 
 Pass `onError` to send errors to your logger. The default is `console.error`.
 
@@ -130,7 +177,9 @@ const relay = outbox.relay({ run: (sql, params) => pool.query(sql, params) }).st
 process.once("SIGTERM", () => relay.stop());
 ```
 
-`add` takes the options of `enqueue`, typed the same way. A job over one of Systole's limits throws there, so your transaction fails and not the relay. Only Systole itself notices a payload nested more than 128 deep or a broken emoji (half of a surrogate pair): that job [stays in the table](#running-the-relay). If the transaction rolls back, there is no job.
+`add` takes the options of `enqueue`, typed the same way. A job over one of Systole's limits throws there, so your transaction fails and not the relay. Only Systole itself notices a payload nested more than 128 deep or a broken emoji (half of a surrogate pair), or an `after` that names a job it doesn't have: that job [stays in the table](#running-the-relay). If the transaction rolls back, there is no job.
+
+`onLost`, `onDuplicate` and `after` work too. `after` takes ids of jobs that Systole already has. A job that is still in the outbox has no id, so one outbox job can't wait for another, and there is no `enqueueManyThen`. For that, let the job from the outbox add the others from its handler.
 
 ### The table
 
@@ -214,7 +263,7 @@ SELECT count(*), now() - min(created_at) AS oldest FROM systole_outbox WHERE rea
 
 ## Examples and tests
 
-[examples/](examples) has a worker, a cron and an approval workflow.
+[examples/](examples) has a worker, a cron, an approval workflow, and payouts that are held when their outcome is unknown.
 
 ```sh
 npm install
@@ -229,6 +278,8 @@ The outbox tests need a Postgres database and the server program. They skip with
 SYSTOLE_TEST_POSTGRES=postgres://postgres:postgres@127.0.0.1:5432/outbox_test SYSTOLE_TEST_SERVER=../../systole npm test
 ```
 
-With the same two variables, `node test/outbox-load.ts` measures how fast one relay empties 50,000 waiting rows.
+[test/outcomes.test.ts](test/outcomes.test.ts) needs only the program. With `SYSTOLE_TEST_OLD_SERVERS`, paths of older ones with commas between, it also runs against those.
+
+With the first two variables, `node test/outbox-load.ts` measures how fast one relay empties 50,000 waiting rows.
 
 `SYSTOLE_TEST_TOKEN` is that server's token, if it has one. For Bun, run one file at a time: `bun test ./test/worker.test.ts`.

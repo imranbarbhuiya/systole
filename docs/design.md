@@ -310,7 +310,7 @@ The server reads only push queues for delivery. It skips a claim when all jobs c
 
 With `on_lost: "hold"`, a delivery that may have reached the endpoint is held instead of retried when no usable answer comes: a timeout, a connection lost after sending began, an answer that is too large or no HTTP, or a stop of the server while it is out. The server notes just before the first byte leaves that the delivery is on its way. If none left, as with an unknown name or a refused connection, or TLS failed before the request, it is an ordinary failed attempt. Any status is an answer and follows the rules above.
 
- Once database work drains, shutdown waits at most one second for cancelled network calls before checkpointing and exiting.
+ Once database work drains, shutdown waits at most one second for cancelled network calls, and as long for a backup that is still being checked, before checkpointing and exiting.
 
 Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp`, and `webhook-signature: v1,<base64 HMAC-SHA256 of "id.timestamp.body">`. The secret is `whsec_` plus base64. The body is `{"id","queue","name","attempt","payload"}`.
 

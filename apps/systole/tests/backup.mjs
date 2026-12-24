@@ -94,6 +94,15 @@ try {
   await load;
   assert.deepEqual(leftovers(dir), []);
 
+  // The backup has opened and closed the live files. If the server's locks were gone with that,
+  // another SQLite would take itself for the last user and delete the log.
+  await add("load", 1);
+  const wal = statSync(file("systole.db-wal"));
+  const visitor = new DatabaseSync(file("systole.db"));
+  assert.equal(visitor.prepare("SELECT count(*) AS n FROM jobs").get().n, confirmed.size);
+  visitor.close();
+  assert.equal(statSync(file("systole.db-wal")).ino, wal.ino);
+
   // A server starts from the copy, with the tokens in it, and goes on with its jobs.
   const other = file("restored");
   mkdirSync(other);

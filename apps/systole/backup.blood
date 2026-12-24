@@ -161,6 +161,7 @@ priv fn build_copy(path: str, copy: str) -> std.os.Fd needs { std.sys.Fs, std.sy
         BackupError.LogTooLong => fail BackupError.LogTooLong,
         BackupError.GivenUp => fail BackupError.GivenUp,
         BackupError.Failed { why } => fail broken(why),
+        sql.Error.Internal => fail broken("the copy can't be read, and so maybe neither can the database"),
         e => fail broken("$e"),
     }
 }

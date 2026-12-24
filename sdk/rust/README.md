@@ -76,7 +76,7 @@ A handler takes any `Deserialize` payload and returns `JobResult<T>` with any `S
 
 **When a job has to stop**, because somebody cancelled it, another worker may have taken it over, or a shutdown ran out of time, `ctx.cancelled()` resolves with the reason. The handler can clean up and return. After `stop_grace` (default 3 s) its future is dropped where it waits.
 
-**Shutdown** starts when the future you give to `run_until` resolves. Running jobs may finish for `shutdown_timeout` (default 25 s). Those that don't are stopped as above and go back to the server without using an attempt. Wait for `run_until` to return. Dropping the worker instead loses the results it has not sent yet, and those jobs run again.
+**Shutdown** starts when the future you give to `run_until` resolves. Running jobs may finish for `shutdown_timeout` (default 25 s). Those that don't are stopped as above and go back to the server without using an attempt. A job with `OnLost::Hold` was cut off in the middle then, so it is `Held` instead, and a person has to decide: give `shutdown_timeout` enough time for such jobs. Only a result or a `JobError::fatal` from its handler still counts. Wait for `run_until` to return. Dropping the worker instead loses the results it has not sent yet, and those jobs run again.
 
 Use `tokio::task::spawn_blocking` for work that blocks. A handler that blocks its thread can't be stopped, and can hold up the heartbeats that keep its job.
 
@@ -101,11 +101,11 @@ async fn payout(order: String, _ctx: Context) -> JobResult<String> {
 }
 ```
 
-`JobError::outcome_unknown` makes the job `Held`, whatever its `on_lost` is. It stays so until somebody calls `settle`, `retry` or `cancel`. `?` passes it on. An error that you make from its text is an ordinary one again.
+`JobError::outcome_unknown` makes the job `Held`. It stays so until somebody calls `settle`, `retry` or `cancel`. `?` passes it on. An error that you make from its text is an ordinary one again. The server has to hear of it, though: if it can't be reached until the lease is over, an ordinary job runs again. Only `OnLost::Hold` rules that out. `on_error` gets the error in any case, also when the job was cancelled meanwhile.
 
 The worker never decides this for you. Look for it where a request changes something elsewhere and you got no clear answer: a timeout, a closed connection, a 502 or 504 from a proxy, an `Error` whose `outcome_unknown()` is true, or a request that you dropped when `ctx.cancelled()` resolved. A server before 0.3 can't hold jobs, so there the job fails for good instead.
 
-For a worker that dies in the middle, add the job with `on_lost(OnLost::Hold)`. It is then held when its lease ends, instead of running again. Its last worker may still finish it, as long as nobody else settled it. The Rust worker keeps such a handler running through a network break if the claim says that the job is one of these. Servers don't send that yet, so for now `ctx.cancelled()` resolves when the lease is over, as for any job. A finished result and an unknown outcome are sent even then.
+For a worker that dies in the middle, add the job with `on_lost(OnLost::Hold)`. It is then held when its lease ends, instead of running again. Its last worker may still finish it, as long as nobody else settled it. So the worker lets such a handler go on through a network break, and sends its result when the server is back. No new step starts until then. In a handler, `ctx.info().on_lost` says which kind of job it is.
 
 ## Workflows
 

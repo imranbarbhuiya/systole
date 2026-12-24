@@ -285,6 +285,9 @@ impl NewJob {
         if let Some(why) = &self.broken {
             return Err(Error::InvalidInput(format!("the payload can't be JSON: {why}")));
         }
+        if self.on_lost == Some(OnLost::Unknown) {
+            return Err(Error::InvalidInput("OnLost::Unknown is only for reading what a newer server says".into()));
+        }
         check_name("queue", &self.queue, MAX_NAME)
     }
 

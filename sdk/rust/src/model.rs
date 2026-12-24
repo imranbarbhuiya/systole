@@ -155,7 +155,7 @@ pub enum OnLost {
     Retry,
     /// It is [`Held`](JobState::Held) until a person decides.
     Hold,
-    /// Something from a newer server.
+    /// Something from a newer server. Only for reading: a new job can't have it.
     #[serde(other)]
     Unknown,
 }

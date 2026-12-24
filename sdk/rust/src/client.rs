@@ -7,7 +7,7 @@ use reqwest::Method;
 use serde::Serialize;
 use serde::de::Error as _;
 
-use crate::error::{Code, Error, MAX_NAME, check_name, segment};
+use crate::error::{Code, Error, MAX_NAME, check_name, check_text, percent_encode, segment};
 use crate::job::{NewJob, When};
 use crate::model::{Enqueued, EnqueuedThen, Job, JobDetail, JobState, Jobs, Queue, Queues, Schedule, Schedules, State};
 use crate::time::millis;
@@ -282,7 +282,8 @@ impl Client {
     /// # Ok(()) }
     /// ```
     pub async fn job_by_key(&self, queue: &str, unique_key: &str) -> Result<Option<Job>, Error> {
-        let path = format!("/v1/jobs?queue={}&unique_key={}", segment("queue", queue)?, segment("unique key", unique_key)?);
+        check_text("unique key", unique_key, MAX_NAME)?;
+        let path = format!("/v1/jobs?queue={}&unique_key={}", segment("queue", queue)?, percent_encode(unique_key));
         let answer: Jobs<Job> = self.transport.call(Call::get(path)).await?;
         Ok(answer.jobs.into_iter().next())
     }
@@ -480,6 +481,7 @@ impl Client {
             unique_key: &'a str,
         }
         check_name("queue", queue, MAX_NAME)?;
+        check_text("unique key", unique_key, MAX_NAME)?;
         self.state(Call::post(format!("/v1/jobs/{action}")).body(&Key { queue, unique_key })?).await
     }
 

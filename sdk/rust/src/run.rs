@@ -45,6 +45,9 @@ pub struct JobInfo {
     pub max_attempts: u32,
     /// The jobs that this one waited for, with how each ended. `None` without any.
     pub after: Option<Vec<AwaitedJob>>,
+    /// What happens to it when its worker is lost: [`Hold`](OnLost::Hold) keeps it for a person instead
+    /// of running it again. `None` before server 0.3.
+    pub on_lost: Option<OnLost>,
 }
 
 /// What a handler can do with its job. Clones belong to the same run of the job.
@@ -429,7 +432,7 @@ impl Run {
             ..State::default()
         };
         let run = Run {
-            info: JobInfo { id, queue, name, group, attempt, max_attempts, after },
+            info: JobInfo { id, queue, name, group, attempt, max_attempts, after, on_lost },
             lease,
             transport,
             lease_for,
@@ -481,7 +484,7 @@ impl Run {
 
     /// Whether the end of the lease by our own clock ends the run.
     fn needs_lease(&self) -> bool {
-        !self.outlives_lease || self.quiet.load(Ordering::Acquire)
+        !self.outlives_lease
     }
 
     fn check_lease(&self) {
@@ -493,7 +496,7 @@ impl Run {
     /// Notices that the lease has run out, also when a blocked thread kept `keep_alive` from it. For a
     /// job that outlives its lease, waits until the server confirms it. Work that already runs may go
     /// on, but a person may have given the job to another worker, so nothing new starts before that.
-    async fn confirm_lease(&self) {
+    pub(crate) async fn confirm_lease(&self) {
         loop {
             let confirmed = self.confirmed.notified();
             if !self.expired() {
@@ -679,6 +682,11 @@ impl Run {
         lock(&self.unanswered).take()
     }
 
+    /// Why the handler should stop.
+    pub(crate) fn stop_reason(&self) -> Option<StopReason> {
+        *self.stop.borrow()
+    }
+
     pub(crate) fn stop_changes(&self) -> watch::Receiver<Option<StopReason>> {
         self.stop.subscribe()
     }
@@ -792,14 +800,15 @@ impl Run {
         }
     }
 
-    /// Like `while_ours`, for how the job ended. It goes out once even if our own clock says that the
-    /// lease is over: the server may still count it, and would run the job again.
+    /// Like `while_ours`, for how the job ended. The first try runs to its end even if our own clock says
+    /// that the lease is over by then: the server may still count it, and would otherwise not learn what
+    /// happened.
     async fn at_least_once<T: DeserializeOwned>(&self, call: &Call) -> (Result<T, Error>, bool) {
-        if self.gone().is_none() || !self.may_still_count() {
+        if self.gone().is_some() && !self.may_still_count() {
             return self.while_ours(call).await;
         }
         match self.transport.once(call, self.transport.timeout().min(self.lease_for / 2)).await {
-            Err(error) if error.worth_repeating(true) => (Err(Error::Stopped(StopReason::LeaseLost)), true),
+            Err(error) if error.worth_repeating(true) => self.repeat(call, 1, error.outcome_unknown()).await,
             answer => (answer, false),
         }
     }
@@ -808,14 +817,19 @@ impl Run {
     /// repeat, because the server refuses a lease that is no longer current. Also tells whether an
     /// earlier try may have got through.
     async fn while_ours<T: DeserializeOwned>(&self, call: &Call) -> (Result<T, Error>, bool) {
-        let mut unsure = false;
+        self.repeat(call, 0, false).await
+    }
+
+    async fn repeat<T: DeserializeOwned>(&self, call: &Call, failures: u32, mut unsure: bool) -> (Result<T, Error>, bool) {
         let attempts = async {
-            for failures in 0.. {
+            for failures in failures.. {
+                if failures > 0 {
+                    sleep(backoff(failures - 1, Duration::from_millis(200), Duration::from_secs(5))).await;
+                }
                 match self.transport.once(call, self.transport.timeout()).await {
                     Err(error) if error.worth_repeating(true) => unsure |= error.outcome_unknown(),
                     answer => return answer,
                 }
-                sleep(backoff(failures, Duration::from_millis(200), Duration::from_secs(5))).await;
             }
             Err(Error::Stopped(StopReason::LeaseLost))
         };
@@ -847,7 +861,8 @@ impl Run {
         let mut next = *lock(&self.lease_ends) - self.lease_for * 2 / 3;
         loop {
             let ends = *lock(&self.lease_ends);
-            let wake = match (self.quiet.load(Ordering::Acquire), self.outlives_lease) {
+            let quiet = self.quiet.load(Ordering::Acquire);
+            let wake = match (quiet, self.outlives_lease) {
                 (true, _) => ends,
                 (false, true) => next,
                 (false, false) => ends.min(next),
@@ -855,7 +870,7 @@ impl Run {
             tokio::select! {
                 _ = self.until_gone() => return,
                 () = self.check_now.notified() => {}
-                () = sleep_until(wake) => {}
+                () = sleep_until(wake), if !(quiet && self.outlives_lease) => {}
             }
             self.check_lease();
             if self.gone().is_some() {

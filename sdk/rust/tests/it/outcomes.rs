@@ -1,7 +1,7 @@
 //! Held and blocked jobs, unique keys, and handlers that don't know what happened. All but the first
 //! test need server 0.3.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use systole::{
@@ -11,7 +11,7 @@ use systole::{
 use tokio::sync::Notify;
 use tokio::time::sleep;
 
-use crate::harness::{Counter, Fault, Network, Seen, Sent, Server, finished, get, ms, older_than, until, work};
+use crate::harness::{Counter, Fault, Network, Seen, Sent, Server, answer, finished, get, ms, older_than, until, work};
 
 fn job(name: &str) -> NewJob {
     NewJob::new("q").name(name)
@@ -34,20 +34,12 @@ async fn in_state(client: &Client, id: &str, state: JobState) {
         .await;
 }
 
-/// Stands in for a server that says `on_lost` in a claim: `hold` for jobs called `pay`.
-fn claims_say_what_is_lost(network: &Network) {
-    network.rewrite(|sent, body| {
-        if sent.path != "/v1/claim" {
-            return body;
-        }
-        let body = without_on_lost(&body);
-        body.replace(r#""name":"pay""#, r#""name":"pay","on_lost":"hold""#)
-            .replace(r#""name":"plain""#, r#""name":"plain","on_lost":"retry""#)
-    });
-}
-
 fn without_on_lost(body: &str) -> String {
     body.replace(r#","on_lost":"hold""#, "").replace(r#","on_lost":"retry""#, "")
+}
+
+fn lease_lost() -> Fault {
+    Fault::Instead(answer("409 Conflict", r#"{"error":{"code":"lease_lost","message":"over"}}"#))
 }
 
 /// Loses what a worker says about its jobs.
@@ -67,10 +59,13 @@ async fn older_servers_refuse_the_options_and_fail_what_they_cannot_hold() {
     let runs = Counter::default();
     let _working = work(&client, |worker| {
         let runs = runs.clone();
-        worker.handle("good", |(): (), ctx: Context| async move { Ok(ctx.info().after.is_none()) }).handle("unsure", move |(): (), _| {
-            runs.add();
-            async { Err::<(), _>(JobError::outcome_unknown("no answer")) }
-        })
+        worker.handle("good", |(): (), ctx: Context| async move { Ok(ctx.info().after.is_none() && ctx.info().on_lost.is_none()) }).handle(
+            "unsure",
+            move |(): (), _| {
+                runs.add();
+                async { Err::<(), _>(JobError::outcome_unknown("no answer")) }
+            },
+        )
     });
     assert_eq!(finished(&client, &added[0].id).await.result.get(), "true");
     // It can't hold the job, but the job doesn't run again by itself either.
@@ -105,6 +100,14 @@ async fn options_reach_the_server_and_come_back() {
     assert_eq!(client.queue("q").await.unwrap().counts.blocked, 1);
     assert_eq!(code(client.enqueue(job("a").after([&first], When::Completed).delay(ms(1))).await), Code::Invalid);
 
+    for refused in [
+        client.enqueue(job("a").on_lost(OnLost::Unknown)).await.unwrap_err(),
+        client.enqueue_many([job("a").on_lost(OnLost::Unknown)]).await.unwrap_err(),
+        client.put_schedule("a", NewSchedule::cron("@daily", job("a").on_lost(OnLost::Unknown))).await.unwrap_err(),
+    ] {
+        assert!(matches!(refused, Error::InvalidInput(_)), "{refused:?}");
+    }
+
     let digest = |n: u32| job("digest").payload(&n).unique_key("k").delay(Duration::from_secs(60));
     let added = client.enqueue(digest(1)).await.unwrap();
     let replaced = client.enqueue(digest(2).on_duplicate(OnDuplicate::Replace)).await.unwrap();
@@ -132,6 +135,11 @@ async fn a_job_is_found_run_and_cancelled_by_its_key() {
     assert_eq!(client.run_by_key("q", "k & 1").await.unwrap(), JobState::Ready);
     assert_eq!(client.run_job(&id).await.unwrap(), JobState::Ready);
     assert_eq!(client.cancel_by_key("q", "k & 1").await.unwrap(), JobState::Cancelled);
+    for dots in [".", ".."] {
+        let id = client.enqueue(job("a").unique_key(dots).delay(Duration::from_secs(60))).await.unwrap().id;
+        assert_eq!(client.job_by_key("q", dots).await.unwrap().unwrap().id, id);
+        assert_eq!(client.cancel_by_key("q", dots).await.unwrap(), JobState::Cancelled);
+    }
     assert_eq!(code(client.run_by_key("q", "k & 1").await), Code::NotFound);
     assert_eq!(code(client.settle(&id, &()).await), Code::Conflict);
 }
@@ -283,6 +291,234 @@ async fn not_knowing_still_holds_the_job_after_the_lease() {
     until("it is reported", async || working.reports.kinds() == ["failed"]).await;
 }
 
+async fn no_answer(_: (), _: Context) -> JobResult {
+    Err(JobError::outcome_unknown("no answer"))
+}
+
+#[tokio::test]
+async fn a_refused_repeat_of_a_hold_means_that_the_first_one_worked() {
+    if older_than(3) {
+        return;
+    }
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    let client = server.client();
+    let mut holds = 0;
+    network.fault(move |sent| {
+        holds += u32::from(sent.path.ends_with("/fail"));
+        match (sent.path.ends_with("/fail"), holds) {
+            (false, _) => Fault::None,
+            (true, 1) => Fault::Unanswered,
+            (true, _) => lease_lost(),
+        }
+    });
+    let id = client.enqueue(job("job")).await.unwrap().id;
+    let working = work(&network.client(), |worker| worker.handle("job", no_answer));
+    until("it is repeated", async || network.count("/fail") == 2).await;
+    let reports = working.reports.clone();
+    working.stop().await;
+    assert_eq!((get(&client, &id).await.job.state, reports.kinds()), (JobState::Held, vec!["failed"]));
+}
+
+#[tokio::test]
+async fn a_hold_waits_for_everything_that_uses_the_lease() {
+    if older_than(3) {
+        return;
+    }
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    let client = server.client();
+    let ids: Vec<_> = client.enqueue_many(["beats", "saves"].map(job)).await.unwrap().into_iter().map(|added| added.id).collect();
+    let uses_lease = |sent: &Sent| sent.path.ends_with("/heartbeat") || sent.path.contains("/steps/");
+    let (out, at_hold, beating, saving) = (Arc::new(Mutex::new(0)), Seen::new(), Gate::default(), Gate::default());
+    let (sent_out, holds, beat, save) = (Arc::clone(&out), at_hold.clone(), beating.clone(), saving.clone());
+    let beats = format!("/v1/jobs/{}/", ids[0]);
+    network.fault(move |sent| {
+        if sent.path.ends_with("/fail") {
+            holds.push(*sent_out.lock().unwrap());
+        }
+        if !uses_lease(sent) {
+            return Fault::None;
+        }
+        *sent_out.lock().unwrap() += 1;
+        if sent.path.starts_with(&beats) { &beat } else { &save }.0.notify_one();
+        Fault::Late(ms(150))
+    });
+    network.rewrite(move |sent, body| {
+        *out.lock().unwrap() -= i32::from(uses_lease(sent));
+        body
+    });
+    // One after the other, so that all that is out belongs to the job that is held.
+    let working = work(&network.client(), |worker| {
+        worker
+            .lease(ms(1_000))
+            .concurrency(1)
+            .handle("beats", move |(): (), ctx| {
+                let beating = beating.clone();
+                async move {
+                    beating.0.notified().await;
+                    no_answer((), ctx).await
+                }
+            })
+            .handle("saves", move |(): (), ctx: Context| {
+                let saving = saving.clone();
+                async move {
+                    let left = ctx.clone();
+                    tokio::spawn(async move { left.step("left behind", async { Ok(7) }).await.map(drop) });
+                    saving.0.notified().await;
+                    no_answer((), ctx).await
+                }
+            })
+    });
+    for id in &ids {
+        in_state(&client, id, JobState::Held).await;
+    }
+    working.stop().await;
+    assert_eq!(at_hold.all(), [0, 0]);
+    assert_eq!(get(&client, &ids[1]).await.steps[0].result.get(), "7");
+}
+
+#[tokio::test]
+async fn a_hold_that_is_on_its_way_when_the_lease_ends_still_counts() {
+    if older_than(3) {
+        return;
+    }
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    let client = server.client();
+    network.fault(|sent| match &sent.path {
+        path if path.ends_with("/heartbeat") => Fault::Unanswered, // The server does extend the lease.
+        path if path.ends_with("/fail") => Fault::Late(ms(400)),
+        _ => Fault::None,
+    });
+    let id = client.enqueue(job("job")).await.unwrap().id;
+    let working = work(&network.client(), |worker| {
+        worker.lease(ms(1_000)).handle("job", |(): (), ctx: Context| async move {
+            sleep(ms(700)).await;
+            assert!(ctx.stop_reason().is_none());
+            no_answer((), ctx).await
+        })
+    });
+    in_state(&client, &id, JobState::Held).await;
+    let reports = working.reports.clone();
+    working.stop().await;
+    assert_eq!((get(&client, &id).await.job.error.as_deref(), reports.kinds()), (Some("no answer"), vec!["failed"]));
+}
+
+#[tokio::test]
+async fn a_handler_that_does_not_know_is_heard_even_if_its_job_is_gone() {
+    if older_than(3) {
+        return;
+    }
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    let client = server.client();
+    let added = client.enqueue_many(["cancelled", "lost", "quiet"].map(|how| job("job").payload(how))).await.unwrap();
+    let beat = format!("/v1/jobs/{}/heartbeat", added[1].id);
+    network.fault(move |sent| if sent.path == beat { lease_lost() } else { Fault::None });
+    let started = Counter::default();
+    let working = work(&network.client(), |worker| {
+        let began = started.clone();
+        worker.lease(ms(1_000)).handle("job", move |how: String, ctx: Context| {
+            began.add();
+            async move {
+                let reason = ctx.cancelled().await;
+                Err::<(), _>(if how == "quiet" { reason.into() } else { JobError::outcome_unknown(reason) })
+            }
+        })
+    });
+    until("all run", async || started.get() == 3).await;
+    for added in [&added[0], &added[2]] {
+        client.cancel(&added.id).await.unwrap();
+    }
+    until("they are heard", async || working.reports.kinds().len() >= 3).await;
+    let reports = working.reports.clone();
+    working.stop().await;
+    assert_eq!(
+        added.iter().map(|added| reports.about(&added.id)).collect::<Vec<_>>(),
+        [vec!["failed"], vec!["failed", "lease lost"], vec![]]
+    );
+}
+
+#[tokio::test]
+async fn a_handler_does_not_start_before_its_lease_is_sure() {
+    if older_than(3) {
+        return;
+    }
+    let server = Server::start().await;
+    let client = server.client();
+    for stops in [false, true] {
+        let network = Network::to(&server).await;
+        // The first one has no handler, and hearing of that blocks the thread for longer than the lease.
+        let jobs = [job("nobody").max_attempts(1), job("pay").on_lost(OnLost::Hold), job("plain").backoff(fast())];
+        let added = client.enqueue_many(jobs).await.unwrap();
+        let (pay, plain) = (added[1].id.clone(), added[2].id.clone());
+        let beat = format!("/v1/jobs/{pay}/heartbeat");
+        let lost = beat.clone();
+        network.fault(move |sent| if stops && sent.path == lost { Fault::Lost } else { Fault::None });
+        let attempts = Seen::new();
+        let working = work(&network.client(), |worker| {
+            let (one, two, blocked) = (attempts.clone(), attempts.clone(), Counter::default());
+            worker
+                .lease(ms(1_000))
+                .shutdown_timeout(ms(10))
+                .on_error(move |_| {
+                    if blocked.add() == 1 {
+                        std::thread::sleep(ms(1_100));
+                    }
+                })
+                .handle("pay", move |(): (), ctx: Context| {
+                    one.push(("pay", ctx.attempt() > 1));
+                    async { Ok(()) }
+                })
+                .handle("plain", move |(): (), ctx: Context| {
+                    two.push(("plain", ctx.attempt() > 1));
+                    async { Ok(()) }
+                })
+        });
+        if stops {
+            until("it asks for the lease", async || network.count(&beat) > 0).await;
+            working.stop().await;
+            // It never started, so nothing speaks against another worker.
+            in_state(&client, &pay, JobState::Ready).await;
+            assert_eq!(get(&client, &pay).await.job.attempt, 0);
+            assert!(!attempts.all().iter().any(|(name, _)| *name == "pay"));
+        } else {
+            for id in [&pay, &plain] {
+                assert_eq!(finished(&client, id).await.job.state, JobState::Completed);
+            }
+            let mut seen = attempts.all();
+            seen.sort_unstable();
+            assert_eq!(seen, [("pay", false), ("plain", true)]);
+            assert!(network.count(&beat) > 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_proxys_size_limit_fails_only_what_is_too_large() {
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    network.fault(|sent| match sent.path.as_str() {
+        "/v1/complete" if sent.body.len() > 1_000 => Fault::Instead(answer("413 Payload Too Large", "<h1>413</h1>")),
+        _ => Fault::None,
+    });
+    let client = server.client();
+    let added = client.enqueue_many([2_000, 1].map(|size| job("job").payload(&size).backoff(fast()))).await.unwrap();
+    let runs = Counter::default();
+    let _working = work(&network.client(), |worker| {
+        let runs = runs.clone();
+        worker.handle("job", move |size: usize, _| {
+            runs.add();
+            async move { Ok("x".repeat(size)) }
+        })
+    });
+    let large = finished(&client, &added[0].id).await.job;
+    assert!(large.error.as_deref().unwrap().starts_with("the result can't be saved"), "{:?}", large.error);
+    assert_eq!((large.state, finished(&client, &added[1].id).await.job.state), (JobState::Failed, JobState::Completed));
+    assert_eq!(runs.get(), 2);
+}
+
 #[tokio::test]
 async fn a_shutdown_holds_only_what_must_not_run_twice() {
     if older_than(3) {
@@ -290,17 +526,25 @@ async fn a_shutdown_holds_only_what_must_not_run_twice() {
     }
     let server = Server::start().await;
     let network = Network::to(&server).await;
-    claims_say_what_is_lost(&network);
     let client = server.client();
-    let jobs = [("pay", "told"), ("pay", "deaf"), ("plain", "told"), ("plain", "deaf"), ("plain", "asks")];
-    let added = client.enqueue_many(jobs.map(|(name, how)| job(name).payload(how))).await.unwrap();
+    let jobs =
+        [("pay", "told"), ("pay", "deaf"), ("plain", "told"), ("plain", "deaf"), ("plain", "asks"), ("pay", "own"), ("pay", "final")];
+    let added = client
+        .enqueue_many(jobs.map(|(name, how)| job(name).payload(how).on_lost(if name == "pay" { OnLost::Hold } else { OnLost::Retry })))
+        .await
+        .unwrap();
     let started = Counter::default();
     async fn handle(how: String, ctx: Context) -> JobResult {
         if how == "deaf" {
             sleep(ms(60_000)).await;
         }
         let reason = ctx.cancelled().await;
-        Err(if how == "asks" { JobError::outcome_unknown(reason) } else { reason.into() })
+        Err(match how.as_str() {
+            "asks" => JobError::outcome_unknown(reason),
+            "own" => JobError::from("the request was aborted").retry_in(ms(1)),
+            "final" => JobError::fatal("the bank said no"),
+            _ => reason.into(),
+        })
     }
     let working = work(&network.client(), |worker| {
         let (one, two) = (started.clone(), started.clone());
@@ -315,7 +559,7 @@ async fn a_shutdown_holds_only_what_must_not_run_twice() {
                 handle(how, ctx)
             })
     });
-    until("all run", async || started.get() == 5).await;
+    until("all run", async || started.get() == 7).await;
     working.stop().await;
     let mut states = Vec::new();
     for added in &added {
@@ -324,8 +568,8 @@ async fn a_shutdown_holds_only_what_must_not_run_twice() {
         let job = get(&client, &added.id).await.job;
         states.push((job.state, job.attempt));
     }
-    use JobState::{Held, Ready};
-    assert_eq!(states, [(Held, 1), (Held, 1), (Ready, 0), (Ready, 0), (Held, 1)]);
+    use JobState::{Failed, Held, Ready};
+    assert_eq!(states, [(Held, 1), (Held, 1), (Ready, 0), (Ready, 0), (Held, 1), (Held, 1), (Failed, 1)]);
 }
 
 /// Something that a handler waits for and a test releases.
@@ -339,7 +583,6 @@ async fn a_network_break_ends_only_an_ordinary_job() {
     }
     let server = Server::start().await;
     let network = Network::to(&server).await;
-    claims_say_what_is_lost(&network);
     let client = server.client();
     let pay = client.enqueue(job("pay").on_lost(OnLost::Hold)).await.unwrap().id;
     let plain = client.enqueue(job("plain").max_attempts(1)).await.unwrap().id;
@@ -352,7 +595,7 @@ async fn a_network_break_ends_only_an_ordinary_job() {
             async move {
                 over.0.notified().await;
                 ctx.step("charge", async { Ok(effects.add()) }).await?;
-                Ok(ctx.stop_reason().is_none())
+                Ok(ctx.stop_reason().is_none() && ctx.info().on_lost == Some(OnLost::Hold))
             }
         });
         let (began, seen) = (started.clone(), reasons.clone());
@@ -360,6 +603,7 @@ async fn a_network_break_ends_only_an_ordinary_job() {
             began.add();
             let seen = seen.clone();
             async move {
+                assert_eq!(ctx.info().on_lost, Some(OnLost::Retry));
                 seen.push(ctx.cancelled().await);
                 Ok(())
             }
@@ -387,7 +631,6 @@ async fn a_finished_result_of_a_held_job_waits_for_the_network() {
     }
     let server = Server::start().await;
     let network = Network::to(&server).await;
-    claims_say_what_is_lost(&network);
     let client = server.client();
     let id = client.enqueue(job("pay").on_lost(OnLost::Hold)).await.unwrap().id;
     let finish = Gate::default();
@@ -412,13 +655,43 @@ async fn a_finished_result_of_a_held_job_waits_for_the_network() {
 }
 
 #[tokio::test]
+async fn a_job_held_by_its_lease_still_gets_the_handlers_own_words() {
+    if older_than(3) {
+        return;
+    }
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    let client = server.client();
+    let id = client.enqueue(job("pay").on_lost(OnLost::Hold)).await.unwrap().id;
+    let finish = Gate::default();
+    network.fault(about_jobs);
+    let working = work(&network.client(), |worker| {
+        let over = finish.clone();
+        worker.lease(ms(1_000)).handle("pay", move |(): (), ctx| {
+            let over = over.clone();
+            async move {
+                over.0.notified().await;
+                no_answer((), ctx).await
+            }
+        })
+    });
+    in_state(&client, &id, JobState::Held).await;
+    finish.0.notify_one();
+    until("some tries fail", async || network.count("/fail") >= 2).await;
+    network.fault(|_| Fault::None);
+    until("it says why", async || get(&client, &id).await.job.error.as_deref() == Some("no answer")).await;
+    let reports = working.reports.clone();
+    working.stop().await;
+    assert_eq!((get(&client, &id).await.job.state, reports.about(&id)), (JobState::Held, vec!["failed"]));
+}
+
+#[tokio::test]
 async fn a_held_job_that_a_person_settled_ends_its_handler() {
     if older_than(3) {
         return;
     }
     let server = Server::start().await;
     let network = Network::to(&server).await;
-    claims_say_what_is_lost(&network);
     let client = server.client();
     let id = client.enqueue(job("pay").on_lost(OnLost::Hold)).await.unwrap().id;
     let reasons = Seen::new();

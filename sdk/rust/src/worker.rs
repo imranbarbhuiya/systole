@@ -590,6 +590,8 @@ async fn follow_events(shared: Arc<Shared>, queues: Vec<String>) {
 
 /// How a handler ended.
 enum Ending {
+    /// It had to stop before it began.
+    NotStarted,
     Returned(JobResult<Json>),
     /// It was dropped where it waited.
     Dropped,
@@ -605,14 +607,25 @@ impl Shared {
         let _heart = AbortOnDrop(tokio::spawn(Arc::clone(&run).keep_alive()));
         let outcome = match payload {
             Some(payload) => {
-                let ending = self.handle(&run, payload).await;
+                // The answer to the claim may have taken longer than the lease.
+                run.confirm_lease().await;
+                let ending = match run.stop_reason() {
+                    None => self.handle(&run, payload).await,
+                    Some(_) => Ending::NotStarted,
+                };
                 let done = matches!(&ending, Ending::Returned(Ok(_)));
                 let unsure = matches!(&ending, Ending::Returned(Err(error)) if error.retry == Retry::Hold);
                 run.handler_is_over();
                 match run.settle().await {
                     // The work is done, or may be, so the server decides whether it still counts.
                     Some(_) if (done || unsure) && run.may_still_count() => self.finish(&run, ending, &completer).await,
-                    Some(reason) => Err(Error::Stopped(reason)), // Whatever the handler made of it.
+                    Some(reason) => {
+                        // The one thing worth hearing about a job that is gone. Other errors mostly repeat why it is.
+                        if let (true, Ending::Returned(Err(error))) = (unsure, ending) {
+                            self.report(Some(&run), WorkerErrorKind::Failed(error));
+                        }
+                        Err(Error::Stopped(reason))
+                    }
                     None => self.finish(&run, ending, &completer).await,
                 }
             }
@@ -678,7 +691,7 @@ impl Shared {
             }
             Ending::Returned(Err(error)) => error,
             Ending::Dropped if run.held_when_lost() => JobError::outcome_unknown("the worker shut down before the handler was done"),
-            Ending::Dropped => return run.put_back().await,
+            Ending::Dropped | Ending::NotStarted => return run.put_back().await,
             Ending::Stuck => {
                 // It still runs. Nobody else may start before the lease ends.
                 self.report(Some(run), WorkerErrorKind::Stuck);

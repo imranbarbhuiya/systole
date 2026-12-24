@@ -4,7 +4,13 @@ from datetime import datetime
 from typing import Generic, Literal, Required, TypeAlias, TypedDict, TypeVar
 
 JSON: TypeAlias = str | int | float | bool | None | list["JSON"] | dict[str, "JSON"]
-JobState = Literal["scheduled", "ready", "active", "waiting", "completed", "failed", "cancelled"]
+KnownJobState = Literal[
+    "scheduled", "ready", "active", "waiting", "completed", "failed", "cancelled", "held", "blocked"
+]
+# "unknown" is a state of a newer server that this version doesn't know.
+JobState = Literal[KnownJobState, "unknown"]
+OnLost = Literal["retry", "hold"]
+When = Literal["completed", "finished"]
 T = TypeVar("T")
 Validator: TypeAlias = Callable[[JSON], T]
 
@@ -13,6 +19,13 @@ class BackoffOptions(TypedDict, total=False):
     kind: Literal["fixed", "exponential"]
     base_ms: int
     max_ms: int
+
+
+class After(TypedDict, total=False):
+    """The jobs that have to be done first. By default each must complete."""
+
+    jobs: Required[list[str]]
+    when: When
 
 
 class JobOptions(TypedDict, total=False):
@@ -25,6 +38,9 @@ class JobOptions(TypedDict, total=False):
     backoff: BackoffOptions
     unique_key: str
     unique_for_ms: int
+    on_duplicate: Literal["keep", "replace"]
+    on_lost: OnLost
+    after: After
 
 
 class NewJob(JobOptions, total=False):
@@ -35,7 +51,7 @@ class NewJob(JobOptions, total=False):
 class JobFilter(TypedDict, total=False):
     queue: str
     group: str
-    state: JobState
+    state: KnownJobState
     name: str
     before: str
     limit: int
@@ -70,6 +86,22 @@ class ScheduleSettings(TypedDict, total=False):
 class Enqueued:
     id: str
     duplicate: bool
+    replaced: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class EnqueuedThen:
+    jobs: list[Enqueued]
+    then: Enqueued
+
+
+@dataclass(frozen=True, slots=True)
+class AwaitedJob:
+    """A job named in `after`. Its state is None if it was deleted."""
+
+    id: str
+    state: JobState | None
+    waiting: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +129,7 @@ class JobSummary(JobInfo):
     worker: str | None
     lease_until: int | None
     backoff: Backoff
+    on_lost: OnLost | Literal["unknown"] | None
     unique_key: str | None
     schedule: str | None
     created_at: int
@@ -134,6 +167,7 @@ class Job(JobSummary):
     attempts: list[Attempt]
     steps: list[Step]
     signals: list[Signal]
+    after: list[AwaitedJob] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +177,8 @@ class Claim(JobInfo):
     lease_until: int
     steps: list[Step]
     signals: list[Signal]
+    after: list[AwaitedJob] | None
+    on_lost: OnLost | Literal["unknown"] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +195,8 @@ class Counts:
     completed: int
     failed: int
     cancelled: int
+    held: int
+    blocked: int
 
 
 @dataclass(frozen=True, slots=True)

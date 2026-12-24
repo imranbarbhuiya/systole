@@ -2,13 +2,14 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import fields as attributes
-from typing import TypeVar, cast, get_args
+from typing import Literal, TypeVar, cast, get_args
 from urllib.parse import quote
 
 from .errors import ErrorCode, JobError, SystoleError
 from .models import (
     JSON,
     Attempt,
+    AwaitedJob,
     Backoff,
     Claim,
     Counts,
@@ -16,6 +17,8 @@ from .models import (
     Job,
     JobState,
     JobSummary,
+    KnownJobState,
+    OnLost,
     PushedJob,
     Queue,
     Schedule,
@@ -26,7 +29,7 @@ from .models import (
 
 T = TypeVar("T")
 MAX_DELAY_MS = 315_360_000_000
-_STATES = frozenset(get_args(JobState))
+_STATES = frozenset(get_args(KnownJobState))
 _STATUS = {
     "invalid": 400,
     "unauthorized": 401,
@@ -128,9 +131,23 @@ def items(obj: dict[str, JSON], key: str, parse: Callable[[dict[str, JSON]], T])
 
 def state(obj: dict[str, JSON]) -> JobState:
     value = read(obj, "state", str)
-    if value not in _STATES:
-        raise unexpected("a job state")
-    return cast(JobState, value)
+    # One state from a newer server must not make a whole list unreadable.
+    return cast(JobState, value) if value in _STATES else "unknown"
+
+
+def _on_lost(obj: dict[str, JSON]) -> OnLost | Literal["unknown"] | None:
+    value = optional(obj, "on_lost", str)
+    return cast(OnLost, value) if value in ("retry", "hold") else None if value is None else "unknown"
+
+
+def _awaited(obj: dict[str, JSON]) -> AwaitedJob:
+    return AwaitedJob(
+        read(obj, "id", str), None if obj.get("state") is None else state(obj), read(obj, "waiting", bool)
+    )
+
+
+def _after(obj: dict[str, JSON]) -> list[AwaitedJob] | None:
+    return None if obj.get("after") is None else items(obj, "after", _awaited)
 
 
 def ok(obj: dict[str, JSON]) -> None:
@@ -139,7 +156,9 @@ def ok(obj: dict[str, JSON]) -> None:
 
 
 def enqueued(obj: dict[str, JSON]) -> Enqueued:
-    return Enqueued(read(obj, "id", str), read(obj, "duplicate", bool))
+    return Enqueued(
+        read(obj, "id", str), read(obj, "duplicate", bool), optional(obj, "replaced", bool) or False
+    )
 
 
 def enqueued_many(obj: dict[str, JSON], count: int) -> list[Enqueued]:
@@ -184,6 +203,8 @@ def claim(obj: dict[str, JSON]) -> Claim:
         read(obj, "lease_until", int),
         items(obj, "steps", _step),
         items(obj, "signals", _signal),
+        _after(obj),
+        _on_lost(obj),
     )
 
 
@@ -207,6 +228,7 @@ def summary(obj: dict[str, JSON]) -> JobSummary:
         Backoff(
             "fixed" if kind == "fixed" else "exponential", read(b, "base_ms", int), read(b, "max_ms", int)
         ),
+        _on_lost(obj),
         optional(obj, "unique_key", str),
         optional(obj, "schedule", str),
         read(obj, "created_at", int),
@@ -227,6 +249,7 @@ def job(obj: dict[str, JSON]) -> Job:
         attempts=items(obj, "attempts", _attempt),
         steps=items(obj, "steps", _step),
         signals=items(obj, "signals", _signal),
+        after=_after(obj),
     )
 
 
@@ -248,6 +271,8 @@ def queue(obj: dict[str, JSON]) -> Queue:
             read(counts, "completed", int),
             read(counts, "failed", int),
             read(counts, "cancelled", int),
+            optional(counts, "held", int) or 0,
+            optional(counts, "blocked", int) or 0,
         ),
     )
 

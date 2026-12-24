@@ -48,6 +48,34 @@ class JobError(Exception):
         self.retry_in_ms = retry_in_ms
 
 
+class OutcomeUnknownError(Exception):
+    """Raise in a handler that can't tell whether its work happened.
+
+    A payment request that got no answer is one. The job is then `held` until a person settles,
+    retries or cancels it, whatever its `on_lost` says, and never runs again by itself. It also counts
+    as the cause or context of another error, unless that is a `JobError`. Servers before 0.3 can't
+    hold a job, so there it fails for good.
+    """
+
+
+def asks_to_hold(error: BaseException | None) -> bool:
+    seen: set[int] = set()
+    left: list[BaseException | None] = [error]
+    while left:
+        error = left.pop()
+        # A JobError is a decision of its own.
+        if error is None or id(error) in seen or isinstance(error, JobError):
+            continue
+        if isinstance(error, OutcomeUnknownError):
+            return True
+        seen.add(id(error))
+        # The same chain that a traceback shows.
+        left.append(error.__cause__ or (None if error.__suppress_context__ else error.__context__))
+        if isinstance(error, BaseExceptionGroup):
+            left.extend(error.exceptions)
+    return False
+
+
 class JobCancelledError(Exception):
     """The server confirmed that somebody cancelled this job."""
 

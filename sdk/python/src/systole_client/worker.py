@@ -28,6 +28,7 @@ from .errors import (
     SwallowedParkError,
     SystoleError,
     WorkerStoppedError,
+    asks_to_hold,
 )
 from .models import JobInfo
 
@@ -208,8 +209,9 @@ class AsyncWorker:
             finished, _ = await asyncio.wait([done], timeout=1)
             if not finished:
                 for run, task in self._runs.items():
+                    then = "be held" if run.goes_on else "resume"
                     reason = WorkerStoppedError(
-                        "Handler still running. The job will resume when its lease ends."
+                        f"Handler still running. The job will {then} when its lease ends."
                     )
                     self._report(reason, run.job)
                     run.close(reason)
@@ -337,10 +339,10 @@ class AsyncWorker:
     async def _execute(self, run: Run) -> None:
         token = _active_worker.set(self)
         try:
-            run.ensure_lease()
             if self._stopping.is_set():
                 await run.write("wait", timeout_ms=1)
                 return
+            await run.confirm()
             await self._finish(run)
         except (Parked, JobCancelledError):
             pass
@@ -382,13 +384,25 @@ class AsyncWorker:
             run.settling = True
         if isinstance(run.ended, Parked):
             raise SwallowedParkError("Handler continued after parking. Its result was ignored.")
-        run.ensure_lease()
+        hold = asks_to_hold(failure)
+        try:
+            run.ensure_lease()
+        except LeaseLostError:
+            # Work that is done, or may be, is still sent when only our own clock ended the lease: the
+            # server decides. Any other error may come from the lost lease itself.
+            if not run.lapsed or (failure is not None and not hold):
+                raise
         if failure is not None:
-            if isinstance(run.reason, WorkerStoppedError) and (
-                failure is run.reason or failure.__cause__ is run.reason
+            if (
+                not hold
+                and isinstance(run.reason, WorkerStoppedError)
+                and (failure is run.reason or failure.__cause__ is run.reason)
             ):
-                await run.write("wait", timeout_ms=1)
-                return
+                if not run.goes_on:
+                    await run.write("wait", timeout_ms=1)
+                    return
+                # Cut off in the middle. For a job that must not silently run twice, that is as good as lost.
+                hold = True
             if (
                 isinstance(failure, JobError)
                 and failure.retry_in_ms is not None
@@ -409,6 +423,9 @@ class AsyncWorker:
             elif isinstance(failure, SystoleError):
                 retry = failure.code not in ("invalid", "too_large")
             text = "".join(traceback.format_exception(failure))[-4000:]
+            if hold:
+                await run.hold(text)
+                return
             await run.write("fail", error=text, retry=retry, **options)
             return
 
@@ -416,7 +433,11 @@ class AsyncWorker:
             body = wire.encode({"id": run.job.id, "lease": run.job.lease, "result": result})
             if len(body) > 1024 * 1024:
                 raise ValueError("Result larger than 1 MiB")
-            run.completion = self._completer.add(body)
+            if run.goes_on:
+                # Sent until the server answers, so it must not hold up the results of others.
+                await run.write("complete", result=result)
+                return
+            run.completion = self._completer.add(body, lambda: run.lapsed)
             await run.completion
         except (ValueError, TypeError, RecursionError, SystoleError) as error:
             if isinstance(error, SystoleError) and error.code not in ("invalid", "too_large"):

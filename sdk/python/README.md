@@ -36,6 +36,7 @@ import asyncio
 
 from systole_client import AsyncClient, AsyncContext, AsyncWorker
 
+
 async def main() -> None:
     async with AsyncClient() as client:
         worker = AsyncWorker(client, ["orders"])
@@ -49,6 +50,7 @@ async def main() -> None:
         await client.signal(job.id, "approval", True)
         await worker.run()
 
+
 asyncio.run(main())
 ```
 
@@ -60,8 +62,12 @@ In a web app, use `async with worker:` around the lifespan's `yield`. In a plain
 |---|---|
 | `enqueue(queue, payload, name=...)` | Add a job. Any JSON value works |
 | `enqueue_many([{"queue": "mail"}, ...])` | Add up to 1,000 jobs, all or none |
+| `enqueue_many_then(jobs, then, when=...)` | The same, and one more job that runs after them |
 | `get_job(id)`, `list_jobs(queue=..., before=...)` | Get one job or a page, newest first |
 | `cancel(id)`, `retry(id)`, `signal(id, name, payload)` | Stop, restart or wake a job |
+| `run_job(id)` | Start a delayed job now, or one that waits for its next retry |
+| `settle(id, result)` | Complete a held job by hand |
+| `get_job_by_key(queue, key)`, `run_by_key(queue, key)`, `cancel_by_key(queue, key)` | The same for the job that has a `unique_key` now |
 | `list_queues()`, `get_queue(name)`, `update_queue(name, ...)` | Pause, limit or push |
 | `list_schedules()`, `put_schedule(name, job, cron=...)`, `delete_schedule(name)`, `run_schedule(name)` | Cron or `every_ms` |
 
@@ -69,9 +75,33 @@ A missing job gives `None`. Failed requests raise `SystoleError`. Check `code`, 
 
 Concurrent enqueues share requests. Each succeeds or fails on its own. After a lost reply the client retries reads and other safe calls. It retries enqueues only when every job has a `unique_key`. The key lasts until the job finishes. Set `unique_for_ms` too if it could finish before a retry.
 
+`cancel`, `retry`, `run_job`, `settle` and the writes by key are not repeated after a lost reply. By then they could hit something else: the next job with that key, or a later attempt. If `outcome_unknown` is true, look at the job before you try again.
+
+A job state this version doesn't know reads as `"unknown"`.
+
 For per-customer limits, use `client.update_queue("mail", max_active=10, max_active_per_group=2)`. Pass `group` to enqueue, job filters and schedule templates. Read it on a job or as `ctx.group`. Jobs without a group only share the queue limit.
 
 Pass `validators={"welcome": Welcome.model_validate}` to the client, or use any function that takes a JSON value and raises on invalid input. The client checks the input and sends it unchanged. The handler receives the validator's return value. Invalid payloads fail without a retry.
+
+### Replace a waiting job
+
+This and the next part need server 0.3. Older ones refuse these options with `invalid`.
+
+```python
+client.enqueue("mail", items, name="digest", delay_ms=60_000, unique_key="digest:ada", on_duplicate="replace")
+```
+
+If a job with this key still waits and no worker has had it, it gets the new values, and the answer has `replaced=True`. Otherwise nothing changes, as without the option. The last write wins: a call that is repeated after a lost reply can undo values that somebody else wrote in between.
+
+### Run a job after others
+
+```python
+client.enqueue("mail", name="summary", after={"jobs": [a.id, b.id]})
+added = client.enqueue_many_then(pages, {"queue": "books", "name": "bind"})
+print(added.then.id)
+```
+
+The job is `blocked` until all of them have completed. If one fails or is cancelled, it stays blocked, because a retry can still complete that one. With `when="finished"` it runs however they ended, and its handler sees that in `ctx.after`. `after` can't go with a delay or in a schedule. `enqueue_many_then` is repeated after a lost reply only if every job and the last one have a `unique_key`.
 
 ## Workers and workflows
 
@@ -93,11 +123,32 @@ if not approval.timed_out:
 
 Sleeping or waiting frees the slot. **The handler starts from the top each time.** Saved steps return their JSON results. If a timeout interrupts saving a step, calling it again with the same key in that attempt retries only the save. A crash between an effect and its save can repeat it. Use a different key for each step and sleep. Finish steps before parking. Let the internal parking exception pass through. A timed-out wait stays timed out even if the signal arrives later.
 
+### When you don't know whether it happened
+
+A payment request that times out may have gone through. If a second try could pay twice, don't let the job run again by itself:
+
+```python
+@worker.handler("pay")
+def pay(order: dict[str, str], ctx: Context) -> str:
+    try:
+        return bank.pay(order, timeout=10)
+    except (TimeoutError, ConnectionError) as error:
+        raise OutcomeUnknownError(f"No answer for {order['id']}") from error
+```
+
+`OutcomeUnknownError` makes the job `held`, whatever its `on_lost` is. It stays so until somebody calls `settle`, `retry` or `cancel`. It also counts inside an exception group, and when another exception is raised from it or while handling it. `raise ... from None` or a `JobError` overrules that.
+
+The worker never decides this for you. Look for it where a request changes something elsewhere and you got no clear answer: a timeout, a closed connection, a 502 or 504 from a proxy, a `SystoleError` with `outcome_unknown`, or a request you cut off because of `ctx.cancelled`. A server before 0.3 can't hold jobs, so there the job fails for good instead.
+
+For a worker that dies in the middle, add the job with `on_lost="hold"`. It is then held when its lease ends, instead of running again. Its last worker may still finish it, as long as nobody else settled it. The Python worker keeps such a handler going through a network break if the claim says that the job is one of these. Servers don't send that yet, so for now `ctx.cancelled` turns true when the lease is over, as for any job. A finished result and an `OutcomeUnknownError` are sent even then.
+
+[examples/payout.py](examples/payout.py) shows all of this.
+
 For push queues, `verify_webhook(secret, headers, raw_body)` checks the signature and timestamp before returning a job. Give it the original bytes. The default tolerance is five minutes. Use the id and attempt to spot repeats.
 
 ## Tests
 
-From this directory, with the package installed, run `python -m unittest` for the fake server. To test a local build as well, run `SYSTOLE_BIN=../../systole python -m unittest`. Each test starts its own server with temporary data.
+From this directory, with the package installed, run `python -m unittest` for the fake server. To test a local build as well, run `SYSTOLE_BIN=../../systole python -m unittest`. Each test starts its own server with temporary data. `SYSTOLE_OLD_BINS`, with commas between the paths, adds a test against older versions.
 
 ```sh
 python -m pip install mypy build

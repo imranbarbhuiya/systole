@@ -196,6 +196,26 @@ async function listFilters() {
   assert.equal((await get(job(j.id))).error, error);
 }
 
+// Completing must not read the other running jobs. It once did, and took 30 times longer here.
+async function manyRunning() {
+  const queue = "running";
+  const complete = async () => {
+    await post("/v1/jobs/batch", { jobs: Array(20).fill({ queue }) });
+    const { jobs } = await post("/v1/claim", { queues: [queue], limit: 20 });
+    const start = performance.now();
+    await post("/v1/complete", { jobs: jobs.map(({ id, lease }) => ({ id, lease })) });
+    return performance.now() - start;
+  };
+  const best = async () => Math.min(await complete(), await complete(), await complete());
+  const alone = await best();
+  for (let i = 0; i < 4; i++) {
+    await post("/v1/jobs/batch", { jobs: Array(1000).fill({ queue }) });
+    await post("/v1/claim", { queues: [queue], limit: 1000, lease_ms: 600000 });
+  }
+  const crowded = await best();
+  assert.ok(crowded < alone * 8, `20 completions took ${alone} ms, and ${crowded} ms next to 4000 running jobs`);
+}
+
 async function timers() {
   const queue = "timers";
   const { id } = await enqueue(queue, { max_attempts: 2, backoff: { kind: "fixed", base_ms: 5 } });
@@ -239,7 +259,7 @@ const dir = await mkdtemp(join(tmpdir(), "systole-"));
 try {
   s = await start(dir);
   try {
-    for (const test of [security, workflow, batches, events, schedules, listFilters, timers]) {
+    for (const test of [security, workflow, batches, events, schedules, listFilters, timers, manyRunning]) {
       await test(dir);
       console.log("ok", test.name);
     }

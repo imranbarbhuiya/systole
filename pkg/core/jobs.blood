@@ -242,10 +242,11 @@ priv fn complete(mut g: Group, items: Vec<Completion>) -> Reply needs { sql.Db }
 }
 
 /// Checks the lease and completes the job in one statement, because this is the hot path.
+/// `+state` keeps bsqlite on the id. With a plain `state` it reads every active job instead.
 priv fn complete_one(mut g: Group, item: Completion) needs { sql.Db } fails { sql.Error, Refusal } {
     if item.result is .Some(r) { check_text("result", r)? }
     let id = item.lease.id
-    let done = sql"UPDATE jobs SET state = 3, rank = $id, wake_at = ${g.now_ms}, error = NULL, result = ${item.result} WHERE id = $id AND state = 1 AND claim_no = ${item.lease.claim_no} RETURNING queue, unique_key, unique_for".returning_opt<DoneRow>()?
+    let done = sql"UPDATE jobs SET state = 3, rank = $id, wake_at = ${g.now_ms}, error = NULL, result = ${item.result} WHERE id = $id AND +state = 1 AND claim_no = ${item.lease.claim_no} RETURNING queue, unique_key, unique_for".returning_opt<DoneRow>()?
     let .Some(d) = done else {
         let _ = held_by(item.lease)?
         fail sql.Error.Internal

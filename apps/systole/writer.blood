@@ -109,8 +109,8 @@ priv fn state_name(state: systole.core.State) -> str {
 }
 
 // Keep every return channel outside the transaction so a failure can wake the whole group.
-priv fn commit_group(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, move first: Request, now: i64) -> Option<i64>
-    needs { sql.Db, systole.core.Zones, Hints } fails { sql.Error }
+priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, move first: Request, now: i64) -> Option<i64>
+    needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
     let answers = Vec.new_linear<Destination>()
     let ops: Vec<systole.core.Op> = []
@@ -129,6 +129,9 @@ priv fn commit_group(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>
     }
     let replies: Vec<systole.core.Reply> = []
     let changed = false
+    let wrote = false
+    let work: Vec<systole.core.Tally> = []
+    let applied: u64 = 0
     ops.reverse()
     let result = try sql.tx_write { tx =>
         provide { sql.InTx(tx.id()) } {
@@ -137,18 +140,27 @@ priv fn commit_group(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>
             while !ops.is_empty() {
                 let op = ops.pop() ?? break
                 if op is .PatchQueue { changed = true }
-                replies.push(group.apply(move op)?)
+                let reply = group.apply(move op)?
+                if reply is .Moved | .Extended | .Step | .Done { wrote = true }
+                replies.push(move reply)
             }
+            if group.moved_jobs() { wrote = true }
+            work = group.work()
             // See the final queue counters in this snapshot. Running these
             // queries after commit would open a new read transaction per query.
             let events = group.finish()?
-            (move events, systole.core.next_wake()?)
+            let next = systole.core.next_wake()?
+            applied = std.sys.Clock.now()
+            (move events, next)
         }
     }
+    let commit_ns = std.sys.Clock.now().saturating_sub(applied)
     if result is .Err(e) {
         for dest in move answers { refuse(move dest, commit_unknown()) }
         fail e
     }
+    // Before the replies, so a client that has its answer finds it counted.
+    if result is .Ok(_) { committed(stats,work,if wrote { .Some(commit_ns) } else { .None }) }
     let i: u64 = 0
     for dest in move answers {
         match move (try replies.replace(i, .Done)) {
@@ -163,18 +175,27 @@ priv fn commit_group(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>
     next
 }
 
-priv fn tick(wake: std.sync.Channel<bool>, now: i64, keep: systole.core.Retention) -> i64
-    needs { sql.Db, systole.core.Zones, Hints } fails { sql.Error }
+priv fn tick(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, now: i64, keep: systole.core.Retention) -> i64
+    needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
+    let wrote = false
+    let work: Vec<systole.core.Tally> = []
+    let applied: u64 = 0
     let (again, events, next) = sql.tx_write { tx =>
         provide { sql.InTx(tx.id()) } {
             check_flush()?
             let group = systole.core.Group.new(now)
             let more = group.tick(keep)?
+            wrote = group.moved_jobs()
+            work = group.work()
             let events = group.finish()?
-            (more, move events, systole.core.next_wake()?)
+            let next = systole.core.next_wake()?
+            applied = std.sys.Clock.now()
+            (more, move events, next)
         }
     }?
+    let commit_ns = std.sys.Clock.now().saturating_sub(applied)
+    committed(stats,work,if wrote { .Some(commit_ns) } else { .None })
     if !events.ready.is_empty() { let _ = wake.try_send(false) }
     Hints.offer(move events)
     if again { return now }
@@ -182,7 +203,7 @@ priv fn tick(wake: std.sync.Channel<bool>, now: i64, keep: systole.core.Retentio
     std.num.min(latest, next ?? latest)
 }
 
-priv fn write_loop(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, keep: systole.core.Retention)
+priv fn write_loop(stats: std.sync.Mutex<Stats>, hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, keep: systole.core.Retention)
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
     let deadline = now_ms()
@@ -190,12 +211,12 @@ priv fn write_loop(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>,
     while true {
         let now = now_ms()
         if now >= deadline {
-            deadline = tick(hints, now, keep)?
+            deadline = tick(stats, hints, now, keep)?
         }
         let delay = std.num.clamp(deadline.checked_sub(now_ms()) ?? 0, 0, 1000)
         match move ch.recv_timeout(delay.to_u64() * 1_000_000) {
             .Ok(first) => {
-                let next = commit_group(hints, ch, move first, now_ms())?
+                let next = commit_group(stats, hints, ch, move first, now_ms())?
                 deadline = std.num.min(deadline, next ?? deadline)
             },
             .Err(.Timeout) => deadline = now_ms(),
@@ -204,10 +225,10 @@ priv fn write_loop(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>,
     }
 }
 
-priv fn writer(hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, keep: systole.core.Retention, handle: Control) -> bool
+priv fn writer(stats: std.sync.Mutex<Stats>, hints: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, keep: systole.core.Retention, handle: Control) -> bool
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock, std.sys.Stdio }
 {
-    match (try write_loop(hints, ch, keep)) {
+    match (try write_loop(stats, hints, ch, keep)) {
         .Ok(_) => true,
         .Err(e) => {
             stop_writer(ch)

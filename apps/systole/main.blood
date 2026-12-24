@@ -32,7 +32,7 @@ priv struct Config {
 priv struct Stop { message: str }
 
 priv fn serve(config: Config, token: str, connections: u64, hub: std.sync.Mutex<std.Map<u64,Subscriber>>,
-              peers: std.sync.Mutex<std.Map<i32,Peer>>)
+              peers: std.sync.Mutex<std.Map<i32,Peer>>, stats: std.sync.Mutex<Stats>, about: Vitals)
     needs { std.sys.Host, std.tasks.Tasks, sql.Db, sql.sqlite.Sqlite, std.os.Libc, systole.core.Zones }
     fails { Stop, std.sys.IoError }
 {
@@ -76,17 +76,17 @@ priv fn serve(config: Config, token: str, connections: u64, hub: std.sync.Mutex<
     std.sys.Stdio.eprintln("Listening on http://$host:$port")
     let ok = scope {
         let writer_task = fork {
-            provide { Outgoing(handle,notices) } { writer(wake,ch,config.keep,handle) }
+            provide { Outgoing(handle,notices) } { writer(stats,wake,ch,config.keep,handle) }
         }
-        let r1 = fork { reader(reads,ch,handle) }
-        let r2 = fork { reader(reads,ch,handle) }
+        let r1 = fork { reader(reads,ch,handle,stats,hub,about) }
+        let r2 = fork { reader(reads,ch,handle,stats,hub,about) }
         let workers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         for _ in 0u64..config.workers {
             let task = fork { decoder(writes,ch,handle,config.tls) }
             workers.push_linear(move task)
         }
         let delivery = fork {
-            push_loop(wake,ch,handle,config.tls,scheduler_done)
+            push_loop(stats,wake,ch,handle,config.tls,scheduler_done)
             delivery_done.notify_all()
         }
         let clean = provide { Connections(connections,peers), Lane(reads,writes,queries,mutations,handle), Api(token,port,queries,mutations,stream_limit(connections),hub), http.SseHub.None, http.PipeLane.None } {
@@ -186,7 +186,9 @@ priv fn start(config: Config, token: str) needs { std.sys.Host, std.tasks.Tasks,
             defer { let _ = hub.into_inner() }
             let peers = std.sync.Mutex.new(std.Map.new<i32,Peer>())
             defer { let _ = peers.into_inner() }
-            serve(config,token,connections,hub,peers)?
+            let counts = std.sync.Mutex.new(stats()?)
+            defer { let _ = counts.into_inner() }
+            serve(config,token,connections,hub,peers,counts,Vitals { path: path.clone(), started_ms: now_ms() })?
         }
         checkpoint()?
     }

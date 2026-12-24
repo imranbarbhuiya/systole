@@ -1,0 +1,221 @@
+namespace systole.app
+
+// Counters live in memory and start at zero with the server. The writer adds
+// a group only after its commit. A scrape copies them, and formats the copy
+// after letting go of the lock, so it never holds up the writer for long.
+
+/// Queues with counters of their own. Names come from requests, so the rest
+/// share one series without a queue label, which no real queue can have.
+priv const TRACKED: u64 = 1000
+/// Queues whose oldest job one scrape looks up.
+priv const AGED: u64 = 1000
+
+priv const COMMIT_BUCKETS_NS: [u64; 12] = [250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000,
+    25_000_000, 50_000_000, 100_000_000, 250_000_000, 1_000_000_000, 5_000_000_000]
+
+@derive(Copy, Eq)
+priv enum Delivered { Ok, HttpError, Timeout, Dns, RefusedAddress, Connect, Tls, BadReply, Other }
+
+priv const RESULTS: [str; 9] = ["ok","http_error","timeout","dns","refused_address","connect","tls","bad_reply","other"]
+
+priv struct Stats {
+    queues: std.SecureMap<str,systole.core.Work>,
+    rest: systole.core.Work = .{},
+    commits: [u64; 13] = [0; 13],
+    commit_ns: u64 = 0,
+    delivered: [u64; 9] = [0; 9],
+}
+
+priv fn stats() -> Stats needs { std.sys.Random } fails { std.sys.IoError } {
+    Stats { queues: std.SecureMap.new<str,systole.core.Work>()? }
+}
+
+priv fn add_times(mut to: systole.core.Times, t: systole.core.Times) {
+    for i in 0..t.counts.len { to.counts[i] = to.counts[i].saturating_add(t.counts[i]) }
+    to.sum_ms = to.sum_ms.saturating_add(t.sum_ms)
+}
+
+priv fn add_work(mut to: systole.core.Work, w: systole.core.Work) {
+    to.added = to.added.saturating_add(w.added)
+    to.started = to.started.saturating_add(w.started)
+    to.completed = to.completed.saturating_add(w.completed)
+    to.attempts_failed = to.attempts_failed.saturating_add(w.attempts_failed)
+    to.failed = to.failed.saturating_add(w.failed)
+    to.cancelled = to.cancelled.saturating_add(w.cancelled)
+    to.expired = to.expired.saturating_add(w.expired)
+    add_times(mut to.wait,w.wait)
+    add_times(mut to.run,w.run)
+}
+
+priv fn add_tally(mut s: Stats, t: systole.core.Tally) {
+    if s.queues.index_of_str_opt(t.queue) is .None && s.queues.len() >= TRACKED {
+        add_work(mut s.rest,t.work)
+        return
+    }
+    let at = s.queues.ensure_str(t.queue,systole.core.Work {})
+    s.queues.with_value_mut(at, { mut w => add_work(mut w,t.work) })
+}
+
+/// Call it only after the commit. `commit_ns` is `.None` when nothing was written.
+priv fn committed(shared: std.sync.Mutex<Stats>, work: Vec<systole.core.Tally>, commit_ns: Option<u64>) {
+    if work.is_empty() && commit_ns.is_none() { return }
+    std.sync.Mutex.with(shared, |mut s: Stats| {
+        for t in work { add_tally(mut s,t) }
+        if commit_ns is .Some(ns) {
+            let at: u64 = 0
+            while at < COMMIT_BUCKETS_NS.len && ns > COMMIT_BUCKETS_NS[at] { at += 1 }
+            s.commits[at] = s.commits[at].saturating_add(1)
+            s.commit_ns = s.commit_ns.saturating_add(ns)
+        }
+    })
+}
+
+priv fn result_index(r: Delivered) -> u64 {
+    match r {
+        .Ok => 0, .HttpError => 1, .Timeout => 2, .Dns => 3, .RefusedAddress => 4,
+        .Connect => 5, .Tls => 6, .BadReply => 7, .Other => 8,
+    }
+}
+
+priv fn delivered(shared: std.sync.Mutex<Stats>, r: Delivered) {
+    std.sync.Mutex.with(shared, |mut s: Stats| {
+        let i = result_index(r)
+        s.delivered[i] = s.delivered[i].saturating_add(1)
+    })
+}
+
+/// The Prometheus text format escapes only these three, unlike JSON.
+priv fn label(s: str) -> str { s.replace("\\","\\\\").replace("\"","\\\"").replace("\n","\\n") }
+
+/// `n / 10^digits`, exactly, without trailing zeros.
+priv fn decimal(n: u64, digits: u64) -> str {
+    let unit: u64 = 1
+    for _ in 0..digits { unit *= 10 }
+    let out = "${n / unit}"
+    let rest = n % unit
+    if rest == 0 { return out }
+    out.push(".")
+    while rest > 0 {
+        unit /= 10
+        out.push("${rest / unit}")
+        rest %= unit
+    }
+    out
+}
+
+priv fn family(mut out: str, name: str, kind: str, help: str) {
+    out.push("# HELP $name $help\n# TYPE $name $kind\n")
+}
+
+priv fn single(mut out: str, name: str, kind: str, help: str, value: str) {
+    family(mut out,name,kind,help)
+    out.push("$name $value\n")
+}
+
+/// `tags` is empty or ends with a comma. Bounds and the sum are in units of `10^-digits` seconds.
+priv fn histogram(mut out: str, name: str, tags: str, bounds: [str], counts: [u64], sum: str) {
+    let n: u64 = 0
+    for i in 0..counts.len {
+        n = n.saturating_add(counts[i])
+        let le = if i < bounds.len { bounds[i] } else { "+Inf" }
+        out.push("${name}_bucket{${tags}le=\"$le\"} $n\n")
+    }
+    let braces = if tags.is_empty() { "" } else { "{${tags[..tags.len()-1]}}" }
+    out.push("${name}_sum$braces $sum\n${name}_count$braces $n\n")
+}
+
+priv fn work_metrics(mut out: str, names: Vec<str>, work: Vec<systole.core.Work>) {
+    // An empty label is the same as none in Prometheus. Leave it out.
+    let tags = [if n.is_empty() { "" } else { "queue=\"${label(n)}\"," } for n in names]
+    for kind in 0..7 {
+        let (name,help) = match kind {
+            0 => ("systole_jobs_added_total","Jobs added, without duplicates."),
+            1 => ("systole_attempts_started_total","Claims, including the ones that resume a job after a wait."),
+            2 => ("systole_jobs_completed_total","Jobs completed."),
+            3 => ("systole_attempts_failed_total","Attempts that failed, including expired leases."),
+            4 => ("systole_jobs_failed_total","Jobs that failed with no attempts left."),
+            5 => ("systole_jobs_cancelled_total","Jobs cancelled."),
+            _ => ("systole_leases_expired_total","Leases that ran out before the worker answered."),
+        }
+        family(mut out,name,"counter",help)
+        for i in 0..work.len() {
+            let w = work[i]
+            let n = match kind {
+                0 => w.added, 1 => w.started, 2 => w.completed, 3 => w.attempts_failed,
+                4 => w.failed, 5 => w.cancelled, _ => w.expired,
+            }
+            let t = tags[i]
+            if t.is_empty() { out.push("$name $n\n") } else { out.push("$name{${t[..t.len()-1]}} $n\n") }
+        }
+    }
+    let bounds = [decimal(systole.core.TIME_BUCKETS_MS[i].to_u64(),3) for i in 0..systole.core.TIME_BUCKETS_MS.len]
+    family(mut out,"systole_job_wait_seconds","histogram","Time from when a job could run until it was claimed.")
+    for i in 0..work.len() {
+        histogram(mut out,"systole_job_wait_seconds",tags[i],bounds,work[i].wait.counts,decimal(work[i].wait.sum_ms,3))
+    }
+    family(mut out,"systole_job_run_seconds","histogram","Time from a claim until the job completed, failed or started waiting.")
+    for i in 0..work.len() {
+        histogram(mut out,"systole_job_run_seconds",tags[i],bounds,work[i].run.counts,decimal(work[i].run.sum_ms,3))
+    }
+}
+
+priv fn queue_metrics(mut out: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let queues = systole.core.list_queues()?
+    family(mut out,"systole_jobs","gauge","Current jobs by queue and state.")
+    for q in queues {
+        let name = label(q.name)
+        let c = q.counts
+        for pair in [("ready",c.ready),("active",c.active),("waiting",c.waiting),("completed",c.completed),("failed",c.failed),("cancelled",c.cancelled)] {
+            out.push("systole_jobs{queue=\"$name\",state=\"${pair.0}\"} ${pair.1}\n")
+        }
+    }
+    family(mut out,"systole_oldest_ready_job_age_seconds","gauge","How long the oldest job that could run has waited, or 0.")
+    let looked: u64 = 0
+    for q in queues {
+        let age: i64 = 0
+        if q.counts.ready > q.counts.scheduled {
+            if looked == AGED { continue }
+            looked += 1
+            if systole.core.oldest_ready(q.name)? is .Some(at) { age = std.num.max(now.saturating_sub(at),0) }
+        }
+        out.push("systole_oldest_ready_job_age_seconds{queue=\"${label(q.name)}\"} ${decimal(age.to_u64(),3)}\n")
+    }
+}
+
+priv struct Vitals { path: str, started_ms: i64 }
+
+/// A file that isn't there has no size. The WAL can be gone after a checkpoint.
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) ?? return 0
+    s.len
+}
+
+priv fn metrics(shared: std.sync.Mutex<Stats>, hub: std.sync.Mutex<std.Map<u64,Subscriber>>, about: Vitals) -> str
+    needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error }
+{
+    let out = ""
+    queue_metrics(mut out,now_ms())?
+    let (names,work,commits,commit_ns,results) = std.sync.Mutex.with(shared, |mut s: Stats| -> (Vec<str>,Vec<systole.core.Work>,[u64; 13],u64,[u64; 9]) {
+        let names = s.queues.keys()
+        let work = s.queues.values()
+        if s.rest != (systole.core.Work {}) {
+            names.push("")
+            work.push(s.rest)
+        }
+        (move names,move work,s.commits,s.commit_ns,s.delivered)
+    })
+    work_metrics(mut out,names,work)
+    family(mut out,"systole_commit_seconds","histogram","Time SQLite took to commit and flush a group of writes.")
+    let bounds = [decimal(COMMIT_BUCKETS_NS[i],9) for i in 0..COMMIT_BUCKETS_NS.len]
+    histogram(mut out,"systole_commit_seconds","",bounds,commits,decimal(commit_ns,9))
+    family(mut out,"systole_webhook_deliveries_total","counter","Push queue requests by result.")
+    for i in 0..RESULTS.len { out.push("systole_webhook_deliveries_total{result=\"${RESULTS[i]}\"} ${results[i]}\n") }
+    let streams = std.sync.Mutex.with(hub, |mut subs: std.Map<u64,Subscriber>| -> u64 { subs.len() })
+    single(mut out,"systole_event_streams","gauge","Open event streams.","$streams")
+    single(mut out,"systole_database_size_bytes","gauge","Size of the database file.","${file_size(about.path)}")
+    single(mut out,"systole_wal_size_bytes","gauge","Size of the write-ahead log beside the database.","${file_size("${about.path}-wal")}")
+    family(mut out,"systole_build_info","gauge","Always 1. The label says which version runs.")
+    out.push("systole_build_info{version=\"$VERSION\"} 1\n")
+    single(mut out,"process_start_time_seconds","gauge","When the server started, in Unix time.",decimal(std.num.max(about.started_ms,0).to_u64(),3))
+    out
+}

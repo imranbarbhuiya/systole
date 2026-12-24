@@ -1,0 +1,92 @@
+namespace systole.core
+
+/// Upper bounds of the time buckets, in milliseconds. Longer times go in one last bucket.
+pub const TIME_BUCKETS_MS: [i64; 12] = [1, 5, 25, 100, 500, 1_000, 5_000, 30_000, 120_000, 600_000, 3_600_000, 21_600_000]
+
+/// How long things took. Each time is counted in one bucket only.
+@derive(Copy, Eq, Show)
+pub struct Times {
+    pub counts: [u64; 13] = [0; 13],
+    pub sum_ms: u64 = 0,
+}
+
+/// What happened to one queue's jobs.
+@derive(Copy, Eq, Show)
+pub struct Work {
+    pub added: u64 = 0,
+    pub started: u64 = 0,
+    pub completed: u64 = 0,
+    /// Attempts, expired leases too. `failed` counts the jobs that ended that way.
+    pub attempts_failed: u64 = 0,
+    pub failed: u64 = 0,
+    pub cancelled: u64 = 0,
+    pub expired: u64 = 0,
+    /// From when a job could run until it was claimed.
+    pub wait: Times = .{},
+    /// From a claim until the job completed, failed or started waiting.
+    pub run: Times = .{},
+}
+
+@derive(Eq, Show)
+pub struct Tally {
+    pub queue: str,
+    pub work: Work,
+}
+
+/// What the group did, for the queues where it did something. Like the group's replies, it is true
+/// only after the commit.
+pub fn Group.work(g: Group) -> Vec<Tally> {
+    let out: Vec<Tally> = []
+    for i in 0..g.lanes.len() {
+        if g.work[i] != (Work {}) { out.push(Tally { queue: g.lanes[i].name.clone(), work: g.work[i] }) }
+    }
+    out
+}
+
+/// Whether the group changed any queue's row, as every change to a job's state does.
+pub fn Group.moved_jobs(g: Group) -> bool {
+    for l in g.lanes { if l.changed { return true } }
+    false
+}
+
+/// A clock that went back counts as no time at all.
+priv fn elapsed(now: i64, since: i64) -> i64 { std.num.max(now.checked_sub(since) ?? 0, 0) }
+
+priv fn time_took(mut t: Times, ms: i64) {
+    let at: u64 = 0
+    while at < TIME_BUCKETS_MS.len && ms > TIME_BUCKETS_MS[at] { at += 1 }
+    t.counts[at] += 1
+    t.sum_ms = t.sum_ms.checked_add(ms.to_u64()) ?? std.u64.MAX
+}
+
+@derive(sql.Row, Copy)
+priv struct ReadySince {
+    priv rank: i64,
+    priv run_at: i64,
+    priv created_at: i64,
+}
+
+/// Since when the oldest ready job of a queue could run. Pauses and limits don't change that.
+/// It reads the front of each priority in use, at most 201 rows, and goes on only past jobs that
+/// were added with a `run_at` in the past: up to 256 for each priority.
+pub fn oldest_ready(queue: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let oldest: Option<i64> = .None
+    let from: i64 = 0
+    for _priority in 0..201 {
+        let first = sql"SELECT rank, run_at, created_at FROM jobs WHERE queue = $queue AND state = 0 AND rank >= $from ORDER BY rank LIMIT 1".query_opt<ReadySince>()?
+        let .Some(r) = first else { break }
+        sane(within(r.rank, 0, rank_of(-100, MAX_TIME_MS)))?
+        let next = (r.rank / rank_of(99, 0) + 1) * rank_of(99, 0)
+        oldest = sooner(oldest, .Some(std.num.max(r.run_at, r.created_at)))
+        if r.created_at > r.run_at {
+            // Behind it can be a job that has waited longer, until `run_at` passes the best so far.
+            let more = sql"SELECT rank, run_at, created_at FROM jobs WHERE queue = $queue AND state = 0 AND rank >= $from ORDER BY rank LIMIT $CHUNK".query_as<ReadySince>()?
+            for m in more {
+                if m.rank >= next || m.run_at >= (oldest ?? 0) { break }
+                oldest = sooner(oldest, .Some(std.num.max(m.run_at, m.created_at)))
+            }
+        }
+        from = next
+    }
+    oldest
+}

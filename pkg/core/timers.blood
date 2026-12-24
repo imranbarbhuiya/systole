@@ -35,7 +35,11 @@ priv fn first_wake(state: i64) -> Option<i64> needs { sql.Db } fails { sql.Error
 priv fn expire_leases(mut g: Group) -> bool needs { sql.Db } fails { sql.Error } {
     for _round in 0..TICK_ROWS / CHUNK {
         let due = due_jobs(ACTIVE, g.now_ms)?
-        for h in due { let _ = end_attempt(mut g, h, "lease expired", .Policy)? }
+        for h in due {
+            let _ = end_attempt(mut g, h, "lease expired", .Policy)?
+            let lane = open_lane(mut g, h.queue)?
+            g.work[lane].expired += 1
+        }
         if due.len().to_i64() < CHUNK { return false }
     }
     any_due(ACTIVE, g.now_ms)?

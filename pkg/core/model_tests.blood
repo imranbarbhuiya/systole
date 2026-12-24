@@ -595,10 +595,12 @@ test "random ops agree with the model" (seed: u64) {
                     let want = m_apply(mut m, next, now)?
                     assert same_reply(got, want)
                 }
+                check_work(states, g)
                 Group.finish(move g)?
             }
             sql.Db.commit(tx)?
             check_events(m, states, changes.jobs)
+            for q in m.queues { assert oldest_ready(q.name)? == m_oldest(m, q.name) }
             check_all(m)?
             // The server asks right after `finish`, so what is due may still be waiting for a tick.
             let wake = next_wake()?

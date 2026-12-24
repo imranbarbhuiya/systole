@@ -153,20 +153,20 @@ priv fn jobs_json(jobs: Vec<systole.core.Job>) -> str {
     out
 }
 
-priv fn queue_json(q: systole.core.Queue) -> str {
+priv fn queue_json(q: systole.core.Queue, oldest: Option<i64>) -> str {
     let c = q.counts
     let rate = if q.rate is .Some(r) { "{\"limit\":${r.limit},\"per_ms\":${r.per_ms}}" } else { "null" }
     let push = if q.push is .Some(p) { "{\"url\":${json(p.url)}}" } else { "null" }
     let out = "{\"name\":${json(q.name)},\"paused\":${q.paused},\"max_active\":${q.max_active},\"rate_limit\":$rate,\"push\":$push,"
-    out.push("\"counts\":{\"ready\":${c.ready},\"active\":${c.active},\"waiting\":${c.waiting},\"completed\":${c.completed},\"failed\":${c.failed},\"cancelled\":${c.cancelled}}}")
+    out.push("\"counts\":{\"ready\":${c.ready},\"active\":${c.active},\"waiting\":${c.waiting},\"completed\":${c.completed},\"failed\":${c.failed},\"cancelled\":${c.cancelled}},\"oldest_ready_at\":${json(oldest)}}")
     out
 }
 
-priv fn queues_json(queues: Vec<systole.core.Queue>) -> str {
+priv fn queues_json(queues: Vec<(systole.core.Queue,Option<i64>)>) -> str {
     let out = "{\"queues\":["
     for i in 0..queues.len() {
         separator(mut out,i)
-        out.push(queue_json(queues[i]))
+        out.push(queue_json(queues[i].0,queues[i].1))
     }
     out.push("]}")
     out
@@ -208,17 +208,5 @@ priv fn schedules_json(items: Vec<systole.core.Schedule>) -> str {
         out.push("}")
     }
     out.push("]}")
-    out
-}
-
-priv fn metrics(queues: Vec<systole.core.Queue>) -> str {
-    let out = "# HELP systole_jobs Current jobs by queue and state.\n# TYPE systole_jobs gauge\n"
-    for q in queues {
-        let name = json(q.name)
-        let c = q.counts
-        for pair in [("ready",c.ready),("active",c.active),("waiting",c.waiting),("completed",c.completed),("failed",c.failed),("cancelled",c.cancelled)] {
-            out.push("systole_jobs{queue=$name,state=\"${pair.0}\"} ${pair.1}\n")
-        }
-    }
     out
 }

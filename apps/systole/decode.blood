@@ -187,7 +187,7 @@ priv fn queue_patch(c: std.json.Cursor, tls: bool) -> systole.core.QueuePatch fa
         if p.kind()? is .Null { patch.push = .Set(.None) } else {
             fields(p, ["url","secret"])?
             let push = systole.core.Push { url: p.field("url")?.as_str()?, secret: p.field("secret")?.as_str()? }
-            if !valid_push(push, tls) { fail bad("allowed webhook URL and whsec_ secret") }
+            check_push(push, tls)?
             patch.push = .Set(.Some(move push))
         }
     }

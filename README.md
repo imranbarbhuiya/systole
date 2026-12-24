@@ -8,7 +8,7 @@ A background job server in one small program. Jobs live in one SQLite file, and 
 - **Schedules** with cron or fixed intervals, in any time zone.
 - **Workflows** that save each step, sleep for days, wait for a person's approval, and go on after a crash.
 - **Push queues** that POST signed webhooks, so you don't need a worker.
-- **A live dashboard**, Prometheus metrics, and an MCP server for AI agents, all built in.
+- **A live dashboard**, [Prometheus metrics](docs/metrics.md), and an MCP server for AI agents, all built in.
 
 ## Start
 
@@ -82,7 +82,7 @@ Medians of five runs on one GitHub Linux machine, with 16 clients or workers:
 
 ## Security
 
-It listens on `127.0.0.1` unless you set `SYSTOLE_TOKEN`. There is no TLS yet, so put Caddy or nginx in front of it on a network. Push queues send to `http` addresses only. `https` works with `--allow-unaudited-tls`, because nobody has audited Blood's TLS yet. Payloads are stored as plain text. Report problems through [a private advisory](https://github.com/imranbarbhuiya/systole/security/advisories/new).
+It listens on `127.0.0.1` unless you set `SYSTOLE_TOKEN`. There is no TLS yet, so put Caddy or nginx in front of it on a network. Push queues send to `http` addresses only, because nobody has audited Blood's TLS yet. [Reach `https` receivers through a small local proxy](docs/webhooks.md), or accept the risk with `--allow-unaudited-tls`. Payloads are stored as plain text. Report problems through [a private advisory](https://github.com/imranbarbhuiya/systole/security/advisories/new).
 
 ## Build it yourself
 

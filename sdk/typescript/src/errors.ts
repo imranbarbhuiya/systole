@@ -53,6 +53,11 @@ export function hasCode(error: unknown, code: ErrorCode): boolean {
   return error instanceof SystoleError && error.code === code;
 }
 
+/** The server will never take this request as it is. */
+export function isBadRequest(error: unknown): boolean {
+  return hasCode(error, "invalid") || hasCode(error, "too_large");
+}
+
 /** Throw this from a handler to choose what happens to the failed attempt. */
 export class JobError extends Error {
   override readonly name = "JobError";

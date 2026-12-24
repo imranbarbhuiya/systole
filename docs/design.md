@@ -139,7 +139,7 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `POST /v1/jobs/{id}/signals/{name}` | Any JSON body. Saved even if the job isn't waiting yet; first one wins |
 | `GET /v1/queues`, `GET/PUT /v1/queues/{q}` | Stats; `{"paused"?,"max_active"?,"max_active_per_group"?,"rate_limit"?: {"limit","per_ms"} or null, "push"?: {"url","secret"} or null}`. Reads never return the secret |
 | `GET /v1/schedules`, `PUT/DELETE /v1/schedules/{name}`, `POST /v1/schedules/{name}/run` | `{"cron" or "every_ms","timezone"?,"job":{..},"paused"?}` |
-| `GET /v1/events?queues=a,b&jobs=true` | SSE. `ready` `{"queue"}` and `cancelled` `{"id","queue"}` by default. `jobs=true` adds `job` `{"id","queue","state"}` on changes. At most 256 queue names, and about 8 KB of URL. Without `queues`, every queue. On `refresh` `{}`, check for work or fetch current state |
+| `GET /v1/events?queues=a,b&jobs=true` | SSE. `ready` `{"queue"}` and `cancelled` `{"id","queue"}` by default. `jobs=true` adds `job` `{"id","queue","state"}` on changes. At most 256 queue names, and about 8 KB of URL. Without `queues`, every queue. A name with a comma can't be in the list, since it is split after decoding. On `refresh` `{}`, check for work or fetch current state |
 | `GET /healthz`, `/readyz`, `/metrics` | [Metrics](metrics.md) in Prometheus text |
 | `GET /` | Dashboard, embedded in the program |
 | `POST /mcp` | MCP server for agents |

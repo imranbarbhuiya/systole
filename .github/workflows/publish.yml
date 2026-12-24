@@ -7,7 +7,31 @@ on:
 permissions:
   contents: read
 jobs:
+  # A version on a registry is there for good, so nothing is published unless every package can be.
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: The tag is on main and passed CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          git merge-base --is-ancestor "$commit" origin/main
+          test "$(gh run list --workflow ci.yml --commit "$commit" --status success --json databaseId --jq length)" -gt 0
+      - name: Every package has the tag's version
+        run: |
+          test "v$(jq -r .version sdk/typescript/package.json)" = "$GITHUB_REF_NAME"
+          test "v$(cargo metadata --no-deps --format-version 1 --manifest-path sdk/rust/Cargo.toml | jq -r '.packages[0].version')" = "$GITHUB_REF_NAME"
+
   npm:
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -21,11 +45,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
       - run: npm ci --ignore-scripts
       - run: npm publish
 
   crate:
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -36,7 +60,6 @@ jobs:
         working-directory: sdk/rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: test "v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')" = "$GITHUB_REF_NAME"
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - run: cargo publish

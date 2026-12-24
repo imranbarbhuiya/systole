@@ -398,6 +398,7 @@ export async function startFakeServer(token: string): Promise<FakeServer> {
         return;
       }
       const text = Buffer.concat(chunks).toString();
+      if (/\[{129}/.test(text)) throw invalid("JSON nested too deeply");
       send(...route(request.method ?? "", url, text === "" ? null : (JSON.parse(text) as Json)));
     } catch (error) {
       if (error instanceof Refusal) send(error.status, { error: { code: error.code, message: error.message } });

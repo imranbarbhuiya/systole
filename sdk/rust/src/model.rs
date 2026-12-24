@@ -419,6 +419,9 @@ pub struct Queue {
     pub push: Option<Push>,
     /// How many jobs it holds.
     pub counts: Counts,
+    /// Since when the oldest job that could run has been able to. `None` without one, and before server 0.2.
+    #[serde(default, deserialize_with = "optional_time")]
+    pub oldest_ready_at: Option<SystemTime>,
 }
 
 /// At most `limit` claims in each `per`.
@@ -581,8 +584,10 @@ mod tests {
         let queue = r#"{"name":"q","paused":false,"max_active":0,"rate_limit":{"limit":1,"per_ms":9},"push":null,
             "counts":{"ready":0,"active":0,"waiting":0,"completed":0,"failed":0,"cancelled":0}}"#;
         assert_eq!(serde_json::from_str::<Queue>(queue).unwrap().max_active_per_group, 0);
-        let capped = queue.replacen('{', r#"{"max_active_per_group":2,"oldest_ms":7,"#, 1);
-        assert_eq!(serde_json::from_str::<Queue>(&capped).unwrap().max_active_per_group, 2);
+        assert_eq!(serde_json::from_str::<Queue>(queue).unwrap().oldest_ready_at, None);
+        let capped = queue.replacen('{', r#"{"max_active_per_group":2,"oldest_ready_at":7,"surprise":1,"#, 1);
+        let capped = serde_json::from_str::<Queue>(&capped).unwrap();
+        assert_eq!((capped.max_active_per_group, capped.oldest_ready_at), (2, Some(SystemTime::UNIX_EPOCH + Duration::from_millis(7))));
     }
 
     #[test]

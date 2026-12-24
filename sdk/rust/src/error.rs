@@ -264,7 +264,8 @@ pub enum StopReason {
     Cancelled,
     /// This worker no longer holds the job. Another one may be running it.
     LeaseLost,
-    /// The worker is shutting down and has waited long enough. The job will run again.
+    /// The worker is shutting down and has waited long enough. The job will run again, or is held if
+    /// it says so in [`on_lost`](crate::NewJob::on_lost).
     Shutdown,
     /// The job sleeps or waits for a signal. Only a task that outlived its handler sees this.
     Parked,
@@ -314,6 +315,8 @@ pub(crate) enum Retry {
     Backoff,
     In(Duration),
     Never,
+    /// Not until a person decides.
+    Hold,
 }
 
 /// What a handler returns.
@@ -337,6 +340,25 @@ impl JobError {
     /// ```
     pub fn fatal(error: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
         JobError { source: error.into(), retry: Retry::Never }
+    }
+
+    /// For a handler that can't tell whether its work happened, such as a payment request that got no
+    /// answer. The job is then [`Held`](crate::JobState::Held) until a person
+    /// [settles](crate::Client::settle), [retries](crate::Client::retry) or
+    /// [cancels](crate::Client::cancel) it, whatever its [`on_lost`](crate::NewJob::on_lost) says, and
+    /// never runs again by itself. A server before 0.3 can't hold jobs, so there it fails for good.
+    ///
+    /// ```
+    /// # async fn send_money() -> Result<String, std::io::Error> { Ok(String::new()) }
+    /// use systole::{Context, JobError, JobResult};
+    ///
+    /// async fn payout(_: (), _ctx: Context) -> JobResult<String> {
+    ///     // With `?` alone, a lost answer would lead to a second payment.
+    ///     send_money().await.map_err(JobError::outcome_unknown)
+    /// }
+    /// ```
+    pub fn outcome_unknown(error: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
+        JobError { source: error.into(), retry: Retry::Hold }
     }
 
     /// Tries again after `delay` instead of the job's own backoff, if attempts are left.

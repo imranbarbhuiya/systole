@@ -18,6 +18,14 @@ pub(crate) fn ms(ms: u64) -> Duration {
     Duration::from_millis(ms)
 }
 
+/// Whether the server is older than 0.`minor`. `SYSTOLE_OLD_SERVER` says so, and not the server, so
+/// that a new one can't pass for an old one.
+pub(crate) fn older_than(minor: u32) -> bool {
+    let Ok(version) = std::env::var("SYSTOLE_OLD_SERVER") else { return false };
+    let found = version.strip_prefix("0.").and_then(|rest| rest.split('.').next()?.parse::<u32>().ok());
+    found.unwrap_or_else(|| panic!("SYSTOLE_OLD_SERVER must be a version such as 0.1.0, not {version:?}")) < minor
+}
+
 fn unique() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -146,12 +154,14 @@ pub(crate) fn answer(status: &str, body: &str) -> &'static str {
 }
 
 type Rule = Box<dyn FnMut(&Sent) -> Fault + Send>;
+type Rewrite = Box<dyn Fn(&Sent, String) -> String + Send>;
 
 /// Sits between a client and the server and makes the network fail.
 pub(crate) struct Network {
     pub(crate) port: u16,
     sent: Arc<Mutex<Vec<Sent>>>,
     rule: Arc<Mutex<Rule>>,
+    rewrite: Arc<Mutex<Rewrite>>,
     cuts: watch::Sender<u32>,
     accepting: JoinHandle<()>,
 }
@@ -162,14 +172,16 @@ impl Network {
         let port = listener.local_addr().unwrap().port();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let rule: Arc<Mutex<Rule>> = Arc::new(Mutex::new(Box::new(|_| Fault::None)));
+        let rewrite: Arc<Mutex<Rewrite>> = Arc::new(Mutex::new(Box::new(|_, body| body)));
         let cuts = watch::Sender::new(0);
         let (log, rules, cutter, upstream) = (Arc::clone(&sent), Arc::clone(&rule), cuts.clone(), server.port);
+        let edits = Arc::clone(&rewrite);
         let accepting = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(relay(stream, upstream, Arc::clone(&log), Arc::clone(&rules), cutter.subscribe()));
+                tokio::spawn(relay(stream, upstream, Arc::clone(&log), Arc::clone(&rules), Arc::clone(&edits), cutter.subscribe()));
             }
         });
-        Network { port, sent, rule, cuts, accepting }
+        Network { port, sent, rule, rewrite, cuts, accepting }
     }
 
     pub(crate) fn client(&self) -> Client {
@@ -184,6 +196,11 @@ impl Network {
     pub(crate) fn fault_once(&self, part: &'static str, fault: Fault) {
         let mut fault = Some(fault);
         self.fault(move |sent| if sent.path.contains(part) { fault.take().unwrap_or(Fault::None) } else { Fault::None });
+    }
+
+    /// Changes the bodies of answers.
+    pub(crate) fn rewrite(&self, rewrite: impl Fn(&Sent, String) -> String + Send + 'static) {
+        *self.rewrite.lock().unwrap() = Box::new(rewrite);
     }
 
     pub(crate) fn cut_streams(&self) {
@@ -216,6 +233,7 @@ async fn relay(
     upstream: u16,
     log: Arc<Mutex<Vec<Sent>>>,
     rule: Arc<Mutex<Rule>>,
+    rewrite: Arc<Mutex<Rewrite>>,
     mut cuts: watch::Receiver<u32>,
 ) -> Option<()> {
     let mut request = Vec::new();
@@ -257,6 +275,14 @@ async fn relay(
     }
     let mut answer = Vec::new();
     server.read_to_end(&mut answer).await.ok()?;
+    let text = String::from_utf8_lossy(&answer).into_owned();
+    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+        let new = rewrite.lock().unwrap()(&sent, body.to_owned());
+        if new != body {
+            let status = head.lines().next()?;
+            answer = format!("{status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{new}", new.len()).into_bytes();
+        }
+    }
     match fault {
         Fault::Unanswered => return None,
         Fault::Replaced(other) => return stream.write_all(other.as_bytes()).await.ok(),

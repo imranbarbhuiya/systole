@@ -94,6 +94,11 @@ pub enum JobState {
     Failed,
     /// Somebody cancelled it.
     Cancelled,
+    /// Nobody knows whether its last attempt did its work, so a person has to
+    /// [settle](crate::Client::settle), [retry](crate::Client::retry) or cancel it.
+    Held,
+    /// It waits for the jobs in its [`after`](crate::NewJob::after).
+    Blocked,
     /// A state from a newer server.
     #[serde(other)]
     Unknown,
@@ -114,6 +119,8 @@ impl JobState {
             JobState::Completed => "completed",
             JobState::Failed => "failed",
             JobState::Cancelled => "cancelled",
+            JobState::Held => "held",
+            JobState::Blocked => "blocked",
             JobState::Unknown => "unknown",
         }
     }
@@ -132,6 +139,45 @@ impl fmt::Display for JobState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// What happens to a job whose worker or webhook gets lost, for [`NewJob::on_lost`](crate::NewJob::on_lost).
+///
+/// ```
+/// use systole::{NewJob, OnLost};
+/// let payout = NewJob::new("payouts").on_lost(OnLost::Hold);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum OnLost {
+    /// It runs again, if attempts are left.
+    Retry,
+    /// It is [`Held`](JobState::Held) until a person decides.
+    Hold,
+    /// Something from a newer server.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A job that another one waits for.
+///
+/// ```
+/// # fn f(found: systole::JobDetail) {
+/// for other in found.after.iter().flatten().filter(|other| other.waiting) {
+///     println!("still waits for {}", other.id);
+/// }
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct AwaitedJob {
+    /// Its id.
+    pub id: String,
+    /// How it ended once that counted, and its state now before that. `None` if it was deleted.
+    pub state: Option<JobState>,
+    /// Whether it still holds the other job up.
+    pub waiting: bool,
 }
 
 /// How long a failed job waits before its next attempt.
@@ -229,6 +275,25 @@ pub struct Enqueued {
     pub id: String,
     /// A job with the same unique key was already there, and `id` is that job.
     pub duplicate: bool,
+    /// That job got the values of the new one. Always `false` before server 0.3.
+    #[serde(default)]
+    pub replaced: bool,
+}
+
+/// The answer to [`Client::enqueue_many_then`](crate::Client::enqueue_many_then).
+///
+/// ```
+/// # fn f(added: systole::EnqueuedThen) {
+/// println!("{} runs after {} jobs", added.then.id, added.jobs.len());
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct EnqueuedThen {
+    /// The batch, in order.
+    pub jobs: Vec<Enqueued>,
+    /// The job after it.
+    pub then: Enqueued,
 }
 
 /// A job as [`Client::jobs`](crate::Client::jobs) lists it.
@@ -269,6 +334,8 @@ pub struct Job {
     pub lease_until: Option<SystemTime>,
     /// The wait between attempts.
     pub backoff: Backoff,
+    /// What happens when its worker gets lost. `None` before server 0.3.
+    pub on_lost: Option<OnLost>,
     /// Blocks other jobs with the same key.
     pub unique_key: Option<String>,
     /// The group it counts towards. Always `None` before server 0.2.
@@ -314,6 +381,8 @@ pub struct JobDetail {
     pub steps: Vec<Step>,
     /// The signals it received.
     pub signals: Vec<Signal>,
+    /// The jobs it waits or waited for. `None` without any.
+    pub after: Option<Vec<AwaitedJob>>,
 }
 
 impl JobDetail {
@@ -326,10 +395,11 @@ impl JobDetail {
             attempts: Vec<Attempt>,
             steps: Vec<Step>,
             signals: Vec<Signal>,
+            after: Option<Vec<AwaitedJob>>,
         }
         let job = serde_json::from_slice(text)?;
-        let Rest { payload, result, attempts, steps, signals } = serde_json::from_slice(text)?;
-        Ok(JobDetail { job, payload, result, attempts, steps, signals })
+        let Rest { payload, result, attempts, steps, signals, after } = serde_json::from_slice(text)?;
+        Ok(JobDetail { job, payload, result, attempts, steps, signals, after })
     }
 }
 
@@ -481,6 +551,12 @@ pub struct Counts {
     pub failed: u64,
     /// Until they are deleted.
     pub cancelled: u64,
+    /// Those that a person has to decide about.
+    #[serde(default)]
+    pub held: u64,
+    /// Those that wait for other jobs.
+    #[serde(default)]
+    pub blocked: u64,
 }
 
 /// A schedule as the server holds it. [`NewSchedule`](crate::NewSchedule) makes one.
@@ -551,6 +627,9 @@ pub(crate) struct Claimed {
     pub(crate) lease_until: i64,
     pub(crate) steps: Vec<Step>,
     pub(crate) signals: Vec<Signal>,
+    pub(crate) after: Option<Vec<AwaitedJob>>,
+    /// `None` if the server doesn't say.
+    pub(crate) on_lost: Option<OnLost>,
 }
 
 /// `{"error":{"code","message"}}`, as a whole answer or as one entry of a batch.
@@ -577,7 +656,13 @@ mod tests {
     #[test]
     fn answers_of_older_and_newer_servers_read_the_same() {
         let old = detail("null", "").unwrap();
-        assert_eq!((old.job.group, old.job.priority), (None, -3));
+        assert_eq!((old.job.group, old.job.priority, old.job.on_lost, old.after), (None, -3, None, None));
+        let waits = r#","on_lost":"ask","after":[{"id":"3","state":"paused","waiting":true},{"id":"4","state":null,"waiting":false}]"#;
+        let waits = detail("null", waits).unwrap();
+        assert_eq!(waits.job.on_lost, Some(OnLost::Unknown));
+        let states: Vec<_> = waits.after.unwrap().into_iter().map(|other| (other.state, other.waiting)).collect();
+        assert_eq!(states, [(Some(JobState::Unknown), true), (None, false)]);
+        assert!(!serde_json::from_str::<Enqueued>(r#"{"id":"1","duplicate":true}"#).unwrap().replaced);
         let new = detail("null", r#","group":"acme","surprise":{"a":[1]}"#).unwrap();
         assert_eq!(new.job.group.as_deref(), Some("acme"));
         assert_eq!(serde_json::from_str::<JobState>(r#""paused""#).unwrap(), JobState::Unknown);
@@ -585,6 +670,8 @@ mod tests {
             "counts":{"ready":0,"active":0,"waiting":0,"completed":0,"failed":0,"cancelled":0}}"#;
         assert_eq!(serde_json::from_str::<Queue>(queue).unwrap().max_active_per_group, 0);
         assert_eq!(serde_json::from_str::<Queue>(queue).unwrap().oldest_ready_at, None);
+        let counts = serde_json::from_str::<Queue>(queue).unwrap().counts;
+        assert_eq!((counts.held, counts.blocked), (0, 0));
         let capped = queue.replacen('{', r#"{"max_active_per_group":2,"oldest_ready_at":7,"surprise":1,"#, 1);
         let capped = serde_json::from_str::<Queue>(&capped).unwrap();
         assert_eq!((capped.max_active_per_group, capped.oldest_ready_at), (2, Some(SystemTime::UNIX_EPOCH + Duration::from_millis(7))));

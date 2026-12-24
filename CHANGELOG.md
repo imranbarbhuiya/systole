@@ -11,6 +11,7 @@
 - The dashboard shows held and blocked jobs and what a blocked job waits for. It can start a delayed job, and settle a held one.
 - The command line has `run` and `settle`, agents have `run_job` and `settle_job`, and metrics count held attempts and held and blocked jobs.
 - Answers to an enqueue say whether a job was `replaced`. `counts` has `held` and `blocked`, and jobs have `on_lost` and `after`.
+- **The TypeScript, Python and Rust clients** can do all of this. A handler that can't tell whether its work happened says so with `OutcomeUnknownError`, or `JobError::outcome_unknown` in Rust, and the job is held. They still work with servers 0.1.0 and 0.2.0, where such a job fails for good instead.
 - New queues and schedules can't have a backslash in their name: no path could reach them. Existing ones keep working.
 - **[Python client and worker](sdk/python/README.md)** for plain functions and asyncio. Install with `pip install systole-client`.
 - **Postgres outbox** for the TypeScript client, `systole/outbox`: add a job in the same transaction as your own data. [How it works](sdk/typescript/README.md#postgres-outbox).

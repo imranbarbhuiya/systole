@@ -15,9 +15,10 @@ mod worker;
 
 pub use client::{Client, ClientBuilder, JobFilter, NewSchedule, QueueSettings};
 pub use error::{Code, Error, JobError, JobResult, StopReason};
-pub use job::NewJob;
+pub use job::{NewJob, OnDuplicate, When};
 pub use model::{
-    Attempt, Backoff, BackoffKind, Counts, Enqueued, Job, JobDetail, JobState, Json, Push, Queue, RateLimit, Schedule, Signal, Step,
+    Attempt, AwaitedJob, Backoff, BackoffKind, Counts, Enqueued, EnqueuedThen, Job, JobDetail, JobState, Json, OnLost, Push, Queue,
+    RateLimit, Schedule, Signal, Step,
 };
 pub use run::{Context, JobInfo};
 pub use webhook::{PushedJob, Webhook, WebhookError};

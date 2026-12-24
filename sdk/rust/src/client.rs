@@ -7,9 +7,9 @@ use reqwest::Method;
 use serde::Serialize;
 use serde::de::Error as _;
 
-use crate::error::{Code, Error, segment};
-use crate::job::NewJob;
-use crate::model::{Enqueued, Job, JobDetail, JobState, Jobs, Queue, Queues, Schedule, Schedules, State};
+use crate::error::{Code, Error, MAX_NAME, check_name, segment};
+use crate::job::{NewJob, When};
+use crate::model::{Enqueued, EnqueuedThen, Job, JobDetail, JobState, Jobs, Queue, Queues, Schedule, Schedules, State};
 use crate::time::millis;
 use crate::transport::{Call, Transport};
 
@@ -195,25 +195,44 @@ impl Client {
     /// # Ok(()) }
     /// ```
     pub async fn enqueue_many(&self, jobs: impl IntoIterator<Item = NewJob>) -> Result<Vec<Enqueued>, Error> {
-        #[derive(Serialize)]
-        struct Batch {
-            jobs: Vec<NewJob>,
-        }
-        let batch = Batch { jobs: jobs.into_iter().collect() };
+        let batch = Batch { jobs: jobs.into_iter().collect(), then: None };
         if batch.jobs.is_empty() {
             return Ok(Vec::new());
         }
-        if batch.jobs.len() > MAX_BATCH {
-            return Err(Error::InvalidInput(format!("at most {MAX_BATCH} jobs at a time, not {}", batch.jobs.len())));
-        }
-        batch.jobs.iter().try_for_each(NewJob::check)?;
-        let repeatable = batch.jobs.iter().all(NewJob::repeatable);
+        let sent = batch.jobs.len();
         let read = |text: &[u8]| {
-            let Jobs::<Enqueued> { jobs } = serde_json::from_slice(text)?;
-            let sent = batch.jobs.len();
-            if jobs.len() == sent { Ok(jobs) } else { Err(serde_json::Error::custom(format!("{} jobs for {sent}", jobs.len()))) }
+            let Jobs { jobs } = serde_json::from_slice(text)?;
+            all_of(jobs, sent)
         };
-        self.transport.call_with(Call::post("/v1/jobs/batch").body(&batch)?.repeatable(repeatable), read).await
+        self.transport.call_with(batch.call()?, read).await
+    }
+
+    /// Like [`enqueue_many`](Client::enqueue_many), with one more job that runs after all of them.
+    ///
+    /// If a job of the batch is a duplicate, `then` waits for the job that was already there. After an
+    /// empty batch it can run at once. The call is repeated after a lost answer only if every job has a
+    /// [`unique_key`](NewJob::unique_key), `then` too. Needs server 0.3.
+    ///
+    /// ```
+    /// # async fn f(client: systole::Client) -> Result<(), systole::Error> {
+    /// use systole::{NewJob, When};
+    /// let pages = (1..=100).map(|page| NewJob::new("books").name("page").payload(&page));
+    /// let added = client.enqueue_many_then(pages, NewJob::new("books").name("bind"), When::Completed).await?;
+    /// println!("{} binds {} pages", added.then.id, added.jobs.len());
+    /// # Ok(()) }
+    /// ```
+    pub async fn enqueue_many_then(&self, jobs: impl IntoIterator<Item = NewJob>, then: NewJob, when: When) -> Result<EnqueuedThen, Error> {
+        let jobs: Vec<_> = jobs.into_iter().collect();
+        if jobs.is_empty() {
+            return Ok(EnqueuedThen { jobs: Vec::new(), then: self.enqueue(then).await? });
+        }
+        let sent = jobs.len();
+        let batch = Batch { jobs, then: Some(Then { job: then, when }) };
+        let read = |text: &[u8]| {
+            let EnqueuedThen { jobs, then } = serde_json::from_slice(text)?;
+            Ok(EnqueuedThen { jobs: all_of(jobs, sent)?, then })
+        };
+        self.transport.call_with(batch.call()?, read).await
     }
 
     /// Sends a signal to a job. It is kept if the job isn't waiting for it yet. The first one with a
@@ -252,6 +271,22 @@ impl Client {
         }
     }
 
+    /// The job that has this unique key now. With [`unique_for`](NewJob::unique_for) it can be a
+    /// finished one. Needs server 0.3.
+    ///
+    /// ```
+    /// # async fn f(client: systole::Client) -> Result<(), systole::Error> {
+    /// if let Some(digest) = client.job_by_key("mail", "digest:42").await? {
+    ///     println!("the next digest is job {}", digest.id);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn job_by_key(&self, queue: &str, unique_key: &str) -> Result<Option<Job>, Error> {
+        let path = format!("/v1/jobs?queue={}&unique_key={}", segment("queue", queue)?, segment("unique key", unique_key)?);
+        let answer: Jobs<Job> = self.transport.call(Call::get(path)).await?;
+        Ok(answer.jobs.into_iter().next())
+    }
+
     /// Jobs that match the filter, newest first.
     ///
     /// ```
@@ -284,8 +319,65 @@ impl Client {
         self.state(Call::post(format!("/v1/jobs/{}/cancel", segment("job id", id)?))).await
     }
 
-    /// Runs a failed, cancelled or completed job again, with all its attempts. A failed or cancelled
-    /// one goes on from its saved steps.
+    /// [Cancels](Client::cancel) the job that has this unique key now. Not repeated after a lost
+    /// answer, because another job may have the key by then. Needs server 0.3.
+    ///
+    /// ```
+    /// # async fn f(client: systole::Client) -> Result<(), systole::Error> {
+    /// client.cancel_by_key("mail", "digest:42").await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn cancel_by_key(&self, queue: &str, unique_key: &str) -> Result<JobState, Error> {
+        self.by_key("cancel", queue, unique_key).await
+    }
+
+    /// Lets a [`Scheduled`](JobState::Scheduled) job go now, also one that waits for its next attempt.
+    ///
+    /// Not repeated after a lost answer, because that could cut short the wait after another failure.
+    /// Needs server 0.3.
+    ///
+    /// ```
+    /// # async fn f(client: systole::Client) -> Result<(), systole::Error> {
+    /// client.run_job("42").await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn run_job(&self, id: &str) -> Result<JobState, Error> {
+        self.state(Call::post(format!("/v1/jobs/{}/run", segment("job id", id)?))).await
+    }
+
+    /// [`run_job`](Client::run_job) for the job that has this unique key now. Needs server 0.3.
+    ///
+    /// ```
+    /// # async fn f(client: systole::Client) -> Result<(), systole::Error> {
+    /// client.run_by_key("mail", "digest:42").await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn run_by_key(&self, queue: &str, unique_key: &str) -> Result<JobState, Error> {
+        self.by_key("run", queue, unique_key).await
+    }
+
+    /// Marks a [`Held`](JobState::Held) job as completed: you found out that it did its work.
+    /// [`retry`](Client::retry) runs it again instead, and [`cancel`](Client::cancel) cancels it.
+    ///
+    /// Not repeated after a lost answer, because the job may have been retried and held again by then.
+    /// Needs server 0.3.
+    ///
+    /// ```
+    /// # async fn f(client: systole::Client) -> Result<(), systole::Error> {
+    /// client.settle("42", "transfer-7").await?;
+    /// client.settle("43", &()).await?; // no result
+    /// # Ok(()) }
+    /// ```
+    pub async fn settle<T: Serialize + ?Sized>(&self, id: &str, result: &T) -> Result<JobState, Error> {
+        #[derive(Serialize)]
+        struct Body<'a, T: ?Sized> {
+            result: &'a T,
+        }
+        self.state(Call::post(format!("/v1/jobs/{}/settle", segment("job id", id)?)).body(&Body { result })?).await
+    }
+
+    /// Runs a failed, cancelled, completed or held job again, with all its attempts. A failed or
+    /// cancelled one goes on from its saved steps.
     ///
     /// ```
     /// # async fn f(client: systole::Client) -> Result<(), systole::Error> {
@@ -381,9 +473,47 @@ impl Client {
         self.transport.done(Call::post(format!("/v1/schedules/{}/run", segment("schedule", name)?))).await
     }
 
+    async fn by_key(&self, action: &str, queue: &str, unique_key: &str) -> Result<JobState, Error> {
+        #[derive(Serialize)]
+        struct Key<'a> {
+            queue: &'a str,
+            unique_key: &'a str,
+        }
+        check_name("queue", queue, MAX_NAME)?;
+        self.state(Call::post(format!("/v1/jobs/{action}")).body(&Key { queue, unique_key })?).await
+    }
+
     async fn state(&self, call: Call) -> Result<JobState, Error> {
         Ok(self.transport.call::<State>(call).await?.state)
     }
+}
+
+#[derive(Serialize)]
+struct Batch {
+    jobs: Vec<NewJob>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    then: Option<Then>,
+}
+
+#[derive(Serialize)]
+struct Then {
+    job: NewJob,
+    when: When,
+}
+
+impl Batch {
+    fn call(&self) -> Result<Call, Error> {
+        if self.jobs.len() > MAX_BATCH {
+            return Err(Error::InvalidInput(format!("at most {MAX_BATCH} jobs at a time, not {}", self.jobs.len())));
+        }
+        let all = || self.jobs.iter().chain(self.then.iter().map(|then| &then.job));
+        all().try_for_each(NewJob::check)?;
+        Ok(Call::post("/v1/jobs/batch").body(self)?.repeatable(all().all(NewJob::repeatable)))
+    }
+}
+
+fn all_of(jobs: Vec<Enqueued>, sent: usize) -> serde_json::Result<Vec<Enqueued>> {
+    if jobs.len() == sent { Ok(jobs) } else { Err(serde_json::Error::custom(format!("{} jobs for {sent}", jobs.len()))) }
 }
 
 /// Which jobs [`Client::jobs`] returns. An empty one takes the newest of all.

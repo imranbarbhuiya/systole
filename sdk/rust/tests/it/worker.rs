@@ -6,7 +6,7 @@ use systole::{Backoff, Client, Context, Error, JobError, JobState, NewJob, Queue
 use tokio::sync::oneshot;
 use tokio::time::sleep;
 
-use crate::harness::{Counter, Fault, Network, Seen, Server, answer, finished, get, ms, until, work};
+use crate::harness::{Counter, Fault, Network, Seen, Server, answer, finished, get, ms, older_than, until, work};
 
 fn job(name: &str) -> NewJob {
     NewJob::new("q").name(name)
@@ -89,7 +89,7 @@ async fn never_claims_more_than_its_free_slots() {
 /// The server holds back a full group, and its event says when there is room again.
 #[tokio::test]
 async fn a_busy_group_leaves_room_for_others() {
-    if std::env::var_os("SYSTOLE_OLD_SERVER").is_some() {
+    if older_than(2) {
         return; // `client::groups` checks what it does instead.
     }
     let server = Server::start().await;

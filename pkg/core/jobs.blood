@@ -62,11 +62,15 @@ priv fn check_run(attempt: i64, max_attempts: i64, claim_no: i64, parts: i64, pa
     sane(within(parts, 0, MAX_PARTS) && within(part_bytes, 0, MAX_PART_BYTES))?
 }
 
-/// The job, if the lease is still its current one. It can be held: nobody else has had the job
-/// then, so the lease still counts. Call `take_back` before the first write.
+/// Whether the last claim's lease still counts. It does for a job held because its lease ran out,
+/// since nobody else has had the job. A worker that held the job itself gave its lease up, and a
+/// heartbeat that is still on its way must not wake the job.
+priv fn has_worker(h: Stored) -> bool { h.state == ACTIVE || (h.state == HELD && h.wake_at is .Some(_)) }
+
+/// The job, if the lease is still its current one. Call `take_back` before the first write.
 priv fn leased(g: Group, lease: Lease) -> Stored needs { sql.Db } fails { sql.Error, Refusal } {
     let h = find_stored(g, lease.id)?
-    if (h.state != ACTIVE && h.state != HELD) || h.claim_no != lease.claim_no { fail Refusal.LeaseLost }
+    if !has_worker(h) || h.claim_no != lease.claim_no { fail Refusal.LeaseLost }
     h
 }
 
@@ -403,8 +407,8 @@ priv fn free_unique(queue: str, key: Option<str>, window: Option<i64>, id: i64) 
 
 /// Ends a job that `complete` doesn't: as failed or cancelled, or completed by a person.
 priv fn end_job(mut g: Group, h: Stored, to: i64) needs { sql.Db } fails { sql.Error } {
-    // The last worker of a held job may be back any time, and should hear of a cancel too.
-    let was_active = h.state == ACTIVE || h.state == HELD
+    // The worker of a job whose lease ran out may be back any time, and should hear of a cancel too.
+    let was_active = has_worker(h)
     if h.state == BLOCKED { close_links(mut g, h.id)? }
     let _ = sql"UPDATE jobs SET state = $to, rank = ${h.id}, wake_at = ${g.now_ms}, was_active = $was_active, wait_for = NULL WHERE id = ${h.id}".exec()?
     free_unique(h.queue, h.unique_key, h.unique_for, h.id)?
@@ -431,15 +435,16 @@ priv fn fail_job(mut g: Group, lease: Lease, error: str, retry: Retry) -> Reply 
     .Moved { state: end_attempt(mut g, h, cut_error(error), retry)? }
 }
 
-/// Records a failed attempt, then retries the job, holds it or gives up on it.
-priv fn end_attempt(mut g: Group, h: Stored, error: str, retry: Retry) -> State needs { sql.Db } fails { sql.Error } {
+/// Records a failed attempt, then retries the job, holds it or gives up on it. `ran_out` is when
+/// the lease did, if that is why.
+priv fn end_attempt(mut g: Group, h: Stored, error: str, retry: Retry, ran_out: Option<i64> = .None) -> State needs { sql.Db } fails { sql.Error } {
     let now = g.now_ms
     let _ = sql"INSERT INTO attempts(job_id, claim_no, attempt, worker, started_at, ended_at, error) VALUES(${h.id}, ${h.claim_no}, ${h.attempt}, ${h.worker}, ${h.started_at ?? now}, $now, $error)".exec()?
     let _ = sql"UPDATE jobs SET error = $error WHERE id = ${h.id}".exec()?
     let lane = open_lane(mut g, h.queue)?
     if retry is .Hold {
         g.work[lane].attempts_held += 1
-        let _ = sql"UPDATE jobs SET state = 8, rank = ${h.id}, wake_at = NULL WHERE id = ${h.id}".exec()?
+        let _ = sql"UPDATE jobs SET state = 8, rank = ${h.id}, wake_at = $ran_out WHERE id = ${h.id}".exec()?
         moved(mut g, h, HELD)?
         return .Held
     }
@@ -473,7 +478,7 @@ priv fn heartbeat(mut g: Group, lease: Lease, lease_ms: i64, progress: Option<i6
     let h = find_stored(g, lease.id)?
     if h.claim_no != lease.claim_no { fail Refusal.LeaseLost }
     if h.state == CANCELLED && h.was_active == .Some(true) { return .Extended { lease_until: h.wake_at ?? g.now_ms, cancelled: true } }
-    if h.state != ACTIVE && h.state != HELD { fail Refusal.LeaseLost }
+    if !has_worker(h) { fail Refusal.LeaseLost }
     take_back(mut g, mut h)?
     let lease_until = g.now_ms + lease_ms
     let _ = sql"UPDATE jobs SET wake_at = $lease_until, progress = coalesce($progress, progress) WHERE id = ${h.id}".exec()?

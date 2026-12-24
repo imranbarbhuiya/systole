@@ -51,7 +51,7 @@ readers (read-only SQLite connections) answer GETs
    │ fail/lease expired │ │ └── wait for signal ──> waiting ── signal or timeout ──> ready
    └── attempts left ───┘ └──── no attempts left ─> failed (the dead-letter list)
  active ── nobody knows whether the attempt did its work ──> held
- held ── settle ──> completed,  any call with its last lease ──> active
+ held ── settle ──> completed,  any call with the lease that ran out ──> active
  blocked ── the jobs in `after` are done ──> ready
  ready, waiting, active, held, blocked ── cancel ──> cancelled
  failed, cancelled, completed, held ── retry ──> ready
@@ -73,7 +73,8 @@ A ready job that must still wait for its `run_at` is `scheduled`. It becomes `re
 For work that must not silently run twice, such as a payment. A job with `on_lost: "hold"` becomes `held` when its lease runs out, whatever attempts it has left. A worker can hold any job with `"hold": true` in `fail`, when it doesn't know whether its work happened. An ordinary `fail` still retries.
 
 - A held job uses no slot, keeps its unique key, steps and signals, and is never deleted by retention. Its attempt is in `attempts`, with its error.
-- Its last lease still works, because nobody else has had the job. Any call with it first makes the job active again and takes the attempt back out of `attempts`, then does what it always does. A refused call leaves the job held. After a step, which doesn't say how long the lease should be, it is 30 s. This may exceed `max_active` and `max_active_per_group`, like lowering a cap.
+- If the lease ran out, it still works, because nobody else has had the job. Any call with it first makes the job active again and takes the attempt back out of `attempts`, then does what it always does. A refused call leaves the job held. After a step, which doesn't say how long the new lease should be, it is 30 s. This may exceed `max_active` and `max_active_per_group`, like lowering a cap.
+- `fail` with `hold` ends the lease at once. A heartbeat that arrives after it can't wake the job.
 - Otherwise a person decides: `/retry` runs it again with all attempts, `/cancel` cancels it, and `/settle` marks it completed, with an optional result. Then the old lease is over. `/settle` on a job in any other state is a `conflict`.
 
 ### Unique keys
@@ -104,7 +105,7 @@ Times are Unix milliseconds. Payloads, results and errors are text. No partial o
 |---|---|
 | `jobs.state` | 0 ready, 1 active, 2 waiting, 3 completed, 4 failed, 5 cancelled, 6 scheduled, kept apart from ready so claims never walk past it, 7 ready with a group, 8 held, 9 blocked |
 | `jobs.rank` | Claim order of a ready job in one number: `(100 - priority) * 2^43 + run_at`. The id in the states a job has left the line for |
-| `jobs.wake_at` | When a tick must next look at the job: `run_at` if scheduled, the end of the lease if active, the timeout if waiting, the finishing time once finished, null if ready |
+| `jobs.wake_at` | When a tick must next look at the job: `run_at` if scheduled, the end of the lease if active, the timeout if waiting, the finishing time once finished, null if ready. If held, when the lease ran out, or null if the worker held the job itself and gave the lease up |
 | `jobs.parts` | How many steps and signals the job has, so a claim reads them only if there are any. Each is saved with the count before it, which keeps them in order |
 | `jobs.part_bytes` | Bytes of all its steps and signals, names included |
 | `jobs.was_active` | For a cancelled job, whether a worker had it. Only that worker's heartbeat hears `cancelled` |

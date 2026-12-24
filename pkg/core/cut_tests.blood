@@ -80,7 +80,7 @@ priv fn outcome_steps() -> Vec<Step> {
         Step { at: CUT + 2_000, tick: true, ops: [.RunKey { queue: "q", key: "k" }, .CancelKey { queue: "q", key: "c" }, .Cancel { id: 5 }] },
         // Each of the four waits for both, and only two of the eight links are settled at a time.
         Step { at: CUT + 3_000, links: 2, ops: [.SaveStep { lease: third, key: "one", result: "1" }, .Settle { id: 1, result: .Some("1") }] },
-        Step { at: CUT + 3_001, links: 2, ops: [.Fail { lease: third, error: "x", retry: .Hold }, .Complete { items: [Completion { lease: third }] }] },
+        Step { at: CUT + 3_001, links: 2, ops: [.Fail { lease: third, error: "x", retry: .Hold }, .Settle { id: 3, result: .None }] },
         Step { at: CUT + 3_002, tick: true, links: 2 },
         Step { at: CUT + 3_003, tick: true, links: 2 },
         // Finds nothing left to tell.

@@ -223,7 +223,7 @@ priv fn m_release(mut m: Model, i: u64, run_at: i64, now: i64) {
 
 priv fn m_end(mut m: Model, i: u64, to: State, now: i64) {
     let id = m.jobs[i].d.job.id
-    m.jobs[i].had_worker = m.jobs[i].d.job.state is .Active | .Held
+    m.jobs[i].had_worker = m_has_worker(m.jobs[i])
     for l in mut m.jobs[i].links { l.open = false }
     m.jobs[i].d.job.state = to
     m.jobs[i].d.job.finished_at = .Some(now)
@@ -311,9 +311,12 @@ priv fn m_replace(mut m: Model, id: i64, j: NewJob, u: Unique, now: i64) -> bool
     true
 }
 
+/// A worker that held its job gave the lease up, which leaves `until` negative.
+priv fn m_has_worker(j: MJob) -> bool { j.d.job.state is .Active || (j.d.job.state is .Held && j.until >= 0) }
+
 priv fn m_lease(m: Model, lease: Lease) -> Result<u64, Refusal> {
     let .Some(i) = m_find(m, lease.id) else { return .Err(.NotFound) }
-    if !(m.jobs[i].d.job.state is .Active | .Held) || m.jobs[i].d.job.claim_no != lease.claim_no { return .Err(.LeaseLost) }
+    if !m_has_worker(m.jobs[i]) || m.jobs[i].d.job.claim_no != lease.claim_no { return .Err(.LeaseLost) }
     .Ok(i)
 }
 
@@ -405,7 +408,9 @@ priv fn m_apply(mut m: Model, op: Op, now: i64) -> Reply needs { sql.Db, std.tes
             .Ok(i) => {
                 let run_at = chosen_run_at(m, i, retry, now)?
                 m_back(mut m, i, now)
-                .Moved { state: m_attempt(mut m, i, error, retry, run_at, now) }
+                let state = m_attempt(mut m, i, error, retry, run_at, now)
+                if state is .Held { m.jobs[i].until = -1 }
+                .Moved { state }
             },
         },
         .Heartbeat { lease, lease_ms, progress } => {

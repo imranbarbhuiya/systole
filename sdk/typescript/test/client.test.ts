@@ -96,6 +96,22 @@ test("a lost answer repeats an enqueue only with a unique key", async () => {
   assert.equal(network.sent.length, 1);
 });
 
+test("an options object can be reused for the next job at once", async () => {
+  for (const jobs of [undefined, { a: payload<number>() }]) {
+    const network = new Network();
+    const client = new Systole({ url, token, fetch: network.fetch, jobs: jobs as { a: ReturnType<typeof payload<number>> } });
+    const queue = newQueue();
+    const job: { queue: string; name: "a"; payload: number; uniqueKey?: string } = { queue, name: "a", payload: 1 };
+    network.fault = () => (network.sent.length === 1 ? "unanswered" : undefined);
+    const first = client.enqueue(job);
+    Object.assign(job, { payload: 2, uniqueKey: "k" });
+    await assert.rejects(first, code("network")); // It had no key, so it is not sent again.
+    const sent = await client.jobs.list({ queue });
+    assert.deepEqual(sent.map((one) => one.uniqueKey), [null]);
+    assert.equal((await client.jobs.get(sent[0]!.id))?.payload, 1);
+  }
+});
+
 test("jobs added together share requests, and a bad one fails alone", async () => {
   const network = new Network();
   const client = connect(network);

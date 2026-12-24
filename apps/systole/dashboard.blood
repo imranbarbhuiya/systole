@@ -548,12 +548,14 @@ const limitsText = (q) => [q.max_active ? `at most ${num(q.max_active)} running`
 	q.max_active_per_group ? `${num(q.max_active_per_group)} per group` : null,
 	q.rate_limit ? `${num(q.rate_limit.limit)} claims per ${dur(q.rate_limit.per_ms)}` : null].filter(Boolean).join(', ') || 'none';
 
+const waited = (q) => (okTime(q.oldest_ready_at) ? dur(Math.max(0, Date.now() - q.oldest_ready_at)) : h('span.mute', '–'));
+
 function queueTable(list, full) {
 	const cell = (q, k) => h('td.r.num', { 'data-l': k[0].toUpperCase() + k.slice(1) },
 		q.counts[k] ? h('a', { href: jobsLink({ queue: q.name, state: k }) }, num(q.counts[k])) : h('span.mute', '0'));
-	return table(['Queue', ...SHOWN.map((k) => '>' + k), 'Open jobs', ...(full ? ['Limits', ''] : [])], list.map((q) => h('tr.q',
+	return table(['Queue', ...SHOWN.map((k) => '>' + k), '>Oldest', 'Open jobs', ...(full ? ['Limits', ''] : [])], list.map((q) => h('tr.q',
 		h('td', h('a', { href: link('queues', q.name), 'data-k': 'q:' + q.name }, bdi(q.name)), ' ', q.paused && badge('paused'), ' ', q.push && badge('push')),
-		SHOWN.map((k) => cell(q, k)), h('td', mix(q.counts)),
+		SHOWN.map((k) => cell(q, k)), h('td.r.num', { 'data-l': 'Oldest', title: 'How long the oldest job that could run has waited' }, waited(q)), h('td', mix(q.counts)),
 		full && [h('td', { 'data-l': 'Limits', class: 'mute lim' }, limitsText(q)), h('td.act', queueButtons(q))])));
 }
 const queueButtons = (q) => [
@@ -1018,6 +1020,7 @@ function queueView(name) {
 				tiles(q.counts, name),
 				h('section.sec', h('h2', 'Settings'), h('dl.card.pad.kv',
 					h('dt', 'Delivery'), h('dd', q.push ? ['The server posts each job to ', bdi(q.push.url, 'mono')] : 'Workers claim jobs'),
+					h('dt', 'Oldest ready job'), h('dd', okTime(q.oldest_ready_at) ? ['waiting for ', waited(q)] : 'none'),
 					h('dt', 'Running at once'), h('dd', q.max_active ? `at most ${num(q.max_active)}` : 'no cap'),
 					h('dt', 'Running per group'), h('dd', q.max_active_per_group ? `at most ${num(q.max_active_per_group)}` : 'no cap'),
 					h('dt', 'Claim rate'), h('dd', q.rate_limit ? `${num(q.rate_limit.limit)} per ${dur(q.rate_limit.per_ms)}` : 'no limit'),
@@ -1114,6 +1117,6 @@ listen();
 </html>
 "##)
         .with_content_type("text/html; charset=utf-8")
-        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-Co3eQudw37j0OpIeAS3eRMxsN+kG6PPRwFkOO2WjSaM='; style-src 'sha256-2+BmHh7Sm8SOVz8Mh7f4p4E/wNW8nMqxQ7DDuQ5DEdU='"#)
+        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-kr2rLOBc2Pfbdy9UWtSN4GsZgNBr+VvpNVw4X6RQSYU='; style-src 'sha256-2+BmHh7Sm8SOVz8Mh7f4p4E/wNW8nMqxQ7DDuQ5DEdU='"#)
         .with_header("X-Content-Type-Options", "nosniff")
 }

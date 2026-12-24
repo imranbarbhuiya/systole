@@ -70,6 +70,26 @@ async function security(dir) {
   await get("/v1/events?queues=,", 400, "invalid");
 }
 
+async function locked(dir) {
+  const server = await start(dir, "secret");
+  try {
+    const routes = ["GET /v1/jobs", "GET /v1/jobs/1", "GET /v1/queues", "GET /v1/queues/q", "GET /v1/schedules", "GET /v1/events", "GET /readyz", "GET /metrics",
+      "POST /v1/jobs", "POST /v1/jobs/batch", "POST /v1/claim", "POST /v1/complete", "POST /v1/schedules/s/run", "POST /mcp",
+      "PUT /v1/queues/q", "PUT /v1/schedules/s", "DELETE /v1/schedules/s", "PUT /v1/jobs/1/steps/a", "POST /v1/jobs/1/signals/a",
+      ...["cancel", "retry", "complete", "fail", "heartbeat", "wait"].map(action => "POST /v1/jobs/1/" + action)];
+    for (const route of routes) {
+      const [method, path] = route.split(" ");
+      for (const Authorization of ["", "secret", "Bearer secre", "Bearer secrets"]) {
+        const r = await exchange(server, method, path, method === "GET" ? undefined : {}, { Authorization });
+        assert.equal(r.status, 401, route + " with " + JSON.stringify(Authorization));
+      }
+    }
+    for (const path of ["/v1/jobs", "/v1/queues", "/metrics"]) assert.equal((await exchange(server, "GET", path)).status, 200, path);
+  } finally {
+    await server.stop();
+  }
+}
+
 async function workflow() {
   const q = "a/b ⚡";
   const path = "/v1/queues/" + encodeURIComponent(q);
@@ -319,6 +339,8 @@ try {
   } finally {
     await s.stop();
   }
+  await locked(dir);
+  console.log("ok locked");
   await clients(dir);
   console.log("ok CLI, auth and MCP");
   await crash(dir);

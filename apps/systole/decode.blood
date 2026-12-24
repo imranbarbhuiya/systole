@@ -154,7 +154,7 @@ priv fn claim(c: std.json.Cursor) -> systole.core.Op fails { std.json.Bad } {
     let list = c.field("queues")?
     let queues: Vec<str> = []
     while list.next_elem()? is .Some(v) {
-        if queues.len() >= systole.core.MAX_CLAIM_QUEUES { fail bad("too many queues") }
+        if queues.len() >= systole.core.MAX_CLAIM_QUEUES { fail bad("at most ${systole.core.MAX_CLAIM_QUEUES} queues") }
         queues.push(named(v.as_str()?)?)
     }
     if queues.is_empty() { fail bad("at least one queue") }
@@ -189,7 +189,7 @@ priv fn queue_patch(c: std.json.Cursor, tls: bool) -> systole.core.QueuePatch fa
         if p.kind()? is .Null { patch.push = .Set(.None) } else {
             fields(p, ["url","secret"])?
             let push = systole.core.Push { url: p.field("url")?.as_str()?, secret: p.field("secret")?.as_str()? }
-            if !valid_push(push, tls) { fail bad("allowed webhook URL and whsec_ secret") }
+            check_push(push, tls)?
             patch.push = .Set(.Some(move push))
         }
     }

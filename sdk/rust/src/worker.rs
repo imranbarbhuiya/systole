@@ -1,0 +1,709 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::sync::Notify;
+use tokio::task::{JoinError, JoinHandle, JoinSet};
+use tokio::time::{Instant, sleep_until, timeout};
+
+use crate::client::Client;
+use crate::completer::Completer;
+use crate::error::{Error, JobError, JobResult, MAX_NAME, Retry, StopReason, check_name};
+use crate::events::{Hint, listen};
+use crate::model::{Claimed, Jobs, Json};
+use crate::run::{Context, JobInfo, Run, lock};
+use crate::time::{backoff, millis, random};
+use crate::transport::{Call, Transport};
+
+/// How many jobs one claim may ask for.
+const MAX_CLAIM: usize = 100;
+/// How many queues one claim may name.
+const MAX_QUEUES: usize = 100;
+/// The server's limit for one body, less some room for the rest of it.
+const MAX_RESULT_BYTES: usize = 1024 * 1024 - 1024;
+/// How long a dropped handler may take to get out of the way.
+const DROP_TIME: Duration = Duration::from_secs(1);
+
+type Handler = Arc<dyn Fn(Json, Context) -> Pin<Box<dyn Future<Output = JobResult<Json>> + Send>> + Send + Sync>;
+type OnError = Arc<dyn Fn(&WorkerError) + Send + Sync>;
+
+/// Claims jobs and runs their handlers.
+///
+/// It keeps one event stream open, claims when the server reports work, and never claims more jobs
+/// than it has free slots. Delivery is at least once: a worker that dies or loses its network makes
+/// its job run again, so use [`Context::id`] to make a repeat harmless.
+///
+/// ```no_run
+/// use systole::{Client, Context, JobResult, Worker};
+///
+/// async fn welcome(to: String, _ctx: Context) -> JobResult {
+///     println!("welcome, {to}");
+///     Ok(())
+/// }
+///
+/// #[tokio::main]
+/// async fn main() -> Result<(), systole::Error> {
+///     let worker = Worker::builder(Client::from_env()?).queue("mail").handle("welcome", welcome).build()?;
+///     worker.run_until(tokio::signal::ctrl_c()).await;
+///     Ok(())
+/// }
+/// ```
+#[must_use = "a worker does nothing until it runs"]
+pub struct Worker {
+    shared: Arc<Shared>,
+    settings: Settings,
+}
+
+impl fmt::Debug for Worker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Worker").field("name", &self.settings.name).field("queues", &self.settings.queues).finish_non_exhaustive()
+    }
+}
+
+/// Settings for a [`Worker`], from [`Worker::builder`].
+///
+/// ```
+/// use std::time::Duration;
+/// use systole::{Client, Context, JobResult, Worker};
+///
+/// # fn f(client: Client) -> Result<(), systole::Error> {
+/// let worker = Worker::builder(client)
+///     .queues(["images", "videos"])
+///     .handle("resize", |(width, height): (u32, u32), _ctx: Context| async move { Ok(width * height) })
+///     .concurrency(4)
+///     .lease(Duration::from_secs(60))
+///     .build()?;
+/// # Ok(()) }
+/// ```
+#[must_use = "call `build` to get a worker"]
+pub struct WorkerBuilder {
+    client: Client,
+    settings: Settings,
+    handlers: HashMap<String, Handler>,
+    stop_grace: Duration,
+    on_error: OnError,
+}
+
+struct Settings {
+    name: String,
+    queues: Vec<String>,
+    concurrency: usize,
+    lease: Duration,
+    poll_interval: Duration,
+    shutdown_timeout: Duration,
+}
+
+impl fmt::Debug for WorkerBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let handlers: Vec<_> = self.handlers.keys().collect();
+        f.debug_struct("WorkerBuilder").field("queues", &self.settings.queues).field("handlers", &handlers).finish_non_exhaustive()
+    }
+}
+
+/// What [`WorkerBuilder::on_error`] hears.
+///
+/// ```
+/// use systole::{WorkerError, WorkerErrorKind};
+///
+/// fn log(error: &WorkerError) {
+///     if let (Some(job), WorkerErrorKind::Failed(_)) = (&error.job, &error.kind) {
+///         eprintln!("job {} failed attempt {}", job.id, job.attempt);
+///     }
+///     eprintln!("{error}");
+/// }
+/// # let _ = log;
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct WorkerError {
+    /// The job it is about, if it is about one.
+    pub job: Option<JobInfo>,
+    /// What happened.
+    pub kind: WorkerErrorKind,
+}
+
+/// The kinds of [`WorkerError`].
+///
+/// ```
+/// use systole::WorkerErrorKind;
+///
+/// fn is_my_bug(kind: &WorkerErrorKind) -> bool {
+///     matches!(kind, WorkerErrorKind::Failed(_) | WorkerErrorKind::Stuck)
+/// }
+/// # let _ = is_my_bug;
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum WorkerErrorKind {
+    /// The handler returned an error or panicked.
+    Failed(JobError),
+    /// The lease ended before the job did. Another worker may be running it.
+    LeaseLost,
+    /// The handler did not stop when it had to, because it blocks its thread. After a shutdown, its
+    /// job runs again when the lease ends.
+    Stuck,
+    /// A call to the server failed. Repeated failures of the same kind are reported once.
+    Server(Error),
+}
+
+impl fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(JobInfo { id, name, queue, attempt, .. }) = &self.job {
+            write!(f, "job {id} ({name:?} in {queue:?}, attempt {attempt}): ")?;
+        }
+        match &self.kind {
+            WorkerErrorKind::Failed(error) => f.write_str(&error.describe()),
+            WorkerErrorKind::LeaseLost => f.write_str("the lease ended before the job did"),
+            WorkerErrorKind::Stuck => f.write_str("the handler blocks its thread and did not stop in time"),
+            WorkerErrorKind::Server(error) => {
+                write!(f, "{error}")?;
+                match std::error::Error::source(error) {
+                    Some(cause) => write!(f, ": {cause}"),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for WorkerError {}
+
+impl WorkerBuilder {
+    /// Adds a queue to claim from. A worker needs at least one.
+    ///
+    /// ```
+    /// # fn f(client: systole::Client) {
+    /// let builder = systole::Worker::builder(client).queue("mail").queue("sms");
+    /// # }
+    /// ```
+    pub fn queue(self, queue: impl Into<String>) -> Self {
+        self.queues([queue])
+    }
+
+    /// Adds several queues, up to 100 in all.
+    ///
+    /// ```
+    /// # fn f(client: systole::Client) {
+    /// let builder = systole::Worker::builder(client).queues(["mail", "sms"]);
+    /// # }
+    /// ```
+    pub fn queues(mut self, queues: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.settings.queues.extend(queues.into_iter().map(Into::into));
+        self
+    }
+
+    /// Runs `handler` for jobs called `name`. What it returns becomes the job's result, and an error
+    /// or a panic fails the attempt. A job whose payload doesn't fit `P` fails for good, and one
+    /// without a handler fails its attempt.
+    ///
+    /// Handlers run as Tokio tasks. Use [`tokio::task::spawn_blocking`] for work that blocks:
+    /// otherwise it can hold up the heartbeats that keep the job.
+    ///
+    /// ```
+    /// use systole::{Context, JobError, Worker};
+    ///
+    /// #[derive(serde::Deserialize)]
+    /// struct Order { id: u64 }
+    ///
+    /// # fn f(client: systole::Client) {
+    /// let builder = Worker::builder(client).handle("check", |order: Order, _ctx: Context| async move {
+    ///     if order.id == 0 {
+    ///         return Err(JobError::fatal("no such order"));
+    ///     }
+    ///     Ok(())
+    /// });
+    /// # }
+    /// ```
+    pub fn handle<P, R, F, Fut>(mut self, name: impl Into<String>, handler: F) -> Self
+    where
+        P: DeserializeOwned + Send + 'static,
+        R: Serialize + 'static,
+        F: Fn(P, Context) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = JobResult<R>> + Send + 'static,
+    {
+        let erased = move |payload: Json, context: Context| {
+            let started = payload.parse_as("the payload").map(|payload| handler(payload, context));
+            let running: Pin<Box<dyn Future<Output = JobResult<Json>> + Send>> = Box::pin(async move { encode(&started?.await?) });
+            running
+        };
+        self.handlers.insert(name.into(), Arc::new(erased));
+        self
+    }
+
+    /// How many jobs may run at once. Default 10.
+    ///
+    /// ```
+    /// # fn f(client: systole::Client) {
+    /// let builder = systole::Worker::builder(client).concurrency(50);
+    /// # }
+    /// ```
+    pub fn concurrency(mut self, jobs: usize) -> Self {
+        self.settings.concurrency = jobs;
+        self
+    }
+
+    /// How long the server waits for a sign of life before it gives a job to another worker. 1 s to
+    /// 1 h, default 30 s. Heartbeats go out every third of it.
+    ///
+    /// ```
+    /// # fn f(client: systole::Client) {
+    /// let builder = systole::Worker::builder(client).lease(std::time::Duration::from_secs(60));
+    /// # }
+    /// ```
+    pub fn lease(mut self, lease: Duration) -> Self {
+        self.settings.lease = lease;
+        self
+    }
+
+    /// How often to claim without being told of new work, in case an event was lost. Default 15 s.
+    ///
+    /// ```
+    /// # fn f(client: systole::Client) {
+    /// let builder = systole::Worker::builder(client).poll_interval(std::time::Duration::from_secs(5));
+    /// # }
+    /// ```
+    pub fn poll_interval(mut self, interval: Duration) -> Self {
+        self.settings.poll_interval = interval;
+        self
+    }
+
+    /// Shown on the jobs it runs. Default: a random name.
+    ///
+    /// ```
+    /// # fn f(client: systole::Client) {
+    /// let builder = systole::Worker::builder(client).name("host-1");
+    /// # }
+    /// ```
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.settings.name = name.into();
+        self
+    }
+
+    /// How long a shutdown lets running jobs finish before it asks them to stop. Default 25 s.
+    ///
+    /// ```
+    /// # fn f(client: systole::Client) {
+    /// let builder = systole::Worker::builder(client).shutdown_timeout(std::time::Duration::from_secs(5));
+    /// # }
+    /// ```
+    pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.settings.shutdown_timeout = timeout;
+        self
+    }
+
+    /// How long a handler may go on after [`Context::cancelled`] resolved, before its future is
+    /// dropped. Default 3 s.
+    ///
+    /// ```
+    /// # fn f(client: systole::Client) {
+    /// let builder = systole::Worker::builder(client).stop_grace(std::time::Duration::from_millis(500));
+    /// # }
+    /// ```
+    pub fn stop_grace(mut self, grace: Duration) -> Self {
+        self.stop_grace = grace;
+        self
+    }
+
+    /// Hears of failed handlers, lost leases and connection trouble. Send them to your logger. By
+    /// default they go to standard error.
+    ///
+    /// ```
+    /// # fn f(client: systole::Client) {
+    /// let builder = systole::Worker::builder(client).on_error(|error| eprintln!("worker: {error}"));
+    /// # }
+    /// ```
+    pub fn on_error(mut self, on_error: impl Fn(&WorkerError) + Send + Sync + 'static) -> Self {
+        self.on_error = Arc::new(on_error);
+        self
+    }
+
+    /// Checks the settings. The worker starts with [`Worker::run`] or [`Worker::run_until`].
+    ///
+    /// ```
+    /// # fn f(client: systole::Client) {
+    /// assert!(systole::Worker::builder(client).build().is_err()); // no queue
+    /// # }
+    /// ```
+    pub fn build(self) -> Result<Worker, Error> {
+        let WorkerBuilder { client, settings, handlers, stop_grace, on_error } = self;
+        let invalid = |message: String| Err(Error::InvalidInput(message));
+        if settings.queues.is_empty() || settings.queues.len() > MAX_QUEUES {
+            return invalid(format!("a worker needs 1 to {MAX_QUEUES} queues, not {}", settings.queues.len()));
+        }
+        settings.queues.iter().try_for_each(|queue| check_name("queue", queue, MAX_NAME))?;
+        check_name("worker name", &settings.name, MAX_NAME)?;
+        if handlers.is_empty() {
+            return invalid("a worker needs at least one handler".into());
+        }
+        if settings.concurrency == 0 {
+            return invalid("the concurrency must be at least 1".into());
+        }
+        if !(Duration::from_secs(1)..=Duration::from_secs(3_600)).contains(&settings.lease) {
+            return invalid(format!("the lease must be 1 s to 1 h, not {:?}", settings.lease));
+        }
+        if settings.poll_interval.is_zero() {
+            return invalid("the poll interval must not be zero".into());
+        }
+        let shared = Shared { transport: client.transport, handlers, stop_grace, on_error, wake: Notify::new(), live: Mutex::default() };
+        Ok(Worker { shared: Arc::new(shared), settings })
+    }
+}
+
+/// The result as JSON. The work is done, so running it again would only repeat it.
+fn encode<R: Serialize>(result: &R) -> JobResult<Json> {
+    let fatal = |why: String| JobError::fatal(format!("the result can't be saved: {why}"));
+    let json = Json::new(result).map_err(|error| fatal(error.to_string()))?;
+    if json.get().len() > MAX_RESULT_BYTES {
+        return Err(fatal("it is larger than 1 MiB".into()));
+    }
+    Ok(json)
+}
+
+/// What the claiming loop, the event stream and the running jobs share.
+struct Shared {
+    transport: Arc<Transport>,
+    handlers: HashMap<String, Handler>,
+    stop_grace: Duration,
+    on_error: OnError,
+    /// There may be work to claim.
+    wake: Notify,
+    /// By lease, because a job can come back while its lost run still winds down.
+    live: Mutex<HashMap<String, Arc<Run>>>,
+}
+
+impl Worker {
+    /// Sets up a worker.
+    ///
+    /// ```
+    /// # use systole::{Context, Worker};
+    /// # fn f(client: systole::Client) -> Result<(), systole::Error> {
+    /// let worker = Worker::builder(client).queue("mail").handle("ping", |_: (), _: Context| async { Ok("pong") }).build()?;
+    /// # Ok(()) }
+    /// ```
+    pub fn builder(client: Client) -> WorkerBuilder {
+        WorkerBuilder {
+            client,
+            settings: Settings {
+                name: format!("worker-{:08x}", random() >> 32),
+                queues: Vec::new(),
+                concurrency: 10,
+                lease: Duration::from_secs(30),
+                poll_interval: Duration::from_secs(15),
+                shutdown_timeout: Duration::from_secs(25),
+            },
+            handlers: HashMap::new(),
+            stop_grace: Duration::from_secs(3),
+            on_error: Arc::new(|error| eprintln!("systole: {error}")),
+        }
+    }
+
+    /// Its name, as jobs show it.
+    ///
+    /// ```
+    /// # fn f(worker: systole::Worker) {
+    /// println!("{} starts", worker.name());
+    /// # }
+    /// ```
+    pub fn name(&self) -> &str {
+        &self.settings.name
+    }
+
+    /// Claims and runs jobs until the future is dropped, which drops the running handlers too. Their
+    /// jobs run again when their leases end. [`run_until`](Worker::run_until) ends well.
+    ///
+    /// ```no_run
+    /// # async fn f(worker: systole::Worker) {
+    /// tokio::spawn(worker.run());
+    /// # }
+    /// ```
+    pub async fn run(self) {
+        self.run_until(std::future::pending::<()>()).await;
+    }
+
+    /// Claims and runs jobs until `shutdown` resolves. Then it claims nothing more and lets the
+    /// running jobs finish. After the [`shutdown_timeout`](WorkerBuilder::shutdown_timeout) it asks
+    /// them to stop through [`Context::cancelled`], drops those that don't, and gives their jobs back
+    /// without using up an attempt.
+    ///
+    /// ```no_run
+    /// # async fn f(worker: systole::Worker) {
+    /// worker.run_until(async { tokio::signal::ctrl_c().await.ok(); }).await;
+    /// # }
+    /// ```
+    pub async fn run_until<F: Future>(self, shutdown: F) {
+        let Worker { shared, settings } = self;
+        let results_timeout = (settings.lease / 2).min(Duration::from_secs(10));
+        let (completer, sending) = Completer::new(Arc::clone(&shared.transport), results_timeout);
+        let _sending = AbortOnDrop(tokio::spawn(sending));
+        let events = AbortOnDrop(tokio::spawn(follow_events(Arc::clone(&shared), settings.queues.clone())));
+        let mut events = Some(events);
+
+        let mut runs = JoinSet::new();
+        let mut phase = Phase::Working;
+        let mut claiming = None;
+        let mut may_have_work = true;
+        let mut next_poll = Instant::now();
+        let mut failures = 0;
+        let mut retry_at = None;
+        let mut shutdown = std::pin::pin!(shutdown);
+
+        loop {
+            let working = matches!(phase, Phase::Working);
+            let free = settings.concurrency.saturating_sub(runs.len());
+            if working && claiming.is_none() && retry_at.is_none() && free > 0 && may_have_work {
+                // Before the request, so that an event during it leads to another claim.
+                may_have_work = false;
+                next_poll = Instant::now() + settings.poll_interval;
+                claiming = Some(Box::pin(claim(&shared.transport, &settings, free.min(MAX_CLAIM))));
+            }
+            if !working && claiming.is_none() && runs.is_empty() {
+                return;
+            }
+            let deadline = match phase {
+                Phase::Working => None,
+                Phase::Finishing { until } | Phase::Stopping { until } => Some(until),
+            };
+            tokio::select! {
+                _ = &mut shutdown, if working => {
+                    events.take();
+                    phase = Phase::Finishing { until: Instant::now() + settings.shutdown_timeout };
+                }
+                claimed = until_ready(&mut claiming) => {
+                    claiming = None;
+                    match claimed {
+                        Ok(Claim { jobs, asked_at, limit }) => {
+                            failures = 0;
+                            may_have_work |= jobs.len() >= limit;
+                            for job in jobs {
+                                let (run, payload) = Run::new(Arc::clone(&shared.transport), job, settings.lease, asked_at);
+                                let payload = working.then_some(payload);
+                                runs.spawn(Arc::clone(&shared).look_after(run, payload, completer.clone()));
+                            }
+                        }
+                        Err(error) => {
+                            if failures == 0 {
+                                shared.report(None, WorkerErrorKind::Server(error)); // Once per outage.
+                            }
+                            may_have_work = true;
+                            let wait = backoff(failures, Duration::from_millis(250), Duration::from_secs(15));
+                            retry_at = Some(Instant::now() + wait);
+                            failures = failures.saturating_add(1);
+                        }
+                    }
+                }
+                Some(_) = runs.join_next() => {}
+                () = shared.wake.notified(), if working => may_have_work = true,
+                () = sleep_until(next_poll), if working && free > 0 && claiming.is_none() && !may_have_work => may_have_work = true,
+                () = at(retry_at), if retry_at.is_some() => retry_at = None,
+                () = at(deadline), if deadline.is_some() => {
+                    if let Phase::Stopping { .. } = phase {
+                        // Only a handler that blocks its thread, or a server that doesn't answer, gets here.
+                        for run in lock(&shared.live).values() {
+                            shared.report(Some(run), WorkerErrorKind::Stuck);
+                        }
+                        return;
+                    }
+                    lock(&shared.live).values().for_each(|run| run.interrupt());
+                    // Time to stop, to be dropped, and to tell the server.
+                    phase = Phase::Stopping { until: Instant::now() + shared.stop_grace + DROP_TIME * 2 };
+                }
+            }
+        }
+    }
+}
+
+enum Phase {
+    Working,
+    /// Running jobs may finish.
+    Finishing {
+        until: Instant,
+    },
+    /// Running jobs were asked to stop.
+    Stopping {
+        until: Instant,
+    },
+}
+
+struct Claim {
+    jobs: Vec<Claimed>,
+    asked_at: Instant,
+    limit: usize,
+}
+
+async fn claim(transport: &Transport, settings: &Settings, limit: usize) -> Result<Claim, Error> {
+    #[derive(Serialize)]
+    struct Body<'a> {
+        queues: &'a [String],
+        limit: usize,
+        worker: &'a str,
+        lease_ms: i64,
+    }
+    let body = Body { queues: &settings.queues, limit, worker: &settings.name, lease_ms: millis(settings.lease) };
+    let asked_at = Instant::now();
+    // Not repeated at once: if the answer got lost, its jobs are leased until the lease ends.
+    let timeout = settings.lease.min(Duration::from_secs(10));
+    let answer: Jobs<Claimed> = transport.once(&Call::post("/v1/claim").body(&body)?, timeout).await?;
+    Ok(Claim { jobs: answer.jobs, asked_at, limit })
+}
+
+async fn until_ready<F: Future + Unpin>(future: &mut Option<F>) -> F::Output {
+    match future {
+        Some(future) => future.await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn at(time: Option<Instant>) {
+    match time {
+        Some(time) => sleep_until(time).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn follow_events(shared: Arc<Shared>, queues: Vec<String>) {
+    let on_hint = |hint| match hint {
+        Hint::Look => shared.wake.notify_one(),
+        Hint::Cancelled(id) => lock(&shared.live).values().filter(|run| run.info.id == id).for_each(|run| run.check()),
+    };
+    listen(&shared.transport, &queues, on_hint, |error| shared.report(None, WorkerErrorKind::Server(error))).await;
+}
+
+/// How a handler ended.
+enum Ending {
+    Returned(JobResult<Json>),
+    /// It was dropped where it waited.
+    Dropped,
+    /// It could not be dropped, because it never waits.
+    Stuck,
+}
+
+impl Shared {
+    /// Runs one job from its claim to its last request. Without a payload it only gives the job back.
+    async fn look_after(self: Arc<Self>, run: Arc<Run>, payload: Option<Json>, completer: Completer) {
+        lock(&self.live).insert(run.lease.clone(), Arc::clone(&run));
+        let _over = Over { shared: &self, run: &run };
+        let _heart = AbortOnDrop(tokio::spawn(Arc::clone(&run).keep_alive()));
+        let outcome = match payload {
+            Some(payload) => {
+                let ending = self.handle(&run, payload).await;
+                run.handler_is_over();
+                match run.settle().await {
+                    Some(reason) => Err(Error::Stopped(reason)), // Whatever the handler made of it.
+                    None => self.finish(&run, ending, &completer).await,
+                }
+            }
+            None => run.put_back().await,
+        };
+        match outcome {
+            Ok(()) | Err(Error::Stopped(StopReason::Parked | StopReason::Cancelled | StopReason::Shutdown)) => {}
+            Err(Error::Stopped(_)) => self.report(Some(&run), WorkerErrorKind::LeaseLost),
+            Err(error) => self.report(Some(&run), WorkerErrorKind::Server(error)),
+        }
+    }
+
+    async fn handle(&self, run: &Arc<Run>, payload: Json) -> Ending {
+        let Some(handler) = self.handlers.get(&run.info.name).cloned() else {
+            return Ending::Returned(Err(format!("this worker has no handler for {:?}", run.info.name).into()));
+        };
+        let context = Context::new(Arc::clone(run));
+        // A task of its own, so that a panic stays in it. The handler is called in there too.
+        let mut task = AbortOnDrop(tokio::spawn(async move { handler(payload, context).await }));
+        let mut stop = run.stop_changes();
+        let mut drop_at = None;
+        loop {
+            let reason = *stop.borrow_and_update();
+            match reason {
+                None => {}
+                Some(StopReason::Parked) => break,
+                Some(_) => {
+                    drop_at.get_or_insert_with(|| Instant::now() + self.stop_grace);
+                }
+            }
+            tokio::select! {
+                biased;
+                returned = &mut task.0 => return ending(returned),
+                Ok(()) = stop.changed() => {}
+                () = at(drop_at), if drop_at.is_some() => break,
+            }
+        }
+        task.0.abort();
+        match timeout(DROP_TIME, &mut task.0).await {
+            Ok(returned) => ending(returned),
+            Err(_) => Ending::Stuck,
+        }
+    }
+
+    /// Tells the server how it went. The job is still ours.
+    async fn finish(&self, run: &Arc<Run>, ending: Ending, completer: &Completer) -> Result<(), Error> {
+        let error = match ending {
+            Ending::Returned(Ok(result)) => match completer.complete(run, result).await {
+                // The work is done, so running it again would only repeat it.
+                Err(error) if error.permanent() => JobError::fatal(format!("the result can't be saved: {error}")),
+                outcome => return outcome,
+            },
+            Ending::Returned(Err(_)) if run.told_of_shutdown() => return run.put_back().await,
+            Ending::Returned(Err(error)) => error,
+            Ending::Dropped => return run.put_back().await,
+            Ending::Stuck => {
+                // It still runs. Nobody else may start before the lease ends.
+                self.report(Some(run), WorkerErrorKind::Stuck);
+                return Ok(());
+            }
+        };
+        let text = error.describe();
+        let (retry, retry_in) = match error.retry {
+            Retry::Backoff => (true, None),
+            Retry::In(delay) => (true, Some(delay)),
+            Retry::Never => (false, None),
+        };
+        self.report(Some(run), WorkerErrorKind::Failed(error));
+        run.fail(&text, retry, retry_in).await
+    }
+
+    fn report(&self, run: Option<&Arc<Run>>, kind: WorkerErrorKind) {
+        let error = WorkerError { job: run.map(|run| run.info.clone()), kind };
+        if catch_unwind(AssertUnwindSafe(|| (self.on_error)(&error))).is_err() {
+            eprintln!("systole: on_error panicked over: {error}");
+        }
+    }
+}
+
+fn ending(returned: Result<JobResult<Json>, JoinError>) -> Ending {
+    match returned {
+        Ok(result) => Ending::Returned(result),
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => {
+                let message = panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+                Ending::Returned(Err(format!("the handler panicked: {}", message.unwrap_or("no message")).into()))
+            }
+            Err(_) => Ending::Dropped,
+        },
+    }
+}
+
+/// Takes a job off the books however its run ends.
+struct Over<'a> {
+    shared: &'a Shared,
+    run: &'a Arc<Run>,
+}
+
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.run.close();
+        lock(&self.shared.live).remove(&self.run.lease);
+    }
+}
+
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}

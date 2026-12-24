@@ -1,13 +1,14 @@
 name: CI
 on:
   push:
-    branches: [main, groups, metrics, rust, outbox]
+    branches: [main, outbox, python]
   pull_request:
 permissions:
   contents: read
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A release needs a finished run of its own commit on main.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   server:
     strategy:
@@ -24,6 +25,20 @@ jobs:
       - run: blood build systole.app.main -o systole
       - run: ls -l systole && ./systole version
       - run: blood test pkg/ apps/
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: node apps/systole/tests/http.mjs ./systole
+      - run: node apps/systole/tests/metrics.mjs ./systole
+      - run: node apps/systole/tests/failures.mjs ./systole
+      - name: Upgrade the database of the last release
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          mkdir "$RUNNER_TEMP/old"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/old.tar.gz" https://github.com/imranbarbhuiya/systole/releases/download/v0.1.0/systole-linux-amd64.tar.gz
+          echo "e8648f6e3ae7f1fc8ceafaf2cf93bd1ab8cc5210e747fbf0806605e7bd244f8f  $RUNNER_TEMP/old.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/old.tar.gz" -C "$RUNNER_TEMP/old"
+          node apps/systole/tests/upgrade.mjs ./systole "$RUNNER_TEMP/old/systole"
   sdk:
     strategy:
       matrix:
@@ -41,6 +56,39 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run check
       - run: npm test
+      - name: Check the published types as a strict project would
+        run: npm run build && npx tsc --ignoreConfig --noEmit --strict --skipLibCheck false --types node --target es2023 --module nodenext dist/index.d.ts dist/outbox.d.ts
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # New versions bring new lints. Raise this by hand.
+      RUSTUP_TOOLCHAIN: 1.100.1
+      RUSTDOCFLAGS: -D warnings
+    defaults:
+      run:
+        working-directory: sdk/rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-blood
+      - run: blood build systole.app.main -o systole
+        working-directory: .
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt && rustup toolchain install 1.88.0 --profile minimal
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - run: cargo test --locked
+      - name: Test with the oldest server it supports
+        run: |
+          mkdir "$RUNNER_TEMP/old"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/old.tar.gz" https://github.com/imranbarbhuiya/systole/releases/download/v0.1.0/systole-linux-amd64.tar.gz
+          echo "e8648f6e3ae7f1fc8ceafaf2cf93bd1ab8cc5210e747fbf0806605e7bd244f8f  $RUNNER_TEMP/old.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/old.tar.gz" -C "$RUNNER_TEMP/old"
+          SYSTOLE_OLD_SERVER=1 SYSTOLE_BIN="$RUNNER_TEMP/old/systole" cargo test --locked --test it
+      - run: cargo doc --locked --no-deps
+      - run: cargo publish --locked --dry-run
+      - name: Test with the oldest Rust it supports
+        run: cargo +1.88.0 test --locked --lib --test it
   outbox:
     strategy:
       fail-fast: false

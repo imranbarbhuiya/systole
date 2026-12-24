@@ -38,6 +38,7 @@ readers (read-only SQLite connections) answer GETs
 | `pkg/core` | `systole.core` | Types, schema, every state change, stats |
 | `apps/systole` | `systole.app` | Writer loop, HTTP API, SSE, dashboard, MCP, CLI |
 | `sdk/typescript` | | Client, worker and Postgres outbox for Node, Bun and Deno |
+| `sdk/rust` | | Client and worker for Tokio |
 | `bench` | | Comparisons with other job systems |
 
 ## Job states
@@ -89,7 +90,7 @@ Times are Unix milliseconds. Payloads, results and errors are text. No partial o
 
 Migration 2 adds nullable group names to jobs and schedules, and the cap and a grouped-ready count to queues. Migration 1 is frozen. Old jobs need no backfill. The public ready count adds stored states 0, 7 and 6. Queues with no grouped ready jobs use the original batched claim query. Only grouped jobs write these additional tables.
 
-- `group_jobs` holds one row per grouped job until retention. A negative rank means it is out of line. `group_order(queue, group_name, rank)` finds the first ready member. `group_list(queue, group_name, list_id)` pages a group's ids newest first, then primary-key lookups apply any other filters. `list_id` copies `job_id` because `bsqlite` cannot stop early on a rowid alias. The query names the index because its equality prefix ties with `group_order`.
+- `group_jobs` holds one row per grouped job until retention. A negative rank means it is out of line. `group_order(queue, group_name, rank)` finds the first ready member. `group_list(queue, group_name, list_id)` pages a group's ids newest first, then a join with `jobs`, up to 4,096 ids at a time, applies any other filters. `list_id` copies `job_id` because `bsqlite` cannot stop early on a rowid alias. The query names the index because its equality prefix ties with `group_order`.
 - `group_heads` holds the active count and first ready job per nonempty group (active or ready). Its rowid is that job's id, so equal ranks break ties by job id. With only active jobs it keeps the last head id and a negative rank. Ids cannot be reused. Each change updates membership, active count and head in the same transaction. A higher priority arrival can replace the head even while every slot is occupied.
 - `group_ready(queue, ready, active, rank)` separates groups with ready jobs from those with only leases. Within the ready range it finds the best head at each distinct active count below the cap. A range seek skips to the next occupied count. Cap one needs just the rank probe at zero. Cost depends on distinct eligible active counts, never on the number of held jobs. With no cap, the first grouped job comes straight from `jobs_ready` at state 7. Compare the winner with the first ungrouped job, then repeat after taking a job. No later member can beat its own head.
 - Changing the cap writes one queue row. One seek for the least active count among groups with ready work suffices to decide whether to wake workers. No job or head needs reclassification, so the next claim, even in this transaction, sees the new cap. A released slot or raised cap wakes workers when the queue can deliver work.
@@ -138,8 +139,8 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `POST /v1/jobs/{id}/signals/{name}` | Any JSON body. Saved even if the job isn't waiting yet; first one wins |
 | `GET /v1/queues`, `GET/PUT /v1/queues/{q}` | Stats; `{"paused"?,"max_active"?,"max_active_per_group"?,"rate_limit"?: {"limit","per_ms"} or null, "push"?: {"url","secret"} or null}`. Reads never return the secret |
 | `GET /v1/schedules`, `PUT/DELETE /v1/schedules/{name}`, `POST /v1/schedules/{name}/run` | `{"cron" or "every_ms","timezone"?,"job":{..},"paused"?}` |
-| `GET /v1/events?queues=a,b&jobs=true` | SSE. `ready` `{"queue"}` and `cancelled` `{"id","queue"}` by default. `jobs=true` adds `job` `{"id","queue","state"}` on changes. At most 256 queue names, and about 8 KB of URL. Without `queues`, every queue. On `refresh` `{}`, check for work or fetch current state |
-| `GET /healthz`, `/readyz`, `/metrics` | Metrics in Prometheus text |
+| `GET /v1/events?queues=a,b&jobs=true` | SSE. `ready` `{"queue"}` and `cancelled` `{"id","queue"}` by default. `jobs=true` adds `job` `{"id","queue","state"}` on changes. At most 256 queue names, and about 8 KB of URL. Without `queues`, every queue. A name with a comma can't be in the list, since it is split after decoding. On `refresh` `{}`, check for work or fetch current state |
+| `GET /healthz`, `/readyz`, `/metrics` | [Metrics](metrics.md) in Prometheus text |
 | `GET /` | Dashboard, embedded in the program |
 | `POST /mcp` | MCP server for agents |
 
@@ -186,9 +187,11 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 | Step | `{"result"}` |
 | Heartbeat | `{"lease_until","cancelled"}` |
 | Complete, fail, wait, signal, cancel, retry | `{"state"}`, the job's state now |
-| Queues | One is the bare object. `{"queues":[{"name","paused","max_active","max_active_per_group","rate_limit","push":{"url"},"counts":{"ready","active","waiting","completed","failed","cancelled"}}]}` |
+| Queues | One is the bare object. `{"queues":[{"name","paused","max_active","max_active_per_group","rate_limit","push":{"url"},"counts":{"ready","active","waiting","completed","failed","cancelled"},"oldest_ready_at"}]}` |
 | Schedules | `{"schedules":[{"name","cron","every_ms","timezone","job","paused","next_at","last_at","last_job"}]}` |
 | Everything else | `{"ok":true}` |
+
+`oldest_ready_at` says since when the oldest job that could run has been able to: the later of its `run_at` and `created_at`. It is `null` without such a job, and ignores pauses and limits, so a job held back by a full group counts.
 
 `state` is `scheduled`, `ready`, `active`, `waiting`, `completed`, `failed` or `cancelled`. Filtering by `ready` includes scheduled jobs, `scheduled` gives only those.
 
@@ -221,13 +224,27 @@ Five-field cron and the `@daily` style presets, through Blood's `schedule` and `
 
 ## Push queues
 
-A queue with `push` needs no worker: the server claims its jobs and POSTs each to `url`. `2xx` completes the job, with a JSON body kept as the result. `410` fails it for good. Anything else, or no answer in the lease time, is a failed attempt. `Retry-After` in seconds sets the delay.
+A queue with `push` needs no worker: the server claims its jobs and POSTs each to `url`. `2xx` completes the job, with a JSON body kept as the result. `410` fails it for good. Anything else is a failed attempt. `Retry-After` in seconds sets the delay.
+
+A delivery holds a 30 s lease. The request gives up one second before that, so the job says what went wrong instead of `lease expired`, and connecting may take 10 s. Without a usable answer the attempt's error is `Webhook delivery failed: ` and a reason from a fixed list in `apps/systole/failures.blood`. Errors of the HTTP client quote URLs, hosts and addresses, so their text is never stored.
 
 The server reads only push queues for delivery. It skips a claim when all jobs counted as ready are still scheduled. Up to eight webhooks run concurrently, at most two from any one queue. A graceful stop returns each outstanding delivery with a 1 ms `Wait`, preserving its attempt budget. A result committed first wins. An endpoint can still see a duplicate if it finished before the interruption. Once database work drains, shutdown waits at most one second for cancelled network calls before checkpointing and exiting.
 
 Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp`, and `webhook-signature: v1,<base64 HMAC-SHA256 of "id.timestamp.body">`. The secret is `whsec_` plus base64. The body is `{"id","queue","name","attempt","payload"}`.
 
-`http` URLs only, until Blood's TLS is audited. `https` needs `--allow-unaudited-tls`. Redirects are not followed. Private and loopback addresses are allowed, since the operator who holds the token sets the URL; link-local ones (cloud metadata) are refused after the name is resolved, including IPv4-compatible, IPv4-mapped and well-known NAT64 representations. IPv6 literals are invalid in push URLs until the client can dial them.
+`http` URLs only, until Blood's TLS is audited. `https` needs `--allow-unaudited-tls`; without it, saving such a URL is `invalid`, and at startup the server names the queues that already have one and get no deliveries. [Webhooks](webhooks.md) shows how to reach `https` receivers through a local proxy instead. Redirects are not followed. Private and loopback addresses are allowed, since the operator who holds the token sets the URL; link-local ones (cloud metadata) are refused after the name is resolved, including IPv4-compatible, IPv4-mapped and well-known NAT64 representations. IPv6 literals are invalid in push URLs until the client can dial them.
+
+## Metrics
+
+[metrics.md](metrics.md) lists them. They must cost next to nothing:
+
+- Core counts in the group's own memory while it changes jobs, in `Group.work`. The writer adds that to the server's totals only after the commit, before it answers. A group that rolls back or whose commit is unknown counts nothing. No metric needs a write.
+- Totals start at zero with the server. They stop at the largest number instead of overflowing, and a clock that goes back counts as no time.
+- Wait time runs from the later of `run_at` and `created_at`, or from the job's return to the queue after a retry or a wait. Run time ends when the attempt completes, fails, expires or starts to wait. A cancelled attempt has none.
+- Commit time covers only the commit and its flush, and only for groups that wrote something.
+- Queue names come from requests. The first 1,000 with activity get their own counters. The rest share one series without a `queue` label, which no real queue can have because names are never empty.
+- A scrape reads the `queues` rows and, for up to 1,000 queues with a ready job, seeks that job through `jobs_ready`: one row for each priority in use, among plain and grouped jobs apart. How many jobs a full group holds back doesn't matter. A job added with a `run_at` in the past sorts before others that waited longer, so behind one the seek reads up to 256 rows more for each priority. With more such jobs than that, the age can be too low.
+- Labels never hold a job's name, id or error.
 
 ## MCP
 
@@ -236,7 +253,7 @@ Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp
 ## Command line
 
 ```text
-systole serve [--addr 127.0.0.1:7717] [--data ./systole.db] [--workers N] [--keep-done 24h] [--keep-failed 7d]
+systole serve [--addr 127.0.0.1:7717] [--data ./systole.db] [--workers N] [--keep-done 24h] [--keep-failed 7d] [--allow-unaudited-tls]
 systole enqueue <queue> [json] [--group G] [--name N] [--delay 5m] [--key K]
 systole queues | jobs [--queue Q] [--group G] [--state S] | job <id> | retry <id> | cancel <id>
 systole mcp | version
@@ -259,6 +276,7 @@ The token comes only from `SYSTOLE_TOKEN`, never a flag, because process lists s
 - Model test: random ops against a simple in-memory model, schedules and clocks that go back included, with every job, counter, unique key, schedule and event compared after each group.
 - Power cut at every disk write (`std.sim.sim_fs_cut_sweep`): after reopening, the file holds every confirmed group whole, and at most the next one, compared row by row. It covers every op, ticks, retention, a checkpoint, and separate sweeps for the upgrade from migration 1 and the first grouped enqueue, with the server's own settings. `PRAGMA integrity_check` is `ok`.
 - `kill -9` of the real server under load: every `201` is still there.
+- Metrics: the model test also checks every group's counts and each queue's oldest ready job. Rolled-back groups count nothing.
 - Two workers, one job: only one current lease.
 - Run `node apps/systole/tests/upgrade.mjs ./systole /path/to/v0.1.0/systole` with the released binary. All seven job states, a lease and a schedule must survive, and the old server must refuse the upgraded file.
 - Run `node apps/systole/tests/groups-load.mjs ./systole 100000` to compare claims, completions, cap changes and group lookups with and without a full group's backlog, then with another 8,000 active groups each holding back a job.

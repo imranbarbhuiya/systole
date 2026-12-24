@@ -60,6 +60,11 @@ priv fn filter_by(pairs: Vec<(str,str)>) -> systole.core.JobFilter fails { std.j
     f
 }
 
+/// Asks only when the queue's counters say that a job is ready.
+priv fn oldest_in(q: systole.core.Queue) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if q.counts.ready > q.counts.scheduled { systole.core.oldest_ready(q.name)? } else { .None }
+}
+
 priv fn read_api(route: u32, arg: str, pairs: Vec<(str,str)>) -> Answer
     needs { sql.Db } fails { std.json.Bad, sql.Error }
 {
@@ -71,11 +76,13 @@ priv fn read_api(route: u32, arg: str, pairs: Vec<(str,str)>) -> Answer
     }
     if route == QUEUE {
         let q = systole.core.find_queue(named(arg.clone())?)? ?? return missing()
-        return Answer { body: queue_json(q) }
+        return Answer { body: queue_json(q,oldest_in(q)?) }
     }
-    if route == QUEUES { return Answer { body: queues_json(systole.core.list_queues()?) } }
+    if route == QUEUES {
+        let queues = systole.core.list_queues()?
+        return Answer { body: queues_json([(q.clone(),oldest_in(q)?) for q in queues]) }
+    }
     if route == SCHEDULES { return Answer { body: schedules_json(systole.core.list_schedules()?) } }
-    if route == METRICS { return Answer { body: metrics(systole.core.list_queues()?) } }
     if route == READY {
         let _ = sql.scalar<i64>("SELECT 1", [])?
         return Answer {}

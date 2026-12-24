@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Client } from "pg";
 import { Systole, SystoleError } from "../src/index.ts";
-import type { RunSql } from "../src/outbox.ts";
+import { Outbox, type RunSql } from "../src/outbox.ts";
 import { Network, newQueue, sleep, until, work } from "./harness.ts";
 import { RelayProcess, Server, database, empty, fill, jobsIn, namesIn, newOutbox, numbers, onPool, pool, real, relay, rows, shared, sorted } from "./outbox-harness.ts";
 
@@ -124,10 +124,11 @@ test("a failed statement does not stop the relay or add a job twice", real, asyn
 
 test("after its window, a job whose answer was lost is added again", real, async (t) => {
   const network = new Network();
-  const { outbox, table } = await newOutbox(t, shared.client(network), { uniqueForMs: 1 });
+  const { outbox, table } = await newOutbox(t, shared.client(network));
   const queue = newQueue();
   network.fault = () => (network.sent.length === 1 ? "unanswered" : undefined);
   await outbox.add(onPool, { queue });
+  await pool.query(`UPDATE ${table} SET unique_for_ms = 1`);
   relay(t, outbox);
   await empty(table);
   assert.equal((await jobsIn(shared.client(), queue)).length, 2);
@@ -151,6 +152,8 @@ test("bad rows stay in the table with their error, and the rest go on", real, as
 
   const left = await rows(table);
   assert.equal(left.length, 4);
+  assert.ok(problems.every(({ row }) => row?.refused));
+  assert.ok(problems.some(({ error }) => error instanceof SystoleError && error.code === "invalid"));
   assert.match(left[0]!.error!, /priority must be -100 to 100/);
   assert.match(left[1]!.error!, /at most 1048576 bytes/);
   assert.match(left[2]!.error!, /JSON/);
@@ -179,6 +182,35 @@ test("a proxy with a small size limit does not stop the relay", real, async (t) 
   await until("only the large row is left", async () => (await rows(table)).filter((row) => row.ready_at !== null).length === 0);
   assert.equal((await rows(table)).length, 1);
   assert.deepEqual(await namesIn(shared.client(), queue), numbers(20));
+});
+
+test("a job that a firewall turns away does not hold up the rest", real, async (t) => {
+  const client = new Systole({
+    url: shared.url,
+    token: "",
+    fetch: async (address, init) => (String(init.body).includes("DROP TABLE") ? new Response("<h1>403</h1>", { status: 403 }) : fetch(address, init)),
+  });
+  const { outbox, table } = await newOutbox(t, client);
+  const queue = newQueue();
+  await fill(table, queue, 5);
+  await outbox.add(onPool, { queue, payload: "DROP TABLE" });
+  await fill(table, queue, 200, 5);
+  const { problems } = relay(t, outbox);
+  await until("only that row is left", async () => (await rows(table)).length === 1);
+  assert.deepEqual(await namesIn(shared.client(), queue), numbers(205));
+  const [held] = await rows(table);
+  assert.ok(held!.ready_at! > new Date(Date.now() + 30_000) && held!.error === null);
+  const about = problems.filter(({ row }) => row !== undefined);
+  assert.equal(about.length, 1);
+  assert.deepEqual([about[0]!.row!.id, about[0]!.row!.refused], [held!.id, false]);
+  assert.ok(about[0]!.error instanceof SystoleError && about[0]!.error.status === 403);
+});
+
+test("a statement that never ends does not keep stop() from returning", async () => {
+  const problems: unknown[] = [];
+  const stuck = new Outbox(new Systole()).relay({ run: () => new Promise(() => {}), onError: (error) => problems.push(error) }).start();
+  await stuck.stop({ timeoutMs: 50 });
+  assert.match(String(problems), /did not stop in time/);
 });
 
 test("a wrong token fails no job", real, async (t) => {

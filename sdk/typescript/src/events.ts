@@ -2,6 +2,8 @@ import type { Transport } from "./http.ts";
 import { decode, type Json } from "./json.ts";
 import { backoff, delay, monotonic } from "./time.ts";
 
+const MAX_LIST = 7_000;
+
 export interface ServerEvent {
   event: string;
   data: Json;
@@ -59,9 +61,15 @@ export interface EventStreamOptions {
   onError: (error: unknown) => void;
 }
 
+/** The server splits the list at commas after decoding it, and takes about 8 KB. Without a list it sends every queue's events. */
+function eventsPath(queues: readonly string[]): string {
+  const list = queues.map(encodeURIComponent).join(",");
+  return list.length > MAX_LIST || queues.some((queue) => queue.includes(",")) ? "/v1/events" : `/v1/events?queues=${list}`;
+}
+
 /** Keeps one event stream open until `signal` aborts. Never rejects. */
 export async function listen(options: EventStreamOptions): Promise<void> {
-  const path = `/v1/events?queues=${options.queues.map(encodeURIComponent).join(",")}`;
+  const path = eventsPath(options.queues);
   let failures = 0;
   while (!options.signal.aborted) {
     const connection = new AbortController();

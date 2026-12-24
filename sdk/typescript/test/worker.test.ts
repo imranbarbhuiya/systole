@@ -233,6 +233,31 @@ test("jobs that finish together complete together", async (t) => {
   assert.ok(network.count("/v1/complete") <= 4, `${network.count("/v1/complete")} requests`);
 });
 
+test("a result the server refuses fails only its own job", async (t) => {
+  const client = connect();
+  const queue = newQueue();
+  const ids = await client.enqueueMany(Array.from({ length: 9 }, (_, i) => ({ queue, name: "job", payload: i })));
+  const deep = (levels: number): unknown => (levels === 0 ? 1 : [deep(levels - 1)]);
+  const { errors } = work(t, client, { queues: [queue], concurrency: 9, handlers: { job: (n) => (n === 4 ? deep(400) : n) } });
+  const jobs = await Promise.all(ids.map(({ id }) => finished(client, id)));
+  assert.deepEqual(jobs.map((job) => job.state), ids.map((_, i) => (i === 4 ? "failed" : "completed")));
+  assert.deepEqual(jobs.map((job) => job.attempt), ids.map(() => 1));
+  assert.match(jobs[4]?.error ?? "", /can't be saved/);
+  assert.equal(errors.length, 1);
+});
+
+test("a queue with a comma in its name wakes its worker", async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = `${newQueue()},b`;
+  const { worker } = work(t, client, { queues: [queue], handlers: { job: () => "done" } });
+  await until("the stream opens", () => network.count("/v1/claim") === 2);
+  const { id } = await client.enqueue({ queue, name: "job" });
+  const job = await finished(client, id);
+  assert.ok(job.finishedAt! - job.createdAt < 5_000, "only the poll found it");
+  assert.equal(worker.running, 0);
+});
+
 test("a lost answer to a complete is repeated and harmless", async (t) => {
   const network = new Network();
   const client = connect(network);

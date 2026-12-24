@@ -1,5 +1,10 @@
 namespace systole.app
 
+priv const PUSH_LEASE_MS: i64 = 30_000
+priv const LEASE_MARGIN_MS: i64 = 1_000
+// Shorter than the rest, so an error can say which part took too long.
+priv const CONNECT_MS: u64 = 10_000
+
 priv fn push_request(push: systole.core.Push, j: systole.core.Claimed, now: i64) -> http.ClientRequest
     fails { http.InvalidHeader, std.json.Bad }
 {
@@ -7,15 +12,16 @@ priv fn push_request(push: systole.core.Push, j: systole.core.Claimed, now: i64)
     let timestamp = now / 1000
     let body = "{\"id\":\"$id\",\"queue\":${json(j.queue)},\"name\":${json(j.name)},\"attempt\":${j.attempt},\"payload\":${j.payload}}"
     let sig = signature(push.secret,id,timestamp,body)?
-    let remaining = j.lease_until.checked_sub(now) ?? 0
+    // Give up before the lease ends, or the job only says "lease expired".
+    let remaining = (j.lease_until.checked_sub(now) ?? 0).saturating_sub(LEASE_MARGIN_MS)
     if remaining <= 0 { fail bad("live lease") }
-    let ms = std.num.min(remaining,30_000).to_u64()
+    let ms = std.num.min(remaining,PUSH_LEASE_MS).to_u64()
     http.ClientRequest.post(push.url)
         .with_json_body(body)
         .with_header("webhook-id", id)?
         .with_header("webhook-timestamp", "$timestamp")?
         .with_header("webhook-signature", sig)?
-        .with_timeout(.{ connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms })
+        .with_timeout(.{ connect_ms: std.num.min(ms,CONNECT_MS), headers_ms: ms, total_ms: ms, idle_ms: ms })
         .with_max_response_bytes(BODY_LIMIT)
 }
 
@@ -29,7 +35,7 @@ priv fn push_result(lease: systole.core.Lease, res: http.ClientResponse) -> syst
     else if res.retry_after_secs() is .Some(n) && n <= systole.core.MAX_DELAY_MS.to_u64() / 1000 {
         retry = .After(n.to_i64() * 1000)
     }
-    .Fail { lease, error: "HTTP ${res.status}", retry }
+    .Fail { lease, error: http_failure(res.status), retry }
 }
 
 priv fn send_hook(req: http.ClientRequest) -> http.ClientResponse
@@ -41,21 +47,25 @@ priv fn send_hook(req: http.ClientRequest) -> http.ClientResponse
     }
 }
 
-priv fn deliver(handle: Control, ch: std.sync.Channel<Request>, push: systole.core.Push, j: systole.core.Claimed)
+priv fn deliver(stats: std.sync.Mutex<Stats>, handle: Control, ch: std.sync.Channel<Request>, push: systole.core.Push, j: systole.core.Claimed)
     needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
-    let failed = systole.core.Op.Fail { lease: j.lease, error: "Webhook delivery failed", retry: .Policy }
     let request: Option<http.ClientRequest> = try push_request(push,j,now_ms())
-    let op = match request {
-        .None => move failed,
+    let sent: Result<http.ClientResponse,Failure> = match request {
+        .None => .Err(failure_of(.Other,"the request could not be built")),
         .Some(req) => match (try send_hook(req)) {
-            .Ok(res) => push_result(j.lease,res),
-            .Err(_) => move failed,
+            .Ok(res) => .Ok(res),
+            .Err(e) => .Err(why_failed(e)),
         },
+    }
+    let (op,result) = match sent {
+        .Ok(res) => (push_result(j.lease,res), if res.is_ok() { Delivered.Ok } else { Delivered.HttpError }),
+        .Err(f) => (systole.core.Op.Fail { lease: j.lease, error: "Webhook delivery failed: ${f.why}", retry: .Policy }, f.result),
     }
     // The scheduler returns interrupted leases through the writer.
     if stopping(handle) || std.tasks.scope_cancelled() { return }
     if (try submit(ch,move op)).is_err() { return }
+    delivered(stats,result)
 }
 
 priv const MAX_DELIVERIES: u64 = 8
@@ -65,13 +75,13 @@ priv struct Delivery { push: systole.core.Push, job: systole.core.Claimed }
 
 priv struct InFlight { queue: str, lease: systole.core.Lease }
 
-priv fn courier(handle: Control, work: std.sync.Channel<Delivery>, done: std.sync.Channel<systole.core.Lease>, wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>)
+priv fn courier(stats: std.sync.Mutex<Stats>, handle: Control, work: std.sync.Channel<Delivery>, done: std.sync.Channel<systole.core.Lease>, wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>)
     needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     while !std.tasks.scope_cancelled() {
         let item = work.recv() ?? break
         if work.is_closed() { break }
-        deliver(handle,ch,item.push,item.job)
+        deliver(stats,handle,ch,item.push,item.job)
         if stopping(handle) { break }
         let _ = done.try_send(item.job.lease)
         let _ = wake.try_send(false)
@@ -124,7 +134,7 @@ priv fn schedule_push(mut active: Vec<InFlight>, work: std.sync.Channel<Delivery
             for slot in active { if slot.queue == q.name && free > 0 { free -= 1 } }
             if free == 0 { continue }
             let limit = std.num.min(free, MAX_DELIVERIES - active.len()).to_i64()
-            let op = systole.core.Op.Claim { queues: [q.name.clone()], limit, worker: "systole-push", lease_ms: 30_000 }
+            let op = systole.core.Op.Claim { queues: [q.name.clone()], limit, worker: "systole-push", lease_ms: PUSH_LEASE_MS }
             let reply = submit(ch,move op) ?? continue
             let .Claimed(jobs) = move reply else { continue }
             while !jobs.is_empty() {
@@ -137,8 +147,13 @@ priv fn schedule_push(mut active: Vec<InFlight>, work: std.sync.Channel<Delivery
     }
 }
 
-priv fn push_loop(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: Control, tls: bool, scheduler_done: std.sync.WaitFlag)
-    needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks }
+// These queues were set up while the server ran with --allow-unaudited-tls.
+priv fn silent_push(queues: Vec<systole.core.Queue>, tls: bool) -> Vec<str> {
+    [json(q.name) for q in queues if q.push is .Some(p) && !valid_push(p,tls)]
+}
+
+priv fn push_loop(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, handle: Control, tls: bool, scheduler_done: std.sync.WaitFlag)
+    needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Stdio }
 {
     let work = std.sync.Channel.new<Delivery>(MAX_DELIVERIES)
     defer work.release()
@@ -147,8 +162,13 @@ priv fn push_loop(wake: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, h
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         for _ in 0..MAX_DELIVERIES {
-            let task = fork { courier(handle,work,done,wake,ch) }
+            let task = fork { courier(stats,handle,work,done,wake,ch) }
             workers.push_linear(move task)
+        }
+        let silent = silent_push(systole.core.push_queues() ?? [],tls)
+        if !silent.is_empty() {
+            let some = [silent[i].clone() for i in 0..std.num.min(silent.len(),10)]
+            std.sys.Stdio.eprintln("Push queues with an https url get no deliveries without --allow-unaudited-tls. There are ${silent.len()}: ${std.text.join(some,", ")}")
         }
         let active: Vec<InFlight> = []
         schedule_push(mut active,work,done,wake,ch,handle,tls)
@@ -192,5 +212,19 @@ test "the delivery transport rejects mixed DNS answers before dialing" {
             .Err(.Request { kind: .Connect { detail }, .. }) => { assert detail.contains("private address") },
             _ => { assert false },
         }
+        assert result.err() is .Some(e) && why_failed(e).result == .RefusedAddress
     }
+}
+
+priv fn push_queue(move name: str, move url: str) -> systole.core.Queue {
+    systole.core.Queue {
+        name, paused: false, max_active: 0, rate: .None, counts: .{},
+        push: .Some(systole.core.Push { url, secret: "whsec_YWJj" }),
+    }
+}
+
+test "a server without the flag names the https queues it leaves alone" {
+    let queues: Vec<systole.core.Queue> = [push_queue("plain","http://a.test/"),push_queue("a\nb","https://a.test/")]
+    assert std.text.join(silent_push(queues,false),"|") == "\"a\\nb\""
+    assert silent_push(queues,true).is_empty()
 }

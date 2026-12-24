@@ -1,5 +1,6 @@
 import { getJobBody, getTransport, type NewJob, type Systole } from "./client.ts";
-import { Enqueuer, isRefusal } from "./enqueuer.ts";
+import { Enqueuer } from "./enqueuer.ts";
+import { isBadRequest, SystoleError } from "./errors.ts";
 import { byteLength, checkName, decode, encode, whole } from "./json.ts";
 import type { JobDefinitions, UntypedJobs } from "./schema.ts";
 import { backoff, delay } from "./time.ts";
@@ -15,7 +16,7 @@ export interface OutboxOptions {
   table?: string | undefined;
   /**
    * How long Systole remembers a job that has no `uniqueKey` of its own, so that sending it again
-   * doesn't add it twice. Default 24 hours.
+   * doesn't add it twice. At least a minute. Default 24 hours.
    */
   uniqueForMs?: number | undefined;
   /** Also sends `NOTIFY systole_outbox` when the transaction commits. Default false. */
@@ -33,10 +34,15 @@ export interface OutboxRow {
   id: string;
   /** The JSON text of the job. */
   job: string;
+  /** True: it stays in the table until you repair it. False: the relay tries it again in a minute. */
+  refused: boolean;
 }
 
 export interface RelayOptions {
-  /** Runs SQL outside any transaction, for example on your pool. */
+  /**
+   * Runs SQL outside any transaction, for example on your pool. The relay waits for it, so give the
+   * pool a statement and a connection timeout.
+   */
   run: RunSql;
   /** Up to 1,000 jobs in one request. Default 500. */
   batchSize?: number | undefined;
@@ -44,7 +50,7 @@ export interface RelayOptions {
   pollIntervalMs?: number | undefined;
   /** How long the jobs of a relay that died stay untouched before another one sends them. Default 30 s. */
   leaseMs?: number | undefined;
-  /** With a `row`, Systole refused that job for good. Without one, the relay tries again by itself. Default `console.error`. */
+  /** With a `row`, the error is about that job. Without one, the relay tries again soon by itself. Default `console.error`. */
   onError?: ((error: unknown, row?: OutboxRow) => void) | undefined;
 }
 
@@ -52,6 +58,10 @@ const TABLE = "systole_outbox";
 const CHANNEL = "systole_outbox";
 const DAY_MS = 86_400_000;
 const TEN_YEARS_MS = 315_360_000_000;
+/** Shorter, and an ordinary retry could come too late to be recognized. */
+const MIN_WINDOW_MS = 60_000;
+/** How long a job waits that something in front of Systole turned away. */
+const HOLD_MS = 60_000;
 const YEAR_2200_MS = 7_258_118_400_000;
 /** The server's limit for one job. */
 const MAX_JOB_BYTES = 1024 * 1024;
@@ -63,12 +73,14 @@ function quote(table: string): { table: string; index: string } {
   if (!/^([a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*$/.test(table) || name.length > 50) {
     throw new TypeError(`The table must be a lower case name of up to 50 characters, with or without a schema: ${table}`);
   }
-  return { table: schema === undefined ? name : `${schema}.${name}`, index: `${name}_waiting` };
+  // Quoted, because a name can be a word that SQL reserves.
+  return { table: schema === undefined ? `"${name}"` : `"${schema}"."${name}"`, index: `"${name}_waiting"` };
 }
 
-function schema(table: string, ifMissing: string): string {
+/** The SQL that makes the table, for your own migrations. */
+export function outboxTable(table: string = TABLE): string {
   const names = quote(table);
-  return `CREATE TABLE ${ifMissing}${names.table} (
+  return `CREATE TABLE ${names.table} (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   job text NOT NULL,
   unique_key text NOT NULL,
@@ -78,13 +90,8 @@ function schema(table: string, ifMissing: string): string {
   ready_at timestamptz DEFAULT now(),
   error text
 );
-CREATE INDEX ${ifMissing}${names.index} ON ${names.table} (id) WHERE ready_at IS NOT NULL;
+CREATE INDEX ${names.index} ON ${names.table} (id) WHERE ready_at IS NOT NULL;
 `;
-}
-
-/** The SQL that makes the table, for your own migrations. */
-export function outboxTable(table: string = TABLE): string {
-  return schema(table, "");
 }
 
 /** Adds jobs inside your own Postgres transactions, for a relay to send to Systole after the commit. */
@@ -99,7 +106,7 @@ export class Outbox<Jobs extends JobDefinitions = UntypedJobs> {
     this.#client = client;
     this.#name = options.table ?? TABLE;
     this.#table = quote(this.#name).table;
-    this.#uniqueForMs = whole("uniqueForMs", options.uniqueForMs ?? DAY_MS, 1, TEN_YEARS_MS);
+    this.#uniqueForMs = whole("uniqueForMs", options.uniqueForMs ?? DAY_MS, MIN_WINDOW_MS, TEN_YEARS_MS);
     this.#notify = options.notify ?? false;
   }
 
@@ -107,13 +114,13 @@ export class Outbox<Jobs extends JobDefinitions = UntypedJobs> {
   async createTable(run: RunSql): Promise<void> {
     // One statement, because not every driver runs several. Without the lock, two processes that
     // both find no table would both make it, and one would fail.
-    await run(`DO $do$ BEGIN\nPERFORM pg_advisory_xact_lock(hashtext('${this.#name}'));\n${schema(this.#name, "IF NOT EXISTS ")}END $do$`, []);
+    await run(`DO $do$ BEGIN\nPERFORM pg_advisory_xact_lock(hashtext('${this.#name}'));\nIF to_regclass('${this.#table}') IS NULL THEN\n${outboxTable(this.#name)}END IF;\nEND $do$`, []);
   }
 
   /**
    * Adds a job in the transaction that `run` belongs to. It reaches Systole only if that commits.
-   * A job Systole would refuse throws here, before any SQL runs. `delayMs` counts from this call,
-   * by Postgres's clock.
+   * A job over one of Systole's limits throws here, before any SQL runs. `delayMs` counts from this
+   * call, by Postgres's clock.
    */
   async add(run: RunSql, job: OutboxJob<Jobs>): Promise<void> {
     const { delayMs, uniqueKey, uniqueForMs, ...rest } = job;
@@ -143,12 +150,12 @@ function check(job: OutboxJob): void {
     if (job.uniqueForMs === undefined) {
       throw new TypeError("In an outbox, a uniqueKey needs uniqueForMs. Without it, the key is free as soon as the job finishes, and sending the job again would add it twice.");
     }
-    whole("uniqueForMs", job.uniqueForMs, 1, TEN_YEARS_MS);
+    whole("uniqueForMs", job.uniqueForMs, MIN_WINDOW_MS, TEN_YEARS_MS);
   } else if (job.uniqueForMs !== undefined) {
     throw new TypeError("uniqueForMs needs a uniqueKey");
   }
   if (job.group !== undefined) checkName("group", job.group);
-  if (job.name !== undefined && job.name !== "") checkName("name", job.name);
+  if (job.name !== undefined) checkName("name", job.name);
   if (job.priority !== undefined) whole("priority", job.priority, -100, 100);
   if (job.maxAttempts !== undefined) whole("maxAttempts", job.maxAttempts, 1, 1_000);
   if (job.backoff?.baseMs !== undefined) whole("backoff.baseMs", job.backoff.baseMs, 0, TEN_YEARS_MS);
@@ -170,13 +177,15 @@ function requestBody(job: string, key: string, window: string, wait: string): st
   return `{"unique_key":${encode(key)},"unique_for_ms":${window},${wait === "" ? "" : `"delay_ms":${wait},`}${job.trimStart().slice(1)}`;
 }
 
-interface Row extends OutboxRow {
+interface Row {
+  id: string;
+  job: string;
   key: string;
   keep: string;
   wait: string;
 }
 
-type Outcome = "sent" | { refused: string } | { failed: unknown };
+type Outcome = "sent" | { refused: unknown } | { failed: unknown };
 
 /** Moves committed jobs to Systole. */
 class Relay {
@@ -201,7 +210,7 @@ class Relay {
     this.#batchSize = whole("batchSize", options.batchSize ?? 500, 1, 1_000);
     this.#pollMs = whole("pollIntervalMs", options.pollIntervalMs ?? 1_000, 1, 3_600_000);
     this.#leaseMs = whole("leaseMs", options.leaseMs ?? 30_000, 1_000, 3_600_000);
-    this.#onError = options.onError ?? ((error, row) => console.error(row ? `Systole refused the job in outbox row ${row.id}:` : "The outbox relay will try again:", error));
+    this.#onError = options.onError ?? ((error, row) => console.error(row?.refused ? `Systole refused the job in outbox row ${row.id}:` : `The outbox relay will try again${row ? ` with row ${row.id} in a minute` : ""}:`, error));
   }
 
   /** Returns at once. */
@@ -211,11 +220,19 @@ class Relay {
     return this;
   }
 
-  /** Resolves when the batch that is on its way is done. The rest stays in the table. */
-  async stop(): Promise<void> {
+  /**
+   * Resolves when the batch that is on its way is done, or after `timeoutMs` (default 25 s). The rest
+   * stays in the table.
+   */
+  async stop(options: { timeoutMs?: number } = {}): Promise<void> {
     this.#stopping.abort();
     this.#endSleep();
-    await this.#loop;
+    const done = new AbortController();
+    const timeout = delay(options.timeoutMs ?? 25_000, done.signal).then(() => {
+      if (!done.signal.aborted) this.#report(new Error("The outbox relay did not stop in time. Its last batch is sent again when the lease ends."));
+    });
+    await Promise.race([this.#loop, timeout]);
+    done.abort();
   }
 
   /** Looks for jobs now instead of at the next poll. Call it after a commit, or on a notification. */
@@ -281,12 +298,12 @@ RETURNING id::text AS id, job, unique_key AS key, unique_for_ms::text AS keep,
     const outcomes = await Promise.all(rows.map((row) => this.#send(row)));
     const sent: string[] = [];
     const back: string[] = [];
-    const refused: { id: string; error: string }[] = [];
+    const refused: { row: Row; error: unknown }[] = [];
     let failure: { error: unknown } | undefined;
     rows.forEach((row, i) => {
       const outcome = outcomes[i]!;
       if (outcome === "sent") sent.push(row.id);
-      else if ("refused" in outcome) refused.push({ id: row.id, error: outcome.refused });
+      else if ("refused" in outcome) refused.push({ row, error: outcome.refused });
       else {
         back.push(row.id);
         failure ??= { error: outcome.failed };
@@ -297,10 +314,16 @@ RETURNING id::text AS id, job, unique_key AS key, unique_for_ms::text AS keep,
       await this.#run(
         `UPDATE ${this.#table} AS o SET ready_at = NULL, error = r.error
 FROM json_to_recordset($1::text::json) AS r(id bigint, error text) WHERE o.id = r.id`,
-        [encode(refused)],
+        [encode(refused.map(({ row, error }) => ({ id: row.id, error: plain(error) })))],
       );
-      const byId = new Map(rows.map((row) => [row.id, row]));
-      for (const { id, error } of refused) this.#report(new Error(error), { id, job: byId.get(id)!.job });
+      for (const { row: { id, job }, error } of refused) this.#report(error, { id, job, refused: true });
+    }
+    const [only] = rows;
+    if (failure && only && rows.length === 1 && isTurnedAway(failure.error)) {
+      // It was alone, so this may be about the job itself. The ones behind it must not wait for that.
+      await this.#run(`UPDATE ${this.#table} SET ready_at = now() + ${HOLD_MS} * interval '1 millisecond' WHERE id = $1::text::bigint`, [only.id]);
+      this.#report(failure.error, { id: only.id, job: only.job, refused: false });
+      return;
     }
     if (back.length > 0) await this.#run(`UPDATE ${this.#table} SET ready_at = now() WHERE id = ANY($1::text::bigint[])`, [`{${back}}`]);
     if (failure) throw failure.error;
@@ -314,13 +337,13 @@ FROM json_to_recordset($1::text::json) AS r(id bigint, error text) WHERE o.id = 
       body = requestBody(row.job, row.key, row.keep, row.wait);
       checkSize(body);
     } catch (error) {
-      return { refused: plain(error) };
+      return { refused: error };
     }
     try {
       await this.#enqueuer.add(body);
       return "sent";
     } catch (error) {
-      return isRefusal(error) ? { refused: plain(error) } : { failed: error };
+      return isBadRequest(error) ? { refused: error } : { failed: error };
     }
   }
 
@@ -338,6 +361,15 @@ FROM json_to_recordset($1::text::json) AS r(id bigint, error text) WHERE o.id = 
       // A broken logger must not stop the relay.
     }
   }
+}
+
+/**
+ * Whether something in front of Systole, such as a firewall, answered that it doesn't want this
+ * request. Not for a wrong token, too many requests or an outage: those are not about one job.
+ */
+function isTurnedAway(error: unknown): boolean {
+  const status = error instanceof SystoleError ? (error.status ?? 0) : 0;
+  return status >= 400 && status < 500 && ![401, 408, 429].includes(status);
 }
 
 /** An error's text without what Postgres can't store. */

@@ -18,12 +18,13 @@ test("the README has the table's SQL", async () => {
 
 test("only plain table names are accepted", () => {
   for (const table of ["", "a b", "a;b", "a.b.c", "A", 'a"b', "x".repeat(51)]) assert.throws(() => outboxTable(table), TypeError, table);
-  assert.match(outboxTable("app.outbox"), /CREATE TABLE app\.outbox .*CREATE INDEX outbox_waiting ON app\.outbox /s);
+  assert.match(outboxTable("app.outbox"), /CREATE TABLE "app"\."outbox" .*CREATE INDEX "outbox_waiting" ON "app"\."outbox" /s);
 });
 
 const refused: [string, object][] = [
   ["a long queue name", { queue: "q".repeat(201) }],
   ["a long name", { name: "é".repeat(101) }],
+  ["an empty name", { name: "" }],
   ["an empty group", { group: "" }],
   ["a control character", { uniqueKey: "a\nb", uniqueForMs: 1 }],
   ["a window without a key", { uniqueForMs: 1 }],
@@ -44,6 +45,8 @@ test("add refuses a bad job before it runs any SQL", async () => {
   const run: RunSql = () => assert.fail("SQL ran");
   for (const [what, options] of refused) await assert.rejects(outbox.add(run, { queue: "q", ...options } as OutboxJob), TypeError, what);
   await assert.rejects(outbox.add(run, { queue: "q", uniqueKey: "a" } as unknown as OutboxJob), /needs uniqueForMs/);
+  await assert.rejects(outbox.add(run, { queue: "q", uniqueKey: "a", uniqueForMs: 59_999 }), /uniqueForMs/);
+  assert.throws(() => new Outbox(new Systole(), { uniqueForMs: 59_999 }), /uniqueForMs/);
 });
 
 test("the server refuses what add refuses", real, async () => {
@@ -65,8 +68,8 @@ test("add checks payloads and types like enqueue", async () => {
   const outbox = new Outbox(new Systole({ jobs: defineJobs({ welcome: payload<{ to: string }>(), resize: width }) }));
   const ran: string[][] = [];
   const run: RunSql = async (_sql, params) => void ran.push(params);
-  await outbox.add(run, { queue: "q", name: "welcome", payload: { to: "ada" }, uniqueKey: "a", uniqueForMs: 5 });
-  assert.deepEqual(ran, [['{"queue":"q","name":"welcome","payload":{"to":"ada"}}', "a", "5", ""]]);
+  await outbox.add(run, { queue: "q", name: "welcome", payload: { to: "ada" }, uniqueKey: "a", uniqueForMs: 60_000 });
+  assert.deepEqual(ran, [['{"queue":"q","name":"welcome","payload":{"to":"ada"}}', "a", "60000", ""]]);
   // @ts-expect-error A payload of another job.
   await outbox.add(run, { queue: "q", name: "welcome", payload: { width: 1 } });
   // @ts-expect-error A key without a window.
@@ -75,6 +78,18 @@ test("add checks payloads and types like enqueue", async () => {
   await assert.rejects(outbox.add(run, { queue: "q", name: "other" }), /not one of the defined jobs/);
   await assert.rejects(outbox.add(run, { queue: "q", name: "resize", payload: { width: "1" as unknown as number } }), /width: expected a number/);
   assert.equal(ran.length, 2);
+});
+
+test("a table can have a name that SQL reserves", real, async (t) => {
+  const outbox = new Outbox(shared.client(), { table: "user" });
+  t.after(() => pool.query('DROP TABLE IF EXISTS "user"'));
+  await outbox.createTable(onPool);
+  const queue = newQueue();
+  await outbox.add(onPool, { queue, name: "kept" });
+  await outbox.createTable(onPool); // Leaves it alone.
+  relay(t, outbox);
+  await empty('"user"');
+  assert.deepEqual(await namesIn(shared.client(), queue), ["kept"]);
 });
 
 test("many processes can make the table at once", real, async (t) => {

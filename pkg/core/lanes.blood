@@ -81,6 +81,7 @@ priv fn add_lane(mut g: Group, move lane: Lane) -> u64 {
     let at = g.lanes.len()
     g.lane_of.insert(lane.name.clone(), at)
     g.lanes.push(move lane)
+    g.work.push(Work {})
     at
 }
 

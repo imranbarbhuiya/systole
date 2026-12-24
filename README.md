@@ -2,13 +2,13 @@
 
 A background job server in one small program. Jobs live in one SQLite file, and any language can use it over HTTP. No Redis, no Postgres.
 
-> **Early.** Version 0.1 is written in [Blood](https://github.com/anomalyco/blood), a language that is itself pre-alpha. It is tested hard, but nobody has run it in production yet.
+> **Early.** Version 0.2 is written in [Blood](https://github.com/anomalyco/blood), a language that is itself pre-alpha. It is tested hard, but nobody has run it in production yet.
 
 - **Queues** with priorities, delays, retries with backoff, rate limits, a cap on running jobs, and duplicate protection.
 - **Schedules** with cron or fixed intervals, in any time zone.
 - **Workflows** that save each step, sleep for days, wait for a person's approval, and go on after a crash.
 - **Push queues** that POST signed webhooks, so you don't need a worker.
-- **A live dashboard**, Prometheus metrics, and an MCP server for AI agents, all built in.
+- **A live dashboard**, [Prometheus metrics](docs/metrics.md), and an MCP server for AI agents, all built in.
 
 ## Start
 
@@ -37,9 +37,9 @@ curl http://127.0.0.1:7717/v1/jobs -H 'content-type: application/json' \
 With the [TypeScript client](sdk/typescript/README.md), `npm install systole`:
 
 ```ts
-import { Systole, Worker } from "systole";
+import { Systole, Worker, defineJobs, payload } from "systole";
 
-const systole = new Systole();
+const systole = new Systole({ jobs: defineJobs({ welcome: payload<{ to: string }>() }) });
 
 new Worker(systole, {
   queues: ["mail"],
@@ -54,6 +54,8 @@ new Worker(systole, {
 ```
 
 If your data is in Postgres, the client's [outbox](sdk/typescript/README.md#postgres-outbox) adds a job only if your transaction commits.
+
+With the [Rust client](sdk/rust/README.md), `cargo add systole`: the same client, worker and workflows for Tokio, with your own `serde` types.
 
 From any other language, a worker is three calls: `POST /v1/claim`, do the work, `POST /v1/jobs/{id}/complete` or `/fail`. `GET /v1/events` tells it when to claim. The [HTTP API](docs/design.md#http-api) has every route.
 
@@ -96,7 +98,7 @@ Medians of five runs on one GitHub Linux machine, with 16 clients or workers:
 
 ## Security
 
-It listens on `127.0.0.1` unless you set `SYSTOLE_TOKEN`. There is no TLS yet, so put Caddy or nginx in front of it on a network. Push queues send to `http` addresses only. `https` works with `--allow-unaudited-tls`, because nobody has audited Blood's TLS yet. Payloads are stored as plain text. Report problems through [a private advisory](https://github.com/imranbarbhuiya/systole/security/advisories/new).
+It listens on `127.0.0.1` unless you set `SYSTOLE_TOKEN`. There is no TLS yet, so put Caddy or nginx in front of it on a network. Push queues send to `http` addresses only, because nobody has audited Blood's TLS yet. [Reach `https` receivers through a small local proxy](docs/webhooks.md), or accept the risk with `--allow-unaudited-tls`. Payloads are stored as plain text. Report problems through [a private advisory](https://github.com/imranbarbhuiya/systole/security/advisories/new).
 
 ## Build it yourself
 

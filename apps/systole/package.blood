@@ -1,7 +1,7 @@
 /// The server program: writer loop, HTTP API, events, dashboard, MCP and command line.
 Package {
     name: "systole.app"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "systole.app.main"
     ffi: Ffi { symbols: ["getrlimit", "setrlimit", "umask"] }
     deps: [

@@ -65,6 +65,8 @@ export interface Queue {
   rateLimit: { limit: number; perMs: number } | null;
   push: { url: string } | null;
   counts: { ready: number; active: number; waiting: number; completed: number; failed: number; cancelled: number };
+  /** Since when the oldest job that could run has been able to. `null` without one, and before server 0.2. */
+  oldestReadyAt: number | null;
 }
 
 export interface Schedule {
@@ -73,7 +75,7 @@ export interface Schedule {
   everyMs: number | null;
   timezone: string | null;
   /** The body each run enqueues, as the server stores it. */
-  job: { [key: string]: Json; queue: string; group?: string };
+  job: { [key: string]: Json | undefined; queue: string; group?: string };
   paused: boolean;
   nextAt: number;
   lastAt: number | null;
@@ -252,6 +254,7 @@ export function readQueue(queue: Fields): Queue {
       failed: counts.number("failed"),
       cancelled: counts.number("cancelled"),
     },
+    oldestReadyAt: queue.numberOrNull("oldest_ready_at"),
   };
 }
 

@@ -43,6 +43,8 @@ priv struct JobRow {
 }
 
 priv const JOB: str = "id, queue, group_name, name, state, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, unique_key, schedule, created_at, started_at, progress"
+/// The same in a join with `group_jobs`, which has a queue and a group too.
+priv const MEMBER: str = "jobs.id AS id, jobs.queue AS queue, jobs.group_name AS group_name, name, state, wake_at, priority, run_at, attempt, max_attempts, claim_no, parts, worker, backoff, backoff_base_ms, backoff_max_ms, unique_key, schedule, created_at, started_at, progress"
 
 priv fn job_of(move r: JobRow) -> Job fails { sql.Error } {
     let finished_at: Option<i64> = if is_finished(r.state) { r.wake_at } else { .None }
@@ -138,11 +140,11 @@ pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Err
             .Scheduled => [SCHEDULED],
         },
     }
-    let picked = if states.is_empty() { sql.frag("") } else { sql.in_list(sql.frag("state"), states.view_of()) }
     if filter.group is .Some(group) {
         let .Some(queue) = filter.queue else { fail .Usage }
-        return list_group(queue, group, filter, picked, limit)?
+        return list_group(queue, group, filter, states, limit)?
     }
+    let picked = if states.is_empty() { sql.frag("") } else { sql.in_list(sql.frag("state"), states.view_of()) }
     let only = sql.where_all([
         sql.opt(filter.queue, { q => sql.eq(sql.frag("queue"), q) }),
         picked,
@@ -155,28 +157,33 @@ pub fn list_jobs(filter: JobFilter) -> Vec<Job> needs { sql.Db } fails { sql.Err
     jobs
 }
 
-/// Walk just this group's id index. Resolve each page by primary key so an
-/// absent group or sparse match cannot turn into a scan of jobs. bsqlite
-/// cannot trim ORDER BY on a rowid alias, hence the copy in list_id.
-priv fn list_group(queue: str, group: str, f: JobFilter, states: sql.Query, limit: i64)
+/// Walks just this group's id index, so that other jobs cost nothing. A filter that few jobs match
+/// can visit the whole group, so jobs are joined a page at a time rather than looked up one by one.
+/// bsqlite scans the whole table for `id IN (...)`, and cannot trim ORDER BY on a rowid alias, hence
+/// the copy in list_id. The page's bounds keep the join on `group_list`.
+priv fn list_group(queue: str, group: str, f: JobFilter, states: Vec<i64>, limit: i64)
     -> Vec<Job> needs { sql.Db } fails { sql.Error }
 {
     let jobs: Vec<Job> = []
     let before = f.before
+    let page = limit
     while jobs.len().to_i64() < limit {
-        let want = limit - jobs.len().to_i64()
         let cursor = sql.opt(before, { id => sql" AND list_id < $id" })
-        let ids = sql"SELECT list_id AS id FROM group_jobs INDEXED BY group_list WHERE queue = $queue AND group_name = $group $cursor ORDER BY list_id DESC LIMIT $want".query_as<IdRow>()?
-        for row in ids {
-            let only = sql.where_all([
-                sql"id = ${row.id}", states.clone(),
-                sql.opt(f.name, { n => sql.eq(sql.frag("name"), n) }),
-            ])
-            let found = sql"SELECT ${sql.frag(JOB)}, NULL AS error, substr(CAST(error AS BLOB), 1, ${LIST_ERROR_CHARS * 4}) AS error_head, NULL AS result, '' AS payload FROM jobs $only".query_opt<JobRow>()?
-            if found is .Some(r) { jobs.push(job_of(r.clone())?) }
-            before = .Some(row.id)
-        }
-        if ids.len().to_i64() < want { break }
+        let ids = sql"SELECT list_id AS id FROM group_jobs INDEXED BY group_list WHERE queue = $queue AND group_name = $group $cursor ORDER BY list_id DESC LIMIT $page".query_as<IdRow>()?
+        if ids.is_empty() { break }
+        let first = ids[0].id
+        let last = ids[ids.len() - 1].id
+        let only = sql.where_all([
+            sql"member.queue = $queue", sql"member.group_name = $group", sql"member.list_id >= $last", sql"member.list_id <= $first",
+            // The plus keeps the planner from finding the job by its state instead of its id.
+            if states.is_empty() { sql.frag("") } else { sql.in_list(sql.frag("+state"), states.view_of()) },
+            sql.opt(f.name, { n => sql.eq(sql.frag("name"), n) }),
+        ])
+        let found = sql"SELECT ${sql.frag(MEMBER)}, NULL AS error, substr(CAST(error AS BLOB), 1, ${LIST_ERROR_CHARS * 4}) AS error_head, NULL AS result, '' AS payload FROM group_jobs AS member CROSS JOIN jobs ON jobs.id = member.list_id $only ORDER BY member.list_id DESC LIMIT ${limit - jobs.len().to_i64()}".query_as<JobRow>()?
+        for r in move found { jobs.push(job_of(move r)?) }
+        if ids.len().to_i64() < page { break }
+        before = .Some(last)
+        page = std.num.min(page * 4, 4_096)
     }
     jobs
 }

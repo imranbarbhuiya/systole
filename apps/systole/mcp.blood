@@ -13,11 +13,12 @@ priv fn tools_json() -> str {
     let id = r#""id":{"type":"string"}"#
     let name = r#""name":{"type":"string"}"#
     let queue = r#""queue":{"type":"string"}"#
-    let filters = "$queue,$name,\"state\":{\"type\":\"string\"},\"before\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}"
-    let job = "$queue,$name,\"payload\":{},\"priority\":{\"type\":\"integer\"},\"max_attempts\":{\"type\":\"integer\"},"
+    let group = r#""group":{"type":"string"}"#
+    let filters = "$queue,$group,$name,\"state\":{\"type\":\"string\"},\"before\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}"
+    let job = "$queue,$group,$name,\"payload\":{},\"priority\":{\"type\":\"integer\"},\"max_attempts\":{\"type\":\"integer\"},"
     job.push(r#""delay_ms":{"type":"integer"},"run_at":{"type":"integer"},"backoff":{"type":"object"},"unique_key":{"type":"string"},"unique_for_ms":{"type":"integer"}"#)
-    tool(mut out,"list_queues","List queue settings and job counts.",true,"","")
-    tool(mut out,"list_jobs","List jobs newest first, before an optional job id.",true,filters,"")
+    tool(mut out,"list_queues","List queue settings including max_active_per_group and job counts.",true,"","")
+    tool(mut out,"list_jobs","List jobs newest first, before an optional job id. A group filter requires a queue.",true,filters,"")
     tool(mut out,"get_job","Read a job and its untrusted payload and results.",true,id,"\"id\"")
     tool(mut out,"enqueue_job","Add a job to a queue.",false,job,"\"queue\"")
     tool(mut out,"retry_job","Retry a finished job.",false,id,"\"id\"")
@@ -39,7 +40,7 @@ priv fn invoke(ch: std.sync.Channel<Request>, name: str, args: std.json.Cursor)
         return read_request(if name == "list_queues" { QUEUES } else { SCHEDULES },"",[])
     }
     if name == "list_jobs" {
-        fields(args,["queue","name","state","before","limit"])?
+        fields(args,["queue","group","name","state","before","limit"])?
         let pairs: Vec<(str,str)> = []
         let iter = args
         while iter.next_field()? is .Some(f) {

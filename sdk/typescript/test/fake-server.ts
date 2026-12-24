@@ -9,6 +9,7 @@ type State = "ready" | "active" | "waiting" | "completed" | "failed" | "cancelle
 interface Job {
   id: number;
   queue: string;
+  group: string | null;
   name: string;
   state: State;
   priority: number;
@@ -76,14 +77,14 @@ export interface FakeServer {
 
 export async function startFakeServer(token: string): Promise<FakeServer> {
   const jobs = new Map<number, Job>();
-  const queues = new Map<string, { paused: boolean; max_active: number; rate_limit: Json; push: Json }>();
+  const queues = new Map<string, { paused: boolean; max_active: number; max_active_per_group: number; rate_limit: Json; push: Json }>();
   const schedules = new Map<string, Body>();
   const streams = new Map<ServerResponse, { queues?: Set<string>; jobs: boolean }>();
   let lastId = 0;
 
   const queueOf = (name: string) => {
     let queue = queues.get(name);
-    if (!queue) queues.set(name, (queue = { paused: false, max_active: 0, rate_limit: null, push: null }));
+    if (!queue) queues.set(name, (queue = { paused: false, max_active: 0, max_active_per_group: 0, rate_limit: null, push: null }));
     return queue;
   };
   const emit = (queue: string, event: string, data: Body) => {
@@ -104,7 +105,7 @@ export async function startFakeServer(token: string): Promise<FakeServer> {
   const claimable = (job: Job, queue: string) => job.queue === queue && job.state === "ready" && job.runAt <= Date.now();
 
   function enqueue(body: Body, schedule: string | null = null): Body {
-    only(body, "queue", "name", "payload", "priority", "delay_ms", "run_at", "max_attempts", "backoff", "unique_key", "unique_for_ms");
+    only(body, "queue", "group", "name", "payload", "priority", "delay_ms", "run_at", "max_attempts", "backoff", "unique_key", "unique_for_ms");
     if (body["delay_ms"] !== undefined && body["run_at"] !== undefined) throw invalid("delay_ms and run_at");
     const now = Date.now();
     const queue = str(body["queue"], "queue");
@@ -120,6 +121,7 @@ export async function startFakeServer(token: string): Promise<FakeServer> {
     const job: Job = {
       id: ++lastId,
       queue,
+      group: body["group"] === undefined ? null : str(body["group"], "group"),
       name: typeof body["name"] === "string" ? body["name"] : "",
       state: "ready",
       priority: int(body["priority"], "priority", 0),
@@ -184,6 +186,10 @@ export async function startFakeServer(token: string): Promise<FakeServer> {
       due.sort((a, b) => b.priority - a.priority || a.runAt - b.runAt || a.id - b.id);
       for (const job of due) {
         if (limit <= 0 || room <= 0) break;
+        if (job.group !== null && queue.max_active_per_group > 0) {
+          const active = [...jobs.values()].filter((j) => j.queue === name && j.group === job.group && j.state === "active");
+          if (active.length >= queue.max_active_per_group) continue;
+        }
         limit--;
         room--;
         job.attempt++;
@@ -200,7 +206,7 @@ export async function startFakeServer(token: string): Promise<FakeServer> {
 
   function summary(job: Job): Body {
     return {
-      id: String(job.id), queue: job.queue, name: job.name, state: stateOf(job), priority: job.priority, run_at: job.runAt,
+      id: String(job.id), queue: job.queue, group: job.group, name: job.name, state: stateOf(job), priority: job.priority, run_at: job.runAt,
       attempt: job.attempt, max_attempts: job.maxAttempts, worker: job.worker || null, lease_until: job.leaseUntil || null,
       backoff: job.backoff, unique_key: job.uniqueKey, schedule: job.schedule, created_at: job.createdAt,
       started_at: job.startedAt, finished_at: job.finishedAt, progress: job.progress, error: job.error,
@@ -241,10 +247,12 @@ export async function startFakeServer(token: string): Promise<FakeServer> {
       }
     }
     if (is("GET /v1/jobs", 0)) {
+      if (query.has("group") && !query.has("queue")) throw invalid("group requires queue");
       const state = query.get("state");
       const found = [...jobs.values()].reverse().filter(
         (job) =>
           (query.get("queue") ?? job.queue) === job.queue &&
+          (query.get("group") ?? job.group) === job.group &&
           (query.get("name") ?? job.name) === job.name &&
           job.id < Number(query.get("before") ?? Infinity) &&
           (state === null || state === job.state || state === stateOf(job)),
@@ -338,7 +346,7 @@ export async function startFakeServer(token: string): Promise<FakeServer> {
     }
     if (is("PUT /v1/queues", 1)) {
       const fields = obj(body, "body");
-      only(fields, "paused", "max_active", "rate_limit", "push");
+      only(fields, "paused", "max_active", "max_active_per_group", "rate_limit", "push");
       Object.assign(queueOf(str(a, "queue")), fields);
       if ([...jobs.values()].some((job) => claimable(job, a!))) emit(a!, "ready", { queue: a! });
       return [200, { ok: true }];

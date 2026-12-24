@@ -139,7 +139,7 @@ class Store:
         return int(self.execute("du", "-sk", self.spec["volume"]).split()[0])
 
     def command(self, role, n=0, c=1, batch=1, rate=0, warm=0, recovery=False):
-        opts = {k: SETTINGS[k] for k in ("pad", "pool", "riverFetchCooldownMs", "notify", "burstWhenBatchFull", "sseFallbackMs")}
+        opts = {k: SETTINGS[k] for k in ("pad", "pool", "riverFetchCooldownMs", "notify", "burstWhenBatchFull")}
         opts.update(tool=self.tool, port=self.port, token=self.token, role=role, n=n,
                     c=c, batch=batch, rate=rate, warm=warm, recovery=recovery)
         return (["./driver"] if self.config.get("go") else ["node", "driver.mjs"]) + [json.dumps(opts)]

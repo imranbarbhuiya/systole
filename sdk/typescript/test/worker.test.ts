@@ -10,16 +10,16 @@ test("runs jobs and saves their results", async (t) => {
   const jobs = defineJobs({ add: payload<{ a: number; b: number }>(), stamp: payload<{ at: Date }>() });
   const client = new Systole({ url, token, jobs });
   const queue = newQueue();
-  const add = await client.enqueue({ queue, name: "add", payload: { a: 1, b: 2 } });
+  const add = await client.enqueue({ queue, group: "math", name: "add", payload: { a: 1, b: 2 } });
   const stamp = await client.enqueue({ queue, name: "stamp", payload: { at: new Date(0) } });
   const { errors } = work(t, client, {
     queues: [queue],
     handlers: {
-      add: ({ a, b }, ctx) => ({ sum: a + b, attempt: ctx.attempt }),
+      add: ({ a, b }, ctx) => ({ sum: a + b, attempt: ctx.attempt, group: ctx.group }),
       stamp: ({ at }) => void at.toUpperCase(), // A date arrives as a string, and its type says so.
     },
   });
-  assert.deepEqual((await finished(client, add.id)).result, { sum: 3, attempt: 1 });
+  assert.deepEqual((await finished(client, add.id)).result, { sum: 3, attempt: 1, group: "math" });
   assert.equal((await finished(client, stamp.id)).result, null);
   assert.deepEqual(errors, []);
 });

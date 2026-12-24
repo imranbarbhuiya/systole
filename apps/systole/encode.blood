@@ -55,7 +55,7 @@ priv fn claimed(jobs: Vec<systole.core.Claimed>) -> str {
         separator(mut out,i)
         let j = jobs[i]
         let id = j.lease.id
-        out.push("{\"id\":\"$id\",\"lease\":\"$id.${j.lease.claim_no}\",\"queue\":${json(j.queue)},\"name\":${json(j.name)},")
+        out.push("{\"id\":\"$id\",\"lease\":\"$id.${j.lease.claim_no}\",\"queue\":${json(j.queue)},\"group\":${json(j.group)},\"name\":${json(j.name)},")
         out.push("\"attempt\":${j.attempt},\"max_attempts\":${j.max_attempts},\"lease_until\":${j.lease_until},\"payload\":")
         out.push(j.payload)
         workflow(mut out,j.steps,j.signals)
@@ -114,7 +114,7 @@ priv fn backoff_json(b: systole.core.Backoff) -> str {
 }
 
 priv fn job_fields(mut out: str, j: systole.core.Job) {
-    out.push("{\"id\":\"${j.id}\",\"queue\":${json(j.queue)},\"name\":${json(j.name)},\"state\":\"${state_name(j.state)}\",")
+    out.push("{\"id\":\"${j.id}\",\"queue\":${json(j.queue)},\"group\":${json(j.group)},\"name\":${json(j.name)},\"state\":\"${state_name(j.state)}\",")
     out.push("\"priority\":${j.priority},\"run_at\":${j.run_at},\"attempt\":${j.attempt},\"max_attempts\":${j.max_attempts},")
     let worker = if j.worker.is_empty() && j.started_at.is_none() { "null" } else { json(j.worker) }
     let lease = if j.state is .Active { json(j.lease_until) } else { "null" }
@@ -157,7 +157,7 @@ priv fn queue_json(q: systole.core.Queue) -> str {
     let c = q.counts
     let rate = if q.rate is .Some(r) { "{\"limit\":${r.limit},\"per_ms\":${r.per_ms}}" } else { "null" }
     let push = if q.push is .Some(p) { "{\"url\":${json(p.url)}}" } else { "null" }
-    let out = "{\"name\":${json(q.name)},\"paused\":${q.paused},\"max_active\":${q.max_active},\"rate_limit\":$rate,\"push\":$push,"
+    let out = "{\"name\":${json(q.name)},\"paused\":${q.paused},\"max_active\":${q.max_active},\"max_active_per_group\":${q.max_active_per_group},\"rate_limit\":$rate,\"push\":$push,"
     out.push("\"counts\":{\"ready\":${c.ready},\"active\":${c.active},\"waiting\":${c.waiting},\"completed\":${c.completed},\"failed\":${c.failed},\"cancelled\":${c.cancelled}}}")
     out
 }
@@ -175,6 +175,7 @@ priv fn queues_json(queues: Vec<systole.core.Queue>) -> str {
 priv fn template_json(mut out: str, job: systole.core.NewJob) {
     // An omitted name is valid on input. An explicitly empty one is not.
     out.push("{\"queue\":${json(job.queue)}")
+    if job.group is .Some(group) { out.push(",\"group\":${json(group)}") }
     if !job.name.is_empty() { out.push(",\"name\":${json(job.name)}") }
     out.push(",\"priority\":${job.priority},\"payload\":")
     out.push(job.payload)

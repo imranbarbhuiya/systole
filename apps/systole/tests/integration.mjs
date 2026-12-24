@@ -76,10 +76,11 @@ export async function clients(dir) {
       return r.stdout.trim();
     };
     assert.match(cli(["version"]), /systole/);
-    const { id } = JSON.parse(cli(["enqueue", "cli jobs", '{"x":1}', "--key", "k", "--delay", "1m", "--name", "x"]));
+    const { id } = JSON.parse(cli(["enqueue", "cli jobs", '{"x":1}', "--key", "k", "--delay", "1m", "--name", "x", "--group", "acme & co"]));
     assert.ok(JSON.parse(cli(["queues"])).queues.some(q => q.name === "cli jobs"));
     assert.equal(JSON.parse(cli(["job", id])).payload.x, 1);
-    assert.equal(JSON.parse(cli(["jobs", "--queue", "cli jobs", "--state", "ready"])).jobs[0].id, id);
+    assert.equal(JSON.parse(cli(["job", id])).group, "acme & co");
+    assert.equal(JSON.parse(cli(["jobs", "--queue", "cli jobs", "--group", "acme & co", "--state", "ready"])).jobs[0].id, id);
     assert.equal(JSON.parse(cli(["cancel", id])).state, "cancelled");
     assert.equal(JSON.parse(cli(["retry", id])).state, "ready");
 
@@ -106,11 +107,12 @@ export async function clients(dir) {
       return JSON.parse(r.result.content[0].text.split("\n").slice(1).join("\n"));
     };
     const queue = "mcp";
-    const j = await call("enqueue_job", { queue, payload: { note: "hello" } });
+    assert.equal(lines[1].result.tools.find(t => t.name === "enqueue_job").inputSchema.properties.group.type, "string");
+    const j = await call("enqueue_job", { queue, group: "acme", payload: { note: "hello" } });
     const arg = { id: j.id };
     assert.equal((await call("get_job", arg)).payload.note, "hello");
-    await call("list_queues");
-    await call("list_jobs", { queue, limit: 2 });
+    assert.equal((await call("list_queues")).queues.find(q => q.name === queue).max_active_per_group, 0);
+    assert.equal((await call("list_jobs", { queue, group: "acme", limit: 2 })).jobs[0].group, "acme");
     await call("pause_queue", { queue });
     await call("resume_queue", { queue });
     await call("send_signal", { ...arg, name: "event", payload: null });

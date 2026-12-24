@@ -123,6 +123,55 @@ async function workflow() {
   assert.match((await exchange(s, "GET", "/metrics")).body, /systole_jobs\{.*cancelled.*\} 1/);
 }
 
+async function groups() {
+  const queue = "groups", path = "/v1/queues/" + queue;
+  const group = "a/b ⚡", filter = "/v1/jobs?queue=groups&group=" + encodeURIComponent(group);
+  await get("/v1/jobs?group=a", 400, "invalid");
+  for (const bad of ["", null, 4, "x\u0085", "é".repeat(101)]) {
+    await post("/v1/jobs/batch", { jobs: [{ queue }, { queue, group: bad }] }, 400, "invalid");
+  }
+  for (const n of [-1, 1000001, 1.5, "1", null]) {
+    await put(path, { max_active_per_group: n }, 400, "invalid");
+  }
+  await get(path, 404, "not_found");
+  const a = await enqueue(queue, { group });
+  assert.equal((await get(path)).max_active_per_group, 0);
+  const [first] = await claim(queue);
+  assert.equal(first.group, group);
+  const { jobs: [b, c, d] } = await post("/v1/jobs/batch", { jobs: [
+    { queue, group }, { queue, group: "other" }, { queue },
+  ] });
+  await put(path, { max_active_per_group: 1 });
+  assert.equal((await get(path)).max_active_per_group, 1);
+  const eligible = await claim(queue, 9);
+  assert.deepEqual(eligible.map(j => [j.id, j.group]), [[c.id, "other"], [d.id, null]]);
+  assert.equal((await get(job(d.id))).group, null);
+  assert.equal((await get(path)).counts.ready, 1);
+  assert.deepEqual((await get(filter)).jobs.map(j => j.id), [b.id, a.id]);
+  assert.deepEqual((await get(filter + "&before=" + b.id + "&limit=1")).jobs.map(j => j.id), [a.id]);
+  assert.equal((await get(filter + "&state=ready")).jobs[0].group, group);
+  const late = await enqueue(queue, { group, priority: 99 });
+  assert.deepEqual(await claim(queue), []);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const stream = await fetch(s.url + "/v1/events?queues=groups", { signal: ctrl.signal });
+    await post(job(a.id) + "/complete", { lease: first.lease });
+    let events = "";
+    for await (const chunk of stream.body) {
+      events += Buffer.from(chunk).toString();
+      if (/event: *ready/.test(events)) break;
+    }
+    assert.match(events, /event: *ready/);
+  } finally {
+    ctrl.abort();
+    clearTimeout(timer);
+  }
+  assert.deepEqual((await claim(queue, 9)).map(j => j.id), [late.id]);
+  await put(path, { max_active_per_group: 0 });
+  assert.equal((await claim(queue))[0].id, b.id);
+}
+
 async function batches() {
   const jobs = Array.from({ length: 12 }, (_, i) => ({ queue: "loop", payload: i }));
   const created = (await post("/v1/jobs/batch", { jobs })).jobs;
@@ -196,6 +245,26 @@ async function listFilters() {
   assert.equal((await get(job(j.id))).error, error);
 }
 
+// Completing must not read the other running jobs. It once did, and took 30 times longer here.
+async function manyRunning() {
+  const queue = "running";
+  const complete = async () => {
+    await post("/v1/jobs/batch", { jobs: Array(20).fill({ queue }) });
+    const { jobs } = await post("/v1/claim", { queues: [queue], limit: 20 });
+    const start = performance.now();
+    await post("/v1/complete", { jobs: jobs.map(({ id, lease }) => ({ id, lease })) });
+    return performance.now() - start;
+  };
+  const best = async () => Math.min(await complete(), await complete(), await complete());
+  const alone = await best();
+  for (let i = 0; i < 4; i++) {
+    await post("/v1/jobs/batch", { jobs: Array(1000).fill({ queue }) });
+    await post("/v1/claim", { queues: [queue], limit: 1000, lease_ms: 600000 });
+  }
+  const crowded = await best();
+  assert.ok(crowded < alone * 8, `20 completions took ${alone} ms, and ${crowded} ms next to 4000 running jobs`);
+}
+
 async function timers() {
   const queue = "timers";
   const { id } = await enqueue(queue, { max_attempts: 2, backoff: { kind: "fixed", base_ms: 5 } });
@@ -220,14 +289,16 @@ async function timers() {
 
 async function schedules() {
   const p = "/v1/schedules/daily";
-  await put(p, { cron: "@daily", timezone: "UTC", job: { queue: "scheduled" }, paused: true });
+  await put(p, { cron: "@daily", timezone: "UTC", job: { queue: "scheduled", group: "team" }, paused: true });
   const row = (await get("/v1/schedules")).schedules[0];
   assert.equal(row.name, "daily");
+  assert.equal(row.job.group, "team");
   assert.equal(row.last_job, null);
   // Editing a schedule reuses the job template returned by the API.
   await put(p, { cron: row.cron, timezone: row.timezone, job: row.job, paused: true });
   await post(p + "/run");
   assert.equal((await get("/v1/queues/scheduled")).counts.ready, 1);
+  assert.equal((await claim("scheduled"))[0].group, "team");
   await put(p, { every_ms: 999, job: { queue: "x" } }, 400, "invalid");
   await api("DELETE", p);
   await api("DELETE", p, undefined, 404, "not_found");
@@ -239,7 +310,7 @@ const dir = await mkdtemp(join(tmpdir(), "systole-"));
 try {
   s = await start(dir);
   try {
-    for (const test of [security, workflow, batches, events, schedules, listFilters, timers]) {
+    for (const test of [security, workflow, groups, batches, events, schedules, listFilters, timers, manyRunning]) {
       await test(dir);
       console.log("ok", test.name);
     }

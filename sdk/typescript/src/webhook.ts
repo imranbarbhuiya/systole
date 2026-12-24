@@ -1,4 +1,5 @@
 import { decode, type Json } from "./json.ts";
+import { parseTraceparent } from "./traceparent.ts";
 import { Fields } from "./wire.ts";
 
 /** The job a push queue sends. */
@@ -8,6 +9,11 @@ export interface PushedJob {
   name: string;
   attempt: number;
   payload: Json;
+  /**
+   * The W3C trace context the job was added with, from a header of the same name. The signature
+   * doesn't cover it, so use it for tracing only. `null` if it is missing or malformed.
+   */
+  traceparent: string | null;
 }
 
 export class WebhookVerificationError extends Error {
@@ -57,13 +63,13 @@ export async function verifyWebhook(options: VerifyWebhookOptions): Promise<Push
     if (bytes === undefined) continue;
     for (const key of keys) {
       // `verify` compares in constant time.
-      if (await crypto.subtle.verify("HMAC", key, bytes, signed)) return readJob(body, id);
+      if (await crypto.subtle.verify("HMAC", key, bytes, signed)) return { ...readJob(body, id), traceparent: traceparentIn(options.headers) };
     }
   }
   throw new WebhookVerificationError("No signature matches");
 }
 
-function readJob(body: Uint8Array, id: string): PushedJob {
+function readJob(body: Uint8Array, id: string): Omit<PushedJob, "traceparent"> {
   try {
     const job = new Fields(decode(new TextDecoder().decode(body)));
     if (job.string("id") !== id) throw new Error("The body is for another job than webhook-id");
@@ -71,6 +77,11 @@ function readJob(body: Uint8Array, id: string): PushedJob {
   } catch (cause) {
     throw new WebhookVerificationError("The signature is right, but the body is not a job", { cause });
   }
+}
+
+function traceparentIn(headers: VerifyWebhookOptions["headers"]): string | null {
+  const value = headers instanceof Headers ? headers.get("traceparent") : headers["traceparent"];
+  return typeof value === "string" && parseTraceparent(value) ? value : null;
 }
 
 function header(headers: VerifyWebhookOptions["headers"], name: string): string {

@@ -1,6 +1,9 @@
-// Held jobs, unique keys, jobs run by hand and jobs that wait for others. The tests that need the
+// Held jobs, unique keys, jobs run by hand, jobs that wait for others and redacted ones. The tests that need the
 // server program skip without it: a fake would only repeat what this file expects.
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { after, test, type TestContext } from "node:test";
 import {
   JobError,
@@ -13,6 +16,8 @@ import {
   payload,
   type JobContext,
   type JobState,
+  type PushedJob,
+  verifyWebhook,
 } from "../src/index.ts";
 import { asksToHold } from "../src/errors.ts";
 import { Network, newQueue, sleep, until, work } from "./harness.ts";
@@ -622,6 +627,105 @@ const oldJob = {
 };
 const answering = (body: unknown) => new Systole({ url: "http://127.0.0.1:1", token: "", fetch: async () => Response.json(body) });
 
+const TRACE = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+test("a traceparent goes with a job wherever it goes", real, async (t) => {
+  const client = connect();
+  const queue = newQueue();
+  const other = TRACE.replace(/01$/, "00");
+  const first = await client.enqueue({ queue, traceparent: TRACE, uniqueKey: "k", delayMs: 60_000 });
+  assert.equal((await client.jobs.get(first.id))?.traceparent, TRACE);
+  await client.enqueue({ queue, traceparent: other, uniqueKey: "k", onDuplicate: "replace" });
+  assert.equal((await client.jobs.get(first.id))?.traceparent, other);
+  const { jobs, then } = await client.enqueueManyThen([{ queue, traceparent: TRACE }, { queue }], { queue, traceparent: other });
+  const seen = new Map<string, string | null>();
+  work(t, client, { queues: [queue], handlers: { "": (_, ctx) => void seen.set(ctx.id, ctx.traceparent) } });
+  await until("all ran", () => seen.size === 4);
+  assert.deepEqual([first, ...jobs, then].map(({ id }) => seen.get(id)), [other, TRACE, null, other]);
+  assert.deepEqual(new Set((await client.jobs.list({ queue })).map((job) => job.traceparent)), new Set([other, TRACE, null]));
+  await assert.rejects(client.enqueue({ queue, traceparent: "nonsense" }), code("invalid"));
+  // @ts-expect-error A schedule makes many jobs, so they can't all belong to one trace.
+  await assert.rejects(client.schedules.put(queue, { everyMs: 3_600_000, job: { queue, traceparent: TRACE } }), code("invalid"));
+
+  const pushed: PushedJob[] = [];
+  const secret = `whsec_${Buffer.from("a very secret key of some length").toString("base64")}`;
+  const receiver = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk as Buffer);
+    pushed.push(await verifyWebhook({ secret, headers: request.headers, body: Buffer.concat(chunks) }));
+    response.end();
+  });
+  receiver.listen(0, "127.0.0.1");
+  await once(receiver, "listening");
+  t.after(() => receiver.close());
+  const push = newQueue();
+  await client.queues.update(push, { push: { url: `http://127.0.0.1:${(receiver.address() as AddressInfo).port}/`, secret } });
+  await client.enqueueMany([{ queue: push, traceparent: TRACE }, { queue: push }]);
+  await until("both are pushed", () => pushed.length === 2);
+  assert.deepEqual(new Set(pushed.map((job) => job.traceparent)), new Set([TRACE, null]));
+});
+
+test("a redacted job keeps its place but not its content", real, async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const { id } = await client.enqueue({ queue, payload: "private", backoff: fast });
+  await assert.rejects(client.jobs.redact(id), code("conflict"));
+  work(t, client, {
+    queues: [queue],
+    handlers: {
+      "": async (_, ctx) => {
+        await ctx.step("s", () => "private");
+        if (ctx.attempt === 1) throw new Error("private");
+        return "private";
+      },
+    },
+  });
+  await inState(client, id, "completed");
+  assert.equal((await client.jobs.get(id))?.redacted, false);
+  let lost = 1;
+  network.fault = () => (lost-- > 0 ? "unanswered" : undefined);
+  assert.equal(await client.jobs.redact(id), "completed"); // The first try worked, and the second changes nothing.
+  const job = await client.jobs.get(id);
+  assert.deepEqual([job?.redacted, job?.state, job?.payload, job?.result, job?.error, job?.steps], [true, "completed", null, null, null, []]);
+  assert.deepEqual(job?.attempts.map(({ error }) => error), [""]);
+  assert.deepEqual((await client.jobs.list({ queue })).map((one) => one.redacted), [true]);
+  await assert.rejects(client.jobs.retry(id), code("conflict"));
+  await assert.rejects(client.jobs.redact("999999"), code("not_found"));
+});
+
+test("a queue keeps and redacts its jobs as it is told, and a result may be gone at once", real, async (t) => {
+  const client = connect();
+  const queue = newQueue();
+  await client.queues.update(queue, { keepDoneMs: 1_000_000, keepFailedMs: 2_000_000, redactAfterMs: 0 });
+  await client.queues.update(queue, { maxActive: 3 }); // What isn't named stays.
+  const read = async () => client.queues.get(queue).then((q) => [q.keepDoneMs, q.keepFailedMs, q.redactAfterMs]);
+  assert.deepEqual(await read(), [1_000_000, 2_000_000, 0]);
+  assert.equal((await client.queues.list()).find(({ name }) => name === queue)?.redactAfterMs, 0);
+  const { id } = await client.enqueue({ queue, payload: 1 });
+  let ran = 0;
+  const { errors } = work(t, client, { queues: [queue], handlers: { "": () => ++ran } });
+  await inState(client, id, "completed");
+  const job = await client.jobs.get(id);
+  assert.deepEqual([job?.result, job?.payload, job?.redacted, ran, errors], [null, null, true, 1, []]);
+  await client.queues.update(queue, { keepDoneMs: null, keepFailedMs: null, redactAfterMs: null });
+  assert.deepEqual(await read(), [null, null, null]);
+});
+
+test("a payload and a result of exactly 1 MiB fit, and one byte more doesn't", real, async (t) => {
+  const client = connect();
+  const queue = newQueue();
+  const text = "x".repeat(1024 * 1024 - 2);
+  const jobs = await Promise.all([client.enqueue({ queue, payload: text }), client.enqueue({ queue, payload: text })]);
+  await client.enqueueMany([{ queue, payload: text }]);
+  await assert.rejects(client.enqueue({ queue, payload: `${text}x` }), SystoleError);
+  work(t, client, { queues: [queue], handlers: { "": (payload, ctx) => ctx.step("s", () => payload as string) } });
+  for (const { id } of jobs) {
+    await inState(client, id, "completed");
+    assert.equal((await client.jobs.get(id))?.result, text);
+  }
+});
+
 test("a state from a newer server doesn't make a list unreadable", async () => {
   const client = answering({ jobs: [{ ...oldJob, id: "2", state: "paused", on_lost: "ask" }, oldJob] });
   assert.deepEqual((await client.jobs.list()).map(({ id, state, onLost }) => [id, state, onLost]), [["2", "unknown", "unknown"], ["1", "ready", null]]);
@@ -672,7 +776,13 @@ test("works with older servers", { skip: older.length === 0 ? "needs SYSTOLE_TES
     assert.deepEqual((await client.jobs.list({ queue })).length, 2);
     const { counts } = await client.queues.get(queue);
     assert.deepEqual([counts.held, counts.blocked], [0, 0]);
-    for (const extra of [{ onLost: "hold" }, { uniqueKey: "k", onDuplicate: "replace" }, { after: { jobs: [good!.id] } }] as const) {
+    const settings = await client.queues.get(queue);
+    assert.deepEqual([settings.keepDoneMs, settings.keepFailedMs, settings.redactAfterMs], [null, null, null]);
+    assert.deepEqual([job?.traceparent, job?.redacted], [null, false]);
+    await assert.rejects(client.jobs.redact(good!.id), code("not_found"));
+    await assert.rejects(client.queues.update(queue, { redactAfterMs: 0 }), code("invalid"));
+    await assert.rejects(client.enqueue({ queue, payload: "x".repeat(1024 * 1024) }), (error) => error instanceof SystoleError && error.status === 413);
+    for (const extra of [{ traceparent: TRACE }, { onLost: "hold" }, { uniqueKey: "k", onDuplicate: "replace" }, { after: { jobs: [good!.id] } }] as const) {
       await assert.rejects(client.enqueue({ queue, ...extra }), code("invalid"));
     }
     await assert.rejects(client.enqueueManyThen([{ queue }], { queue }), code("invalid"));

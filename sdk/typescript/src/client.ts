@@ -1,8 +1,9 @@
 import { Enqueuer } from "./enqueuer.ts";
 import { SystoleError } from "./errors.ts";
 import { Transport, type Call, type Fetch } from "./http.ts";
-import { checkName, checkText, decode, encode, segment, type Json } from "./json.ts";
+import { checkName, checkText, decode, encode, segment } from "./json.ts";
 import { validate, type JobDefinitions, type PayloadInput, type UntypedJobs } from "./schema.ts";
+import type { ServerAddress, Tracing } from "./tracing.ts";
 import {
   Fields,
   readDetail,
@@ -34,6 +35,8 @@ export interface SystoleOptions<Jobs extends JobDefinitions = UntypedJobs> {
   retries?: number | undefined;
   /** Replaces the global `fetch`. */
   fetch?: Fetch | undefined;
+  /** Makes spans for the jobs you add and for the ones a worker runs. `openTelemetry()` from `systole/otel`. */
+  tracing?: Tracing | undefined;
 }
 
 /** What each run of a schedule enqueues. */
@@ -82,6 +85,11 @@ export interface JobOptions extends JobSettings {
   delayMs?: number | undefined;
   /** A `Date` or Unix milliseconds. */
   runAt?: Date | number | undefined;
+  /**
+   * The W3C trace context that the job belongs to. A handler finds it in `ctx.traceparent`. With
+   * `tracing` it is set for you, and one that you give wins. Needs server 0.3.
+   */
+  traceparent?: string | undefined;
 }
 
 type WithPayload<T> = undefined extends T ? { payload?: T } : { payload: T };
@@ -121,12 +129,27 @@ export interface QueueSettings {
   maxActivePerGroup?: number | undefined;
   rateLimit?: { limit: number; perMs: number } | null | undefined;
   push?: { url: string; secret: string } | null | undefined;
+  /** When completed and cancelled jobs are deleted. `null` is the server's own time. Needs server 0.3, like the next two. */
+  keepDoneMs?: number | null | undefined;
+  /** The same for failed jobs. */
+  keepFailedMs?: number | null | undefined;
+  /** When finished jobs are redacted, as with `jobs.redact`. `0` is at once, `null` never. */
+  redactAfterMs?: number | null | undefined;
 }
 
 const MAX_BATCH = 1_000;
 
 let transportOf: (client: Systole<never>) => Transport;
-let bodyOf: (client: Systole<never>, job: JobOptions) => Promise<object>;
+let bodyOf: (client: Systole<never>, job: JobOptions) => Promise<JobBody>;
+let tracingOf: (client: Systole<never>) => Tracing | undefined;
+
+interface JobBody {
+  queue: string;
+  name: string | undefined;
+  unique_key: string | undefined;
+  traceparent: string | undefined;
+  [field: string]: unknown;
+}
 
 /** For the worker only: not part of the package's API. */
 export function getTransport(client: object): Transport {
@@ -134,19 +157,26 @@ export function getTransport(client: object): Transport {
 }
 
 /** For the outbox only: checks a job and makes the body of its request. */
-export function getJobBody(client: object, job: JobOptions): Promise<object> {
+export function getJobBody(client: object, job: JobOptions): Promise<JobBody> {
   return bodyOf(client as Systole<never>, job);
+}
+
+/** For the worker and the outbox only. */
+export function getTracing(client: object): Tracing | undefined {
+  return tracingOf(client as Systole<never>);
 }
 
 export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
   readonly #transport: Transport;
   readonly #enqueuer: Enqueuer;
   readonly #uniqueEnqueuer: Enqueuer;
+  readonly #tracing: Tracing | undefined;
   readonly definitions: Jobs | undefined;
 
   static {
     transportOf = (client) => client.#transport;
     bodyOf = (client, job) => client.#jobBody(job);
+    tracingOf = (client) => client.#tracing;
   }
 
   constructor(options: SystoleOptions<Jobs> = {}) {
@@ -158,6 +188,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
       timeoutMs: options.timeoutMs ?? 10_000,
       retries: options.retries ?? 3,
     });
+    this.#tracing = options.tracing;
     this.#enqueuer = new Enqueuer(this.#transport, false);
     this.#uniqueEnqueuer = new Enqueuer(this.#transport, true);
   }
@@ -171,7 +202,9 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
    */
   async enqueue(job: NewJob<Jobs>): Promise<Enqueued> {
     const body = await this.#jobBody(job);
-    return (body.unique_key === undefined ? this.#enqueuer : this.#uniqueEnqueuer).add(encode(body));
+    const enqueuer = body.unique_key === undefined ? this.#enqueuer : this.#uniqueEnqueuer;
+    if (!this.#tracing) return enqueuer.add(encode(body));
+    return traced(this.#tracing, "one", [body], this.#transport.server, () => enqueuer.add(encode(body)), (answer) => [answer]);
   }
 
   /**
@@ -180,7 +213,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
    */
   async enqueueMany(jobs: readonly NewJob<Jobs>[]): Promise<Enqueued[]> {
     if (jobs.length === 0) return [];
-    return new Fields(await this.#addMany(jobs)).list("jobs", readEnqueued);
+    return (await this.#addMany(jobs)).jobs;
   }
 
   /**
@@ -191,22 +224,30 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
    */
   async enqueueManyThen(jobs: readonly NewJob<Jobs>[], then: NewJob<Jobs>, options: { when?: When | undefined } = {}): Promise<EnqueuedThen> {
     if (jobs.length === 0) return { jobs: [], then: await this.enqueue(then) };
-    const answer = new Fields(await this.#addMany(jobs, { job: then, when: options.when }));
-    return { jobs: answer.list("jobs", readEnqueued), then: readEnqueued(answer.object("then")) };
+    const { jobs: added, last } = await this.#addMany(jobs, { job: then, when: options.when });
+    if (!last) throw new SystoleError("unexpected_response", "The server skipped the last job");
+    return { jobs: added, then: last };
   }
 
-  async #addMany(jobs: readonly NewJob<Jobs>[], then?: { job: NewJob<Jobs>; when: When | undefined }): Promise<Json> {
+  async #addMany(jobs: readonly NewJob<Jobs>[], then?: { job: NewJob<Jobs>; when: When | undefined }): Promise<{ jobs: Enqueued[]; last: Enqueued | undefined }> {
     if (jobs.length > MAX_BATCH) throw new TypeError(`At most ${MAX_BATCH} jobs at a time, not ${jobs.length}`);
     const [bodies, last] = await Promise.all([Promise.all(jobs.map((job) => this.#jobBody(job))), then && this.#jobBody(then.job)]);
-    const answer = await this.#transport.call({
-      method: "POST",
-      path: "/v1/jobs/batch",
-      body: encode({ jobs: bodies, then: last && { job: last, when: then?.when } }),
-      repeatable: [...bodies, ...(last ? [last] : [])].every((body) => body.unique_key !== undefined),
-    });
-    const added = new Fields(answer).list("jobs", readEnqueued).length;
-    if (added !== jobs.length) throw new SystoleError("unexpected_response", `The server answered for ${added} of ${jobs.length} jobs`);
-    return answer;
+    const all = last ? [...bodies, last] : bodies;
+    const send = async () => {
+      const answer = new Fields(
+        await this.#transport.call({
+          method: "POST",
+          path: "/v1/jobs/batch",
+          body: encode({ jobs: bodies, then: last && { job: last, when: then?.when } }),
+          repeatable: all.every((body) => body.unique_key !== undefined),
+        }),
+      );
+      const added = answer.list("jobs", readEnqueued);
+      if (added.length !== jobs.length) throw new SystoleError("unexpected_response", `The server answered for ${added.length} of ${jobs.length} jobs`);
+      return { jobs: added, last: last && readEnqueued(answer.object("then")) };
+    };
+    if (!this.#tracing) return send();
+    return traced(this.#tracing, "batch", all, this.#transport.server, send, (answer) => [...answer.jobs, ...(answer.last ? [answer.last] : [])]);
   }
 
   /** Sends a signal to a job. It is kept if the job isn't waiting yet. The first one with a name wins. */
@@ -273,6 +314,14 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
     settle: (id: string, result?: unknown): Promise<JobState> =>
       this.#state({ method: "POST", path: `/v1/jobs/${segment("job id", id)}/settle`, body: encode({ result }), repeatable: false }),
 
+    /**
+     * Removes the payload, result, errors, steps and signals of a finished job for good. The rest
+     * stays, with `redacted: true`, but it can't be retried any more. A second time changes nothing.
+     * Needs server 0.3.
+     */
+    redact: (id: string): Promise<JobState> =>
+      this.#state({ method: "POST", path: `/v1/jobs/${segment("job id", id)}/redact`, repeatable: true }),
+
     /** Runs a failed, cancelled, completed or held job again. */
     retry: (id: string): Promise<JobState> =>
       this.#state({ method: "POST", path: `/v1/jobs/${segment("job id", id)}/retry`, repeatable: false }),
@@ -291,6 +340,9 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
         max_active_per_group: settings.maxActivePerGroup,
         rate_limit: rateLimit ? { limit: rateLimit.limit, per_ms: rateLimit.perMs } : rateLimit,
         push: settings.push,
+        keep_done_ms: settings.keepDoneMs,
+        keep_failed_ms: settings.keepFailedMs,
+        redact_after_ms: settings.redactAfterMs,
       });
       await this.#transport.done({ method: "PUT", path: `/v1/queues/${segment("queue", name)}`, body, repeatable: true });
     },
@@ -335,7 +387,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
   }
 
   /** `undefined` fields disappear when this becomes JSON, so the server's defaults apply. */
-  async #jobBody(options: JobOptions & { name?: string | undefined; payload?: unknown }): Promise<{ unique_key: string | undefined; [field: string]: unknown }> {
+  async #jobBody(options: JobOptions & { name?: string | undefined; payload?: unknown }): Promise<JobBody> {
     const job = { ...options }; // The caller may reuse the object for the next job while this one is checked.
     const definition = job.name !== undefined && this.definitions && Object.hasOwn(this.definitions, job.name) ? this.definitions[job.name] : undefined;
     if (this.definitions && definition === undefined) throw new TypeError(`"${job.name}" is not one of the defined jobs`);
@@ -358,7 +410,30 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
       on_duplicate: job.onDuplicate,
       on_lost: job.onLost,
       after: after && { jobs: after.jobs, when: after.when },
+      traceparent: job.traceparent,
     };
+  }
+}
+
+/** Sends jobs inside their spans. `send` runs after each job has its `traceparent`. */
+export async function traced<T>(
+  tracing: Tracing,
+  kind: "one" | "batch" | "outbox",
+  jobs: JobBody[],
+  server: ServerAddress,
+  send: () => Promise<T>,
+  answersOf: (answer: T) => readonly Enqueued[],
+): Promise<T> {
+  const span = tracing.add(kind, jobs, server);
+  if (!span) return send();
+  jobs.forEach((job, i) => (job.traceparent ??= span.traceparents[i]));
+  try {
+    const answer = await send();
+    span.added(answersOf(answer));
+    return answer;
+  } catch (error) {
+    span.failed(error);
+    throw error;
   }
 }
 

@@ -55,13 +55,15 @@ export class LeaseApi {
     await this.#settle(id, "fail", body, signal);
   }
 
-  /** Holds the job, and with that ends its lease. */
-  async hold(lease: string, id: string, error: string, signal: AbortSignal): Promise<void> {
+  /** Holds the job, and with that ends its lease. `false` if the server can't, and the job failed instead. */
+  async hold(lease: string, id: string, error: string, signal: AbortSignal): Promise<boolean> {
     try {
       await this.#settle(id, "fail", encode({ lease, error, hold: true }), signal);
+      return true;
     } catch (refusal) {
       if (!hasCode(refusal, "invalid")) throw refusal;
       await this.fail(lease, id, { error: `${error}\n(Failed for good, because this server can't hold jobs)`, retry: false }, signal);
+      return false;
     }
   }
 

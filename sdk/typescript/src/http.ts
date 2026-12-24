@@ -30,11 +30,14 @@ export interface Call {
 export class Transport {
   readonly #options: TransportOptions;
   readonly #base: string;
+  /** Where the requests go, for a tracer. */
+  readonly server: { readonly address: string; readonly port: number };
 
   constructor(options: TransportOptions) {
     const url = new URL(options.url);
     if (url.protocol !== "http:" && url.protocol !== "https:") throw new TypeError(`The server URL must be http or https: ${options.url}`);
     this.#options = options;
+    this.server = { address: url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port) || (url.protocol === "https:" ? 443 : 80) };
     this.#base = `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
   }
 

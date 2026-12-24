@@ -59,6 +59,10 @@ export interface JobSummary {
   finishedAt: number | null;
   progress: number;
   error: string | null;
+  /** The W3C trace context it was added with. */
+  traceparent: string | null;
+  /** Its payload, result, errors, steps and signals were removed. */
+  redacted: boolean;
 }
 
 /** A failed or held attempt. */
@@ -67,6 +71,7 @@ export interface Attempt {
   worker: string;
   startedAt: number;
   endedAt: number;
+  /** Empty once the job is redacted. */
   error: string;
 }
 
@@ -104,6 +109,12 @@ export interface Queue {
   maxActivePerGroup: number;
   rateLimit: { limit: number; perMs: number } | null;
   push: { url: string } | null;
+  /** When completed and cancelled jobs are deleted. `null` is the server's own time. */
+  keepDoneMs: number | null;
+  /** The same for failed jobs. */
+  keepFailedMs: number | null;
+  /** When finished jobs are redacted. `0` is at once, `null` never. */
+  redactAfterMs: number | null;
   /** `held` and `blocked` are `0` before server 0.3. */
   counts: {
     ready: number;
@@ -147,6 +158,7 @@ export interface Claimed {
   after: AwaitedJob[] | null;
   /** `null` if the server doesn't say. */
   onLost: OnLost | "unknown" | null;
+  traceparent: string | null;
 }
 
 const STATES: ReadonlySet<string> = new Set<JobState>([
@@ -270,6 +282,8 @@ export function readSummary(job: Fields): JobSummary {
     finishedAt: job.numberOrNull("finished_at"),
     progress: job.number("progress"),
     error: job.stringOrNull("error"),
+    traceparent: job.stringOrNull("traceparent"),
+    redacted: job.json("redacted") !== null && job.boolean("redacted"),
   };
 }
 
@@ -313,6 +327,7 @@ export function readClaimed(job: Fields): Claimed {
     signals: job.list("signals", readSignal),
     after: readAfter(job),
     onLost: readOnLost(job),
+    traceparent: job.stringOrNull("traceparent"),
   };
 }
 
@@ -327,6 +342,9 @@ export function readQueue(queue: Fields): Queue {
     maxActivePerGroup: queue.numberOrNull("max_active_per_group") ?? 0,
     rateLimit: rate === null ? null : { limit: rate.number("limit"), perMs: rate.number("per_ms") },
     push: push === null ? null : { url: push.string("url") },
+    keepDoneMs: queue.numberOrNull("keep_done_ms"),
+    keepFailedMs: queue.numberOrNull("keep_failed_ms"),
+    redactAfterMs: queue.numberOrNull("redact_after_ms"),
     counts: {
       ready: counts.number("ready"),
       active: counts.number("active"),

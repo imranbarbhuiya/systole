@@ -1,4 +1,4 @@
-import { getTransport, type Systole } from "./client.ts";
+import { getTracing, getTransport, type Systole } from "./client.ts";
 import { Completer } from "./completer.ts";
 import {
   JobCancelledError,
@@ -13,9 +13,10 @@ import {
 import { listen, type ServerEvent } from "./events.ts";
 import { byteLength, checkName, encode, whole } from "./json.ts";
 import { LeaseApi } from "./lease-api.ts";
-import { Run, describe, type JobContext, type JobInfo } from "./run.ts";
+import { Run, causedBy, describe, type JobContext, type JobInfo } from "./run.ts";
 import { validate, type JobDefinitions, type PayloadOutput, type UntypedJobs } from "./schema.ts";
 import { MAX_DELAY_MS, backoff, delay, monotonic } from "./time.ts";
+import type { AttemptOutcome, Tracing } from "./tracing.ts";
 import { Fields, type Claimed } from "./wire.ts";
 
 /** What it returns becomes the job's result. Throwing fails the attempt. */
@@ -44,6 +45,12 @@ export interface WorkerOptions<Jobs extends JobDefinitions = UntypedJobs> {
   onError?: ((error: unknown, job?: JobInfo) => void) | undefined;
 }
 
+/** How an attempt ended for the server, and the error if it failed. */
+interface Ending {
+  outcome: AttemptOutcome;
+  error?: unknown;
+}
+
 /** How many jobs one claim may ask for. */
 const MAX_CLAIM = 100;
 /** The server's limit for one result. A batch of them may be larger. */
@@ -61,6 +68,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   readonly #leaseMs: number;
   readonly #pollMs: number;
   readonly #transport: ReturnType<typeof getTransport>;
+  readonly #tracing: Tracing | undefined;
   readonly #api: LeaseApi;
   readonly #completer: Completer;
   readonly #runs = new Map<Run, Promise<void>>();
@@ -83,6 +91,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     this.#options = options;
     this.#definitions = client.definitions;
     this.#transport = getTransport(client);
+    this.#tracing = getTracing(client);
     this.#api = new LeaseApi(this.#transport, this.#leaseMs);
     this.#completer = new Completer(this.#api, Math.min(this.#leaseMs / 2, 10_000));
   }
@@ -130,6 +139,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       const then = run.holdsWhenLost ? "is held" : "runs again";
       this.#report(new WorkerStoppedError(`The handler did not stop in time. The job ${then} when its lease ends.`), run);
       run.close();
+      run.span?.end("lease_lost"); // The process may end before the handler does.
     }
   }
 
@@ -209,16 +219,31 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   }
 
   async #run(run: Run, job: Claimed): Promise<void> {
-    const { signal: handlerSignal } = run.context;
     const lease = run.leaseSignal;
     try {
       await run.ready(); // The answer to the claim may have taken longer than the lease.
     } catch {
       return lease.aborted ? this.#reportLost(run) : this.#putBack(run); // The handler never started.
     }
+    if (!this.#tracing) return void (await this.#attempt(run, job));
+    const { id, queue, name, attempt, traceparent } = job;
+    run.span = this.#tracing.attempt({ id, queue, name, attempt, traceparent, worker: this.name }, this.#transport.server);
+    let ending: Ending = { outcome: "lease_lost" };
+    try {
+      ending = await this.#attempt(run, job);
+    } finally {
+      const cancelled = ending.outcome === "lease_lost" && lease.reason instanceof JobCancelledError;
+      run.span?.end(cancelled ? "cancelled" : ending.outcome, ending.error);
+    }
+  }
+
+  /** Runs the handler and tells the server how it ended. */
+  async #attempt(run: Run, job: Claimed): Promise<Ending> {
+    const { signal: handlerSignal } = run.context;
+    const lease = run.leaseSignal;
     let outcome: { value: unknown } | { error: unknown };
     try {
-      outcome = { value: await this.#handle(run, job) };
+      outcome = { value: await (run.span ? run.span.run(() => this.#handle(run, job)) : this.#handle(run, job)) };
     } catch (error) {
       outcome = { error };
     }
@@ -240,12 +265,12 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
             run,
           );
         }
-      } else {
-        // The one thing worth hearing about a job that is gone. Other errors mostly repeat why it is.
-        if ("error" in outcome && hold) this.#report(outcome.error, run);
-        this.#reportLost(run);
+        return { outcome: run.parked ?? "sleeping" };
       }
-      return;
+      // The one thing worth hearing about a job that is gone. Other errors mostly repeat why it is.
+      if ("error" in outcome && hold) this.#report(outcome.error, run);
+      this.#reportLost(run);
+      return { outcome: "lease_lost" };
     }
 
     if ("error" in outcome) {
@@ -253,9 +278,13 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       const { retry, retryInMs, note = "" } = retryOf(error);
       // Cut off in the middle. For a job that must not silently run twice, that is as good as lost.
       if (hold || (toldToStop && retry && run.holdsWhenLost)) return this.#hold(run, error, lease);
-      if (toldToStop && causedBy(error, handlerSignal.reason)) return this.#putBack(run);
+      if (toldToStop && causedBy(error, handlerSignal.reason)) {
+        await this.#putBack(run);
+        return { outcome: "released" };
+      }
       this.#report(error, run);
-      return this.#api.fail(run.lease, run.id, { error: describe(error) + note, ...(retry ? {} : { retry }), retryInMs }, lease);
+      await this.#api.fail(run.lease, run.id, { error: describe(error) + note, ...(retry ? {} : { retry }), retryInMs }, lease);
+      return { outcome: "failed", error };
     }
 
     let result: string | undefined;
@@ -273,6 +302,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       if (!isBadRequest(error)) throw error;
       return this.#refuseResult(run, error, lease);
     }
+    return { outcome: "completed" };
   }
 
   #reportLost(run: Run): void {
@@ -281,16 +311,17 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   }
 
   /** Nobody knows whether the work is done, so a person has to decide. */
-  async #hold(run: Run, error: unknown, lease: AbortSignal): Promise<void> {
+  async #hold(run: Run, error: unknown, lease: AbortSignal): Promise<Ending> {
     this.#report(error, run);
     await run.quiet();
-    await this.#api.hold(run.lease, run.id, describe(error), lease);
+    return (await this.#api.hold(run.lease, run.id, describe(error), lease)) ? { outcome: "held" } : { outcome: "failed", error };
   }
 
   /** The work is done, so running it again would only repeat it. */
-  #refuseResult(run: Run, error: unknown, lease: AbortSignal): Promise<void> {
+  async #refuseResult(run: Run, error: unknown, lease: AbortSignal): Promise<Ending> {
     this.#report(error, run);
-    return this.#api.fail(run.lease, run.id, { error: `The result can't be saved: ${describe(error)}`, retry: false }, lease);
+    await this.#api.fail(run.lease, run.id, { error: `The result can't be saved: ${describe(error)}`, retry: false }, lease);
+    return { outcome: "failed", error };
   }
 
   async #handle(run: Run, job: Claimed): Promise<unknown> {
@@ -323,11 +354,6 @@ async function within(promise: Promise<void>, ms: number): Promise<boolean> {
   const settled = await Promise.race([promise.then(() => true), delay(ms, timer.signal).then(() => false)]);
   timer.abort();
   return settled;
-}
-
-/** Timers and streams wrap an abort reason in an error of their own, as its `cause`. */
-function causedBy(error: unknown, reason: unknown): boolean {
-  return error === reason || (error instanceof Error && error.cause === reason);
 }
 
 function retryOf(error: unknown): { retry: boolean; retryInMs?: number | undefined; note?: string } {

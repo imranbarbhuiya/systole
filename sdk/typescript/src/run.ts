@@ -11,6 +11,7 @@ import { checkName, encode, type Json, type Jsonify } from "./json.ts";
 import type { LeaseApi } from "./lease-api.ts";
 import { validate, type StandardSchema } from "./schema.ts";
 import { MAX_DELAY_MS, MAX_TIME_MS, delay, monotonic } from "./time.ts";
+import type { AttemptSpan } from "./tracing.ts";
 import type { AwaitedJob, Claimed, OnLost } from "./wire.ts";
 
 export interface JobInfo {
@@ -40,6 +41,9 @@ export interface JobContext extends JobInfo {
    * it again. `null` before server 0.3.
    */
   readonly onLost: OnLost | "unknown" | null;
+
+  /** The W3C trace context the job was added with. */
+  readonly traceparent: string | null;
 
   /** Shows how far the job is, as a whole number from 0 to 100. */
   progress(value: number): Promise<void>;
@@ -73,6 +77,10 @@ export class Run implements JobInfo {
   readonly lease: string;
   /** What the handler gets. Its functions work when taken out of the object. */
   readonly context: JobContext;
+  /** Only with `tracing`, and once the handler has started. */
+  span: AttemptSpan | undefined;
+  /** What the job is parked for. */
+  parked: "sleeping" | "waiting" | undefined;
 
   readonly #api: LeaseApi;
   readonly #leaseMs: number;
@@ -133,6 +141,7 @@ export class Run implements JobInfo {
       signal: this.#handler.signal,
       after: claimed.after,
       onLost: claimed.onLost,
+      traceparent: claimed.traceparent,
       progress: (value) => this.#progress(value),
       step: (key, fn) => this.#step(key, fn),
       sleep: (key, ms) => this.#track(this.#sleep(key, ms)),
@@ -181,7 +190,7 @@ export class Run implements JobInfo {
     if (saved !== undefined) return saved as Jsonify<T>;
     this.#running.add(key);
     try {
-      const value = await fn();
+      const value = await (this.span ? this.span.step(key, async () => fn(), (error) => this.#handler.signal.aborted && causedBy(error, this.#handler.signal.reason)) : fn());
       return (await this.#save(key, encode(value))) as Jsonify<T>;
     } catch (error) {
       this.#used.delete(key); // It saved nothing, so the handler may try it again.
@@ -291,9 +300,10 @@ export class Run implements JobInfo {
   async #park(signal: string | undefined, ms: number): Promise<never> {
     await this.#mayGoOn();
     const timeoutMs = Math.max(1, Math.ceil(ms));
-    this.#parking = this.#leased(() => this.#api.wait(this.lease, this.id, signal, timeoutMs, this.#lease.signal), true).then(() =>
-      this.#detach(new ParkSignal()),
-    );
+    this.#parking = this.#leased(() => this.#api.wait(this.lease, this.id, signal, timeoutMs, this.#lease.signal), true).then(() => {
+      this.parked = signal === undefined ? "sleeping" : "waiting";
+      this.#detach(new ParkSignal());
+    });
     try {
       await this.#parking;
     } catch (error) {
@@ -434,6 +444,11 @@ function checkKey(kind: string, key: string): void {
 
 function checkDuration(what: string, ms: number): void {
   if (!(ms >= 0 && ms <= MAX_DELAY_MS)) throw new TypeError(`${what} must be from zero to ten years in milliseconds, not ${ms}`);
+}
+
+/** Timers and streams wrap an abort reason in an error of their own, as its `cause`. */
+export function causedBy(error: unknown, reason: unknown): boolean {
+  return error === reason || (error instanceof Error && error.cause === reason);
 }
 
 /** Text for the job's `error` field. */

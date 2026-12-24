@@ -4,6 +4,7 @@ import { createHmac } from "node:crypto";
 import { test } from "node:test";
 import { EventParser } from "../src/events.ts";
 import { WebhookVerificationError, verifyWebhook } from "../src/index.ts";
+import { parseTraceparent } from "../src/traceparent.ts";
 
 test("events parse the same however the chunks fall", () => {
   const stream = ': hi\n\nevent: ready\r\ndata: {"queue":"mail"}\r\n\r\nevent: cancelled\ndata: {"id":"1",\ndata: "queue":"mail"}\n\ndata: broken\n\n';
@@ -35,9 +36,15 @@ test("webhooks need the right secret, body, id and time", async () => {
     "webhook-timestamp": String(timestamp),
     "webhook-signature": `v1,bm90IGl0 v1a,xx v1,${createHmac("sha256", key).update(`42.${timestamp}.${text}`).digest("base64")}`,
   });
-  const expected = { id: "42", queue: "mail", name: "welcome", attempt: 1, payload: { to: "ada é" } };
+  const expected = { id: "42", queue: "mail", name: "welcome", attempt: 1, payload: { to: "ada é" }, traceparent: null };
   assert.deepEqual(await verifyWebhook({ secret, headers: headers(), body }), expected);
   assert.deepEqual(await verifyWebhook({ secret: ["whsec_b2xk", secret], headers: new Headers(headers()), body: Buffer.from(body) }), expected);
+
+  const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+  for (const [sent, read] of [[traceparent, traceparent], [`${traceparent}-more`, null], ["", null]] as const) {
+    assert.equal((await verifyWebhook({ secret, headers: { ...headers(), traceparent: sent }, body })).traceparent, read);
+    assert.equal((await verifyWebhook({ secret, headers: new Headers({ ...headers(), traceparent: sent }), body })).traceparent, read);
+  }
 
   const refused = (options: Parameters<typeof verifyWebhook>[0]) => assert.rejects(verifyWebhook(options), WebhookVerificationError);
   await refused({ secret: "whsec_b2xk", headers: headers(), body });
@@ -49,6 +56,28 @@ test("webhooks need the right secret, body, id and time", async () => {
   await refused({ secret, headers: {}, body });
   await refused({ secret, headers: headers(now, "[]"), body: "[]" });
   await assert.rejects(verifyWebhook({ secret: "whsec_", headers: headers(), body }), TypeError);
+});
+
+test("a traceparent is read by the rules of the server", () => {
+  const trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+  const span = "00f067aa0ba902b7";
+  assert.deepEqual(parseTraceparent(`00-${trace}-${span}-01`), { traceId: trace, spanId: span, flags: 1 });
+  assert.deepEqual(parseTraceparent(`cc-${trace}-${span}-03-what the~future`.replace(/ /g, "_")), { traceId: trace, spanId: span, flags: 3 });
+  for (const bad of [
+    "",
+    `00-${trace}-${span}`,
+    `00-${trace}-${span}-01-x`,
+    `00-${trace}-${span}-01\n`,
+    `ff-${trace}-${span}-01`,
+    `00-${trace.toUpperCase()}-${span}-01`,
+    `00-${"0".repeat(32)}-${span}-01`,
+    `00-${trace}-${"0".repeat(16)}-01`,
+    `cc-${trace}-${span}-01x`,
+    `cc-${trace}-${span}-01-a b`,
+    `cc-${trace}-${span}-01-${"x".repeat(145)}`,
+  ]) {
+    assert.equal(parseTraceparent(bad), undefined, bad);
+  }
 });
 
 // The example that the Standard Webhooks libraries test with. Its body is no job, which only a

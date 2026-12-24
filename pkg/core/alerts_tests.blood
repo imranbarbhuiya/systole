@@ -150,6 +150,22 @@ test "a message goes out again until somebody has got it" {
     }
 }
 
+test "receivers that don't answer come after the others" {
+    provide { TestDb } {
+        migrate()?
+        for name in ["dead-1", "dead-2", "well"] { let _ = run(L0, .PutAlert { alert: NewAlert { every_ms: 1_000, ..hook(name) } })? }
+        fail_many(L0, "q", 1)?
+        for i in 0i64..3 {
+            let m = message(L0)?
+            said(L0 + i, m, if m.alert.name == "well" { .None } else { .Some("timed out") })?
+        }
+        // All three are due, "well" last.
+        fail_many(L0 + 15_000, "q", 1)?
+        let order = [message(L0 + 20_000)?.alert.name.clone() for _i in 0..3]
+        assert order == ["well", "dead-1", "dead-2"] && take_message(L0 + 20_000)? is .None
+    }
+}
+
 test "a clock that goes back holds no message up" {
     provide { TestDb } {
         migrate()?

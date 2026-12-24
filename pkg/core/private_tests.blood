@@ -194,6 +194,26 @@ test "ticks take turns with many queues, and a busy one doesn't hold up the othe
     }
 }
 
+test "a round looks at every queue at once, and rests longer with more of them" {
+    provide { TestDb } {
+        migrate()?
+        let _ = run(P0, .Enqueue { jobs: [NewJob { queue: "q$i" } for i in 0..200] })?
+        for id in 1i64..201 { let _ = run(P0, .Cancel { id })? }
+        let at = P0 + 86_400_000
+        let s = Sweep {}
+        for _ in 0..3 { assert sweep_once(at, mut s)? }
+        assert !sweep_once(at, mut s)? && sql"SELECT count(*) FROM jobs".scalar<i64>()? == 0
+        assert s.next_at == at + 1_000
+        // As if there had been 5,000 queues before these.
+        s.seen = 5_000
+        while sweep_once(at + 1_000, mut s)? {}
+        assert s.next_at == at + 6_200
+        // The clock went back by less than that, and by more.
+        assert !sweep_once(at + 1_001, mut s)? && s.next_at == at + 6_200
+        assert sweep_once(at + 999, mut s)?
+    }
+}
+
 test "jobs that finished before migration 5 are deleted and redacted in time" {
     provide { TestDb } {
         let _ = sql.migrate(migrations()[0..4])?

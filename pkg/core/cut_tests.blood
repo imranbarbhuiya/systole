@@ -116,6 +116,25 @@ priv fn private_steps() -> Vec<Step> {
     ]
 }
 
+/// Alerts, from the failure to the message that arrives. The last one is deleted.
+priv fn alert_steps() -> Vec<Step> {
+    let hook = NewAlert { name: "a", url: "http://127.0.0.1:9/", secret: .Some("whsec_YWJj") }
+    let work: Op = .Claim { queues: ["q"], limit: 2, worker: "w", lease_ms: 30_000 }
+    let lost = [Op.Fail { lease: Lease { id: i, claim_no: 1 }, error: "x", retry: if i == 2 { .Hold } else { .Never } } for i in 1i64..5]
+    [
+        Step { at: CUT, ops: [
+            .Enqueue { jobs: [NewJob { queue: "q", name: "n" } for _i in 0..4] },
+            .PutAlert { alert: hook.clone() }, .PutAlert { alert: NewAlert { name: "b", queues: ["q*"], held: false, ..hook.clone() } },
+            work.clone(), work.clone(),
+        ] },
+        Step { at: CUT + 1, ops: [lost[0].clone(), lost[1].clone()] },
+        Step { at: CUT + 2, ops: [.TakeAlert, lost[2].clone(), .TakeAlert] },
+        Step { at: CUT + 3, ops: [.AlertSent { id: 1, batch: 1, error: .Some("HTTP 500") }, .AlertSent { id: 2, batch: 1, error: .None }, lost[3].clone()] },
+        Step { at: CUT + 60_010, ops: [.TakeAlert, .TakeAlert, .AlertSent { id: 1, batch: 1, error: .None }] },
+        Step { at: CUT + 60_011, ops: [.PutAlert { alert: NewAlert { every_ms: 5_000, ..hook } }, .DeleteAlert { name: "b" }] },
+    ]
+}
+
 /// One group in a transaction, the way the server does it. Fails if it does less than it should.
 priv fn commit_step(s: Step) needs { sql.Db, Zones } fails { sql.Error } {
     let tx = sql.Db.begin(.Immediate)?
@@ -128,6 +147,7 @@ priv fn commit_step(s: Step) needs { sql.Db, Zones } fails { sql.Error } {
                 .Refused { .. } => fail .Usage,
                 .Completed { refusals } => { for r in refusals { if r is .Some(_) { fail .Usage } } },
                 .Claimed { jobs } => if jobs.is_empty() { fail .Usage },
+                .Alert { message } => if message is .None { fail .Usage },
                 _ => (),
             }
         }
@@ -140,7 +160,7 @@ priv fn commit_step(s: Step) needs { sql.Db, Zones } fails { sql.Error } {
 /// Every row, or the schema and the populated tables for an upgrade.
 priv fn digest(upgrade: bool = false) -> str needs { sql.Db } fails { sql.Error } {
     let out: str = ""
-    let tables: Vec<str> = ["jobs", "group_jobs", "group_heads", "uniques", "queues", "schedules", "steps", "signals", "attempts", "links", "waiters", "endings", "tokens", "sqlite_sequence", "schema_migrations"]
+    let tables: Vec<str> = ["jobs", "group_jobs", "group_heads", "uniques", "queues", "schedules", "steps", "signals", "attempts", "links", "waiters", "endings", "tokens", "alerts", "alert_counts", "alert_jobs", "sqlite_sequence", "schema_migrations"]
     if upgrade { tables = ["sqlite_schema", "schema_migrations", "queues", "jobs", "schedules"] }
     for table in tables {
         let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT * FROM $table ORDER BY 1, 2", [], 0)? else { fail .Usage }
@@ -350,6 +370,36 @@ test "a queue's own times survive a power cut at every disk write" {
         let plan = provide { std.sys.MemFs } { cut_plan(3, 6, false, private_steps())? }
         let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
         check_sweep(s)
+    }
+}
+
+test "alerts survive a power cut at every disk write" {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
+        let plan = provide { std.sys.MemFs } { cut_plan(1, 4, false, alert_steps())? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
+        check_sweep(s)
+    }
+}
+
+test "messages and changed alerts survive a power cut at every disk write" {
+    provide { std.sys.Clock.Fixed, Zones.Test } {
+        let plan = provide { std.sys.MemFs } { cut_plan(4, 6, false, alert_steps())? }
+        let s = provide { std.sim.SimDisk, std.sys.SimFs, CutRun(plan, Settings {}) } { std.sim.sim_fs_cut_sweep()? }
+        check_sweep(s)
+    }
+}
+
+test "the alert steps reach what they are for" {
+    provide { TestDb } {
+        migrate()?
+        let steps = alert_steps()
+        for n in 0..4 { commit_step(steps[n])? }
+        let now = list_alerts()?
+        assert now[0].waiting == 4 && now[0].error == .Some("HTTP 500") && now[1].waiting == 1 && now[1].last_sent_at is .Some(_)
+        commit_step(steps[4])?
+        assert list_alerts()?[0].waiting == 2 && list_alerts()?[0].last_sent_at is .Some(_)
+        commit_step(steps[5])?
+        assert list_alerts()?.len() == 1 && list_alerts()?[0].alert.every_ms == 5_000
     }
 }
 

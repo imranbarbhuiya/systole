@@ -301,6 +301,12 @@ pub enum Op {
     RunSchedule { name: str },
     PutToken { token: NewToken },
     DeleteToken { name: str },
+    PutAlert { alert: NewAlert },
+    DeleteAlert { name: str },
+    /// Gives the server the next message to send, if one is due.
+    TakeAlert,
+    /// Says how that went. `error` is why it failed.
+    AlertSent { id: i64, batch: i64, error: Option<str> },
 }
 
 @derive(Eq, Show)
@@ -358,6 +364,7 @@ pub enum Reply {
     Step { result: str },
     /// The token's secret, if it got a new one.
     Token { secret: Option<str> },
+    Alert { message: Option<AlertMessage> },
     Done,
 }
 

@@ -108,6 +108,17 @@ Or name the jobs: `./systole enqueue publish --after 12,13`. If one of them fail
 
 This prints the token once. To the app, all other queues and their jobs don't exist. There is also `work` for workers, `manage` to cancel, retry or pause, and `metrics`. `token list` shows what there is, and `token remove shop` ends it at once. [All the rules](docs/design.md#tokens-for-apps).
 
+## Alerts
+
+Hear of jobs that failed for good or are held, in Slack, in Discord or at your own URL (from 0.3.0, not released yet):
+
+```sh
+curl -X PUT http://127.0.0.1:7717/v1/alerts/ops -H 'content-type: application/json' \
+  -d '{"url":"http://127.0.0.1:9001/services/T000/B000/XXXX","format":"slack"}'
+```
+
+The first failure is told at once, and what follows in one message a minute, with counts and the first ten jobs. [Slack and Discord need `https`, so set up a local proxy](docs/webhooks.md#alerts-to-slack-and-discord). [How alerts work](docs/design.md#alerts-for-people).
+
 ## Private data
 
 Finished jobs stay for a day, failed ones for a week. A queue can have times of its own, and can drop what is private sooner (from 0.3.0, not released yet):

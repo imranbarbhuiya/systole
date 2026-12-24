@@ -182,6 +182,9 @@ test "what only the main token may do" {
         let push = Push { url: "http://127.0.0.1:9/", secret: "whsec_YWJj" }
         assert is_forbidden(ask(R, .PutToken { token: token([.Read]) })?)
         assert is_forbidden(ask(R, .PutToken { token: NewToken { name: "other", ..token([.Read]) } })?)
+        for op in [Op.PutAlert { alert: hook() }, .DeleteAlert { name: "ops" }, .TakeAlert, .AlertSent { id: 1, batch: 1, error: .None }] {
+            assert is_forbidden(ask(R, op.clone())?)
+        }
         assert is_forbidden(ask(R, .DeleteToken { name: "app" })?)
         assert is_forbidden(ask(R, .DeleteToken { name: "none" })?)
         assert is_forbidden(ask(R, .PatchQueue { name: "a", patch: QueuePatch { push: .Set { to: .Some(push) } } })?)

@@ -43,6 +43,8 @@ test "the writer refuses a connection with default replacement settings" {
         let path = dir.join("jobs.db")?
         let wake = std.sync.Channel.new<bool>(1)
         defer wake.release()
+        let ring = std.sync.Channel.new<bool>(1)
+        defer ring.release()
         let ch = std.sync.Channel.new<Request>(2)
         defer { ch.close_drain { move x => reject(move x) } }
         let answer = std.sync.Channel.new<systole.core.Reply>(1)
@@ -54,8 +56,8 @@ test "the writer refuses a connection with default replacement settings" {
             let door = open_door("main")?
             defer close_door(move door)
             sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
-            assert (try tick(counts,wake,123,.{},mut systole.core.Sweep.new())) is .Err(.Usage)
-            assert (try commit_group(counts,wake,ch,door,enqueue_for_test(answer),123)) is .Err(.Usage)
+            assert (try tick(counts,wake,ring,123,.{},mut systole.core.Sweep.new())) is .Err(.Usage)
+            assert (try commit_group(counts,wake,ring,ch,door,enqueue_for_test(answer),123)) is .Err(.Usage)
             assert answer.try_recv() is .Err(.Closed)
             assert systole.core.find_job(1)?.is_none()
         }

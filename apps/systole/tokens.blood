@@ -12,6 +12,8 @@ priv enum Need {
     /// Any valid token. What it may see or do there is checked further in.
     Valid,
     Main,
+    /// The main token, or any local caller of a server without one.
+    Owner,
     Access(systole.core.Right),
     /// Workers listen for ready jobs, others for what changes.
     Listen,
@@ -89,7 +91,7 @@ priv fn forbidden(message: str) -> Answer { error(403,"forbidden",message) }
 priv fn opens(who: Who, need: Need) -> bool {
     match need {
         .Public | .Valid => true,
-        .Main => who.by is .Main,
+        .Main | .Owner => who.by is .Main,
         .Access(right) => who.scope.has(right),
         .Listen => who.scope.has(.Work) || who.scope.has(.Read),
     }

@@ -155,7 +155,26 @@ priv const V4: str = """
 priv const V5: str = """
     ALTER TABLE queues ADD COLUMN keep_done_ms INTEGER;
     ALTER TABLE queues ADD COLUMN keep_failed_ms INTEGER;
-    ALTER TABLE queues ADD COLUMN redact_after_ms INTEGER
+    ALTER TABLE queues ADD COLUMN redact_after_ms INTEGER;
+    ALTER TABLE jobs ADD COLUMN traceparent TEXT;
+    CREATE TABLE alerts(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, url TEXT NOT NULL, secret TEXT,
+      format INTEGER NOT NULL, queues TEXT NOT NULL, on_failed INTEGER NOT NULL, on_held INTEGER NOT NULL,
+      every_ms INTEGER NOT NULL, created_at INTEGER NOT NULL,
+      batch INTEGER NOT NULL, pending INTEGER NOT NULL, sending INTEGER, tries INTEGER NOT NULL,
+      quiet_until INTEGER NOT NULL, send_at INTEGER, sent_at INTEGER, error TEXT
+    );
+    CREATE TABLE alert_counts(
+      alert_id INTEGER NOT NULL, batch INTEGER NOT NULL, queue TEXT NOT NULL,
+      failed INTEGER NOT NULL, held INTEGER NOT NULL,
+      PRIMARY KEY(alert_id, batch, queue)
+    ) WITHOUT ROWID;
+    CREATE TABLE alert_jobs(
+      alert_id INTEGER NOT NULL, batch INTEGER NOT NULL, seq INTEGER NOT NULL,
+      job_id INTEGER NOT NULL, claim_no INTEGER NOT NULL, queue TEXT NOT NULL, name TEXT NOT NULL,
+      state INTEGER NOT NULL,
+      PRIMARY KEY(alert_id, batch, seq)
+    ) WITHOUT ROWID
     """
 
 priv const LATEST: i64 = 5

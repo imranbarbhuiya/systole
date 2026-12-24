@@ -147,6 +147,13 @@ Migration 3 adds these tables, `on_lost`, and counters for held and blocked jobs
 
 The `queues` counters change in the same transaction as the job, so stats are always exact and never scan `jobs`. `attempts` records failed and held attempts only, by claim number, since a retried job counts its attempts from 1 again. An index or column that measurements show is wrong gets changed here first.
 
+### Alerts
+
+Migration 5 adds these. A server without alerts never writes to them, and reads the empty `alerts` once in a transaction that failed or held a job.
+
+- `alerts` has a row for each: `batch` numbers the message that is being collected, `pending` counts its jobs. `sending` is the message that is on its way, if any, with `tries` and `error`. `send_at` says when the next one is due, null if there is nothing to tell. `quiet_until` is when the interval ends.
+- `alert_counts(alert_id, batch, queue)` counts the jobs of a message for each queue, `alert_jobs(alert_id, batch, seq)` names its first ten. The core adds up what a transaction has to tell in memory and writes it once at its end. The rows go when the message has arrived.
+
 `queues_push(push_url)` finds the queues that the server delivers itself, which `push_queues` returns. Updates never touch it.
 
 `find_job` reads in one transaction on a reader's connection, so the job, its attempts, steps and signals fit together however fast they change, and the writer never waits for it.
@@ -201,6 +208,8 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `GET /` | Dashboard, embedded in the program |
 | `POST /mcp` | MCP server for agents |
 | `GET /v1/backup` | [A copy of the database](#backups). Only the main token |
+| `GET /v1/alerts`, `PUT/DELETE /v1/alerts/{name}` | [Alerts](#alerts-for-people). `PUT` takes `{"url","secret"?,"format"?: "systole", "slack" or "discord","queues"?: ["pay","mail-*"],"on"?: ["failed","held"],"every_ms"?: 60000}` and replaces all of an existing one. Only the main token |
+| `POST /v1/alerts/{name}/test` | Sends a test message now and answers when it has arrived, or with a `conflict` that says why not |
 | `GET /v1/tokens`, `PUT/DELETE /v1/tokens/{name}` | [Tokens for apps](#tokens-for-apps). `PUT` takes `{"queues":["mail","billing-*"],"access":["enqueue","read"],"renew"?: bool}` |
 
 Enqueue body:
@@ -231,6 +240,7 @@ Other limits, all checked in core:
 | `after` | 1 to 1,000 jobs that exist, repeats count once, 10,000 in one request together. At most 1,000 jobs may wait for the same one, more is a `conflict` |
 | Steps and signals | 10,000 per job together, and 16 MiB with their names; more bytes are `invalid`, more parts a `conflict` |
 | `max_active`, `max_active_per_group` | Integers from 0 to 1,000,000, zero means unlimited |
+| Alerts | 20, each with 1 to 100 queues or none for all of them. `every_ms` 1 s to 10 years |
 | `keep_done_ms`, `keep_failed_ms`, `redact_after_ms` | 0 to 10 years. 0 means at once, `null` the server's flags for the first two and never for the third |
 | `rate_limit` | `limit` 1 to 1,000,000, `per_ms` 1 ms to 30 days. Up to `limit` claims may go at once |
 
@@ -251,6 +261,7 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 | Complete, fail, wait, signal, cancel, retry, run, settle, redact | `{"state"}`, the job's state now |
 | Queues | One is the bare object. `{"queues":[{"name","paused","max_active","max_active_per_group","rate_limit","push":{"url"},"counts":{"ready","active","waiting","completed","failed","cancelled","held","blocked"},"keep_done_ms","keep_failed_ms","redact_after_ms","oldest_ready_at"}]}` |
 | Schedules | `{"schedules":[{"name","cron","every_ms","timezone","job","paused","next_at","last_at","last_job"}]}` |
+| Alerts | `{"alerts":[{"name","host","format","queues","on","every_ms","created_at","waiting","last_sent_at","error"}]}`. `waiting` counts the jobs still to be told of. `error` says why the last delivery failed, until one arrives |
 | Token | `{"token"}`, the text of a new token or `null`. This is the only time it is shown |
 | Tokens | `{"tokens":[{"name","queues","access","created_at"}]}` |
 | Everything else | `{"ok":true}` |
@@ -281,7 +292,7 @@ A queue gets a `ready` event whenever a claim that would have found nothing may 
 | `manage` | Cancel, retry, run, settle, redact and signal jobs, schedules, and the settings of a queue except `push` |
 | `metrics` | `/metrics`, which covers all queues |
 
-A token has 1 to 100 queues, each a name or the beginning of names with a `*` at its end, so a queue whose own name has a `*` can only be reached through a beginning. One with nothing but `metrics` needs no queue. There can be 1,000 tokens. Only the main token may set `push`, because that makes the server call an address, and manage tokens.
+A token has 1 to 100 queues, each a name or the beginning of names with a `*` at its end, so a queue whose own name has a `*` can only be reached through a beginning. One with nothing but `metrics` needs no queue. There can be 1,000 tokens. Only the main token may set `push` and alerts, because those make the server call an address, and manage tokens.
 
 Everything of another queue looks as if it didn't exist:
 
@@ -325,11 +336,25 @@ The server reads only push queues for delivery. It skips a claim when all jobs c
 
 With `on_lost: "hold"`, a delivery that may have reached the endpoint is held instead of retried when no usable answer comes: a timeout, a connection lost after sending began, an answer that is too large or no HTTP, or a stop of the server while it is out. The server notes just before the first byte leaves that the delivery is on its way. If none left, as with an unknown name or a refused connection, or TLS failed before the request, it is an ordinary failed attempt. Any status is an answer and follows the rules above.
 
- Once database work drains, shutdown waits at most one second for cancelled network calls, and as long for a backup that is still being checked, before checkpointing and exiting.
+ Once database work drains, shutdown waits at most one second for cancelled network calls, webhooks and alerts, and as long for a backup that is still being checked, before checkpointing and exiting.
 
 Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp`, and `webhook-signature: v1,<base64 HMAC-SHA256 of "id.timestamp.body">`. The secret is `whsec_` plus base64. The body is `{"id","queue","name","attempt","payload"}`.
 
 `http` URLs only, until Blood's TLS is audited. `https` needs `--allow-unaudited-tls`; without it, saving such a URL is `invalid`, and at startup the server names the queues that already have one and get no deliveries. [Webhooks](webhooks.md) shows how to reach `https` receivers through a local proxy instead. Redirects are not followed. Private and loopback addresses are allowed, since the operator who holds the token sets the URL; link-local ones (cloud metadata) are refused after the name is resolved, including IPv4-compatible, IPv4-mapped and well-known NAT64 representations. IPv6 literals are invalid in push URLs until the client can dial them.
+
+## Alerts for people
+
+An alert sends a message to a URL when jobs fail for good or are held. Nobody has to look at the dashboard to hear of it, and no job is needed for it.
+
+- The first failure after a quiet time goes out at once. What follows within `every_ms` is collected and goes out together when that time is over: one message for each alert and interval at most. It counts the jobs for each queue, and names the first ten with their queue and the first line of their error, up to 200 characters. It never has a payload. An ordinary failed attempt that is retried is no news, nor is a cancelled job.
+- What there is to tell is committed with the failure itself, so it survives a crash. A message that doesn't arrive goes out again after 10 s, then 20 s, up to an hour between tries, and never gives up. What fails meanwhile waits for the message after it. If the server dies while one is out, it goes out again a minute later, so a receiver can get a message twice, with the same `webhook-id`.
+- A message isn't redacted once it is out. So the error is left out, as `null`, for every queue that has a `redact_after_ms`, whatever its value, and for a job that was redacted or deleted meanwhile. Queue and job names are always there.
+- `format` is `systole`, `slack` or `discord`. `systole` needs a `secret` and is signed like [push deliveries](#push-queues). Its body is `{"alert","test","failed","held","counts":[{"queue","failed","held"}],"jobs":[{"id","queue","name","state","error"}]}`, with at most 100 queues in `counts`. The other two have no secret: whoever knows such a URL can write to the channel.
+- Text of jobs goes into chat messages only inside a code block, where nothing is a link or a mention. Backticks, which could end the block, become `'`. For Slack `&`, `<` and `>` are escaped and `verbatim` is set, and for Discord `allowed_mentions` is empty. Long messages are cut to what the service takes, at the end of a line.
+- The rules for the address are those of push URLs: no link-local ones, and `https` only with `--allow-unaudited-tls`. Slack and Discord take only `https`, so without the flag [send through a local proxy](webhooks.md#alerts-to-slack-and-discord).
+- Neither the URL nor the secret is ever returned or logged. The list shows only the host. Errors come from the same fixed list as those of push queues.
+
+Two deliveries run at once, each for at most 10 s, in tasks of their own. The writer never waits for them.
 
 ## Metrics
 
@@ -380,6 +405,7 @@ systole mcp | version
 - With a token set, everything except `/healthz` and the dashboard's own page needs `Authorization: Bearer` with the main token or [an app's](#tokens-for-apps). That page holds no data. It asks for the token and keeps it in session storage. Compare the main token in constant time.
 - Without a token, the server checks `Host` and `Origin` so a web page can't reach it through the browser.
 - No TLS: Blood's is unaudited. Put Caddy or nginx in front.
+- The database and its backups hold the URLs and secrets of push queues and alerts as plain text.
 - Payloads are data. The dashboard renders them as text, and MCP tools label them as untrusted.
 - Request-supplied keys never go in `std.Map`; use `std.SecureMap`.
 
@@ -387,13 +413,15 @@ systole mcp | version
 
 - State machine: every arrow above, and every refused arrow.
 - Model test: random ops against a simple in-memory model, schedules and clocks that go back included, with every job, counter, unique key, schedule and event compared after each group.
-- Power cut at every disk write (`std.sim.sim_fs_cut_sweep`): after reopening, the file holds every confirmed group whole, and at most the next one, compared row by row. It covers every op, ticks, retention, a checkpoint, wake-ups spread over transactions, and separate sweeps for redacting, the upgrades from migration 1 to 3 and from 3 to 5, and the first grouped enqueue, with the server's own settings. `PRAGMA integrity_check` is `ok`.
+- Power cut at every disk write (`std.sim.sim_fs_cut_sweep`): after reopening, the file holds every confirmed group whole, and at most the next one, compared row by row. It covers every op, ticks, retention, a checkpoint, wake-ups spread over transactions, and separate sweeps for redacting, for alerts, the upgrades from migration 1 to 3 and from 3 to 5, and the first grouped enqueue, with the server's own settings. `PRAGMA integrity_check` is `ok`.
 - `kill -9` of the real server under load: every `201` is still there.
 - Tokens: every op that names a job, with a job of another queue in every state, answers as for an id that never was and writes nothing. Every route is tried with a token for another queue, from the route table itself, so a route without a case fails.
 - Backups: jobs added and checkpoints run between the steps of the copy. The copy has every job confirmed before, `integrity_check` is `ok`, and the log folds in again afterwards. A power cut at every disk write meanwhile leaves the original as after any other cut, and the next start removes the rest.
 - `node apps/systole/tests/backup.mjs ./systole`: backups under load, read by the SQLite inside Node, a server started from one, clients that leave, `SIGTERM` and `kill -9` in the middle.
 - Redacting: once a job is redacted, no table has any of its content, whatever ended it. A queue that redacts at once has none after the group that ends the job.
 - `node apps/systole/tests/private.mjs ./systole`: redacting by hand and by a queue's settings, over HTTP.
+- Alerts: text from jobs can't end the code block or make a mention, in either chat format. No message has a payload, nor an error of a queue that redacts.
+- `node apps/systole/tests/alerts.mjs ./systole`: timing, signature, retries, `kill -9` with something left to tell, a receiver that never answers, and refused addresses.
 - Metrics: the model test also checks every group's counts and each queue's oldest ready job. Rolled-back groups count nothing.
 - Two workers, one job: only one current lease.
 - `node apps/systole/tests/outcomes.mjs ./systole`: held jobs, unique keys, `after` and `then` over HTTP, webhooks that are out while the server stops, and `kill -9` between the transactions of a wake-up.

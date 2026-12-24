@@ -23,7 +23,7 @@ assert.equal(table.length, declared, "this test can't read the whole route table
 const takes = {
   nothing: ["ROOT", "HEALTH"],
   "any token": ["READY", "MCP"],
-  "the main token": ["TOKENS", "PUT_TOKEN", "DELETE_TOKEN", "BACKUP"],
+  "the main token": ["TOKENS", "PUT_TOKEN", "DELETE_TOKEN", "BACKUP", "ALERTS", "PUT_ALERT", "DELETE_ALERT", "TEST_ALERT"],
   enqueue: ["ENQUEUE", "BATCH"],
   work: ["EVENTS", "CLAIM", "COMPLETE", "COMPLETE_MANY", "FAIL_JOB", "HEARTBEAT", "SAVE_STEP", "WAIT"],
   read: ["EVENTS", "JOBS", "JOB", "QUEUES", "QUEUE", "SCHEDULES"],
@@ -227,6 +227,10 @@ try {
       for (const name of ["other", "nobody"]) await forbidden("DELETE", "/v1/tokens/" + name);
     },
     BACKUP: () => forbidden("GET", "/v1/backup"),
+    ALERTS: () => forbidden("GET", "/v1/alerts"),
+    PUT_ALERT: () => forbidden("PUT", "/v1/alerts/new", { url: "http://127.0.0.1:9/", format: "slack" }),
+    DELETE_ALERT: () => forbidden("DELETE", "/v1/alerts/new"),
+    TEST_ALERT: () => forbidden("POST", "/v1/alerts/new/test"),
   };
 
   const narrow = {};

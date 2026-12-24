@@ -608,8 +608,8 @@ priv fn m_apply(mut m: Model, op: Op, now: i64) -> Reply needs { sql.Db, std.tes
             let .Some(i) = m_schedule(m, name) else { return refused(.NotFound) }
             .Enqueued { jobs: [m_fire(mut m, i, now)] }
         },
-        // `rights_tests.blood` has these.
-        .PutToken { .. } | .DeleteToken { .. } => refused(.NotFound),
+        // `rights_tests.blood` and `alerts_tests.blood` have these.
+        .PutToken { .. } | .DeleteToken { .. } | .PutAlert { .. } | .DeleteAlert { .. } | .TakeAlert | .AlertSent { .. } => refused(.NotFound),
     }
 }
 

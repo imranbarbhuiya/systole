@@ -50,6 +50,8 @@ test "a refusal leaves the other request committed and each gets its own answer"
         defer { let _ = counts.into_inner() }
         let wake = std.sync.Channel.new<bool>(1)
         defer wake.release()
+        let ring = std.sync.Channel.new<bool>(1)
+        defer ring.release()
         let ch = std.sync.Channel.new<Request>(2)
         defer { ch.close_drain { move x => reject(move x) } }
         let a = std.sync.Channel.new<systole.core.Reply>(1)
@@ -57,14 +59,14 @@ test "a refusal leaves the other request committed and each gets its own answer"
         let b = std.sync.Channel.new<systole.core.Reply>(1)
         defer b.release()
         add_pending(ch, pending(2, b))
-        assert commit_group(counts, wake, ch, door, enqueue_for_test(a), 123)?.is_none()
+        assert commit_group(counts, wake, ring, ch, door, enqueue_for_test(a), 123)?.is_none()
         assert a.try_recv() is .Ok(.Enqueued)
         assert systole.core.find_job(1)?.is_some()
         assert wake.try_recv() is .Ok(false)
         assert b.try_recv() is .Ok(.Refused(.NotFound))
         assert counted(counts) == (1, 1)
         // A group of refusals writes nothing, so it is no commit to time.
-        assert commit_group(counts, wake, ch, door, pending(3, b), 124)?.is_none()
+        assert commit_group(counts, wake, ring, ch, door, pending(3, b), 124)?.is_none()
         assert counted(counts) == (1, 1)
     }
 }
@@ -79,16 +81,18 @@ test "wake-ups that one commit leaves over make the next one due at once" {
         defer { let _ = counts.into_inner() }
         let wake = std.sync.Channel.new<bool>(1)
         defer wake.release()
+        let ring = std.sync.Channel.new<bool>(1)
+        defer ring.release()
         let ch = std.sync.Channel.new<Request>(1)
         defer { ch.close_drain { move x => reject(move x) } }
         let a = std.sync.Channel.new<systole.core.Reply>(1)
         defer a.release()
         let after = systole.core.After { jobs: [1], when: .Finished }
         let jobs = [systole.core.NewJob { queue: "w", after: .Some(after.clone()) } for _i in 0..1_000]
-        let _ = commit_group(counts, wake, ch, door, enqueue_for_test(a), 123)?
-        let _ = commit_group(counts, wake, ch, door, Request { by: .Main, op: .Enqueue(move jobs), answer: .Waiter(a.sink()) }, 123)?
-        assert commit_group(counts, wake, ch, door, pending(1, a), 123)? == .Some(123)
-        assert tick(counts, wake, 124, .{}, mut systole.core.Sweep.new())? > 124
+        let _ = commit_group(counts, wake, ring, ch, door, enqueue_for_test(a), 123)?
+        let _ = commit_group(counts, wake, ring, ch, door, Request { by: .Main, op: .Enqueue(move jobs), answer: .Waiter(a.sink()) }, 123)?
+        assert commit_group(counts, wake, ring, ch, door, pending(1, a), 123)? == .Some(123)
+        assert tick(counts, wake, ring, 124, .{}, mut systole.core.Sweep.new())? > 124
     }
 }
 
@@ -102,6 +106,8 @@ test "a failed commit withholds every reply and closes admission" {
         defer { let _ = counts.into_inner() }
         let wake = std.sync.Channel.new<bool>(1)
         defer wake.release()
+        let ring = std.sync.Channel.new<bool>(1)
+        defer ring.release()
         let ch = std.sync.Channel.new<Request>(1)
         defer { ch.close_drain { move x => reject(move x) } }
         let a = std.sync.Channel.new<systole.core.Reply>(1)
@@ -111,7 +117,7 @@ test "a failed commit withholds every reply and closes admission" {
         add_pending(ch, pending(2, b))
         assert (try submit(ch, .Main, .Cancel(3))) is .Err(.Overloaded)
         provide { FailCommit } {
-            assert (try commit_group(counts, wake, ch, door, enqueue_for_test(a), 123)) is .Err(.Transaction)
+            assert (try commit_group(counts, wake, ring, ch, door, enqueue_for_test(a), 123)) is .Err(.Transaction)
         }
         assert systole.core.find_job(1)?.is_none()
         assert counted(counts) == (0, 0)

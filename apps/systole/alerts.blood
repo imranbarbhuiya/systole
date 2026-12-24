@@ -1,0 +1,292 @@
+namespace systole.app
+
+// Sends the messages of alerts. Core keeps what there is to tell in the file. The scheduler here
+// takes a message when it is due and two couriers bring it out, so neither the writer nor a second
+// receiver waits for a slow one. An alert's URL can be a secret by itself, so nothing here shows
+// more of it than the host.
+
+priv const ALERTERS: u64 = 2
+priv const ALERT_MS: u64 = 10_000
+/// Tests that may wait for a courier.
+priv const ALERT_TESTS: u64 = 4
+/// How often to look when nothing is due.
+priv const ALERT_LOOK_MS: i64 = 15_000
+/// Chat services cut or refuse longer messages: Slack at 3,000 characters, Discord at 2,000.
+priv const SLACK_BYTES: u64 = 2_800
+priv const DISCORD_BYTES: u64 = 1_800
+priv const CHAT_NAME_CHARS: i64 = 80
+
+/// Somebody who asked for a test message, and still waits for the answer.
+priv struct AlertTest { name: str, job: http.OffloadJob<http.Outcome> }
+
+/// Who hears how a delivery went.
+priv enum Teller {
+    Writer { alert_id: i64, batch: i64 },
+    Http(http.OffloadJob<http.Outcome>),
+}
+
+priv struct Errand { message: systole.core.AlertMessage, trial: bool, teller: Teller }
+
+/// The channels between the parts of the server and the one that sends alerts.
+priv struct Bell {
+    /// Something may be due, or a courier is free.
+    ring: std.sync.Channel<bool>,
+    tests: std.sync.Channel<AlertTest>,
+    /// Set once nothing here reads the database any more.
+    quiet: std.sync.WaitFlag,
+}
+
+priv fn new_bell() -> Bell { Bell { ring: std.sync.Channel.new<bool>(1), tests: std.sync.Channel.new<AlertTest>(ALERT_TESTS), quiet: std.sync.WaitFlag.new() } }
+
+priv fn close_bell(move b: Bell) {
+    let Bell { ring, tests, quiet } = move b
+    quiet.close()
+    ring.release()
+    tests.close_drain { move t => refuse_test(move t,overloaded()) }
+}
+
+priv fn refuse_test(move t: AlertTest, move why: Answer) {
+    let AlertTest { job, .. } = move t
+    let _ = job.complete(.Reply(response(move why)))
+}
+
+priv fn ask_test(bell: Bell, handle: Control, move name: str, move job: http.OffloadJob<http.Outcome>) {
+    match bell.tests.try_send(AlertTest { name, job }) {
+        .Ok(_) => { let _ = bell.ring.try_send(true) },
+        .Err(e) => {
+            refuse_test(match move e { .Full(t) => move t, .Closed(t) => move t },overloaded())
+            wake_server(handle)
+        },
+    }
+}
+
+/// Text of a job as it may stand between the code marks of a chat message. There nothing is a
+/// link or a mention, and only a backtick could end it.
+priv fn plain(text: str, chars: i64) -> str {
+    let out = ""
+    let n: i64 = 0
+    for c in text.chars() {
+        if n == chars { out.push("…"); break }
+        n += 1
+        // Marks that turn the direction of the text around could hide what it says.
+        if (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { continue }
+        if c < 32 || (c >= 127 && c <= 159) || c == 0x2028 || c == 0x2029 { out.push(" ") }
+        else if c == 96 { out.push("'") }
+        else { std.text.push_char(mut out,c) }
+    }
+    out
+}
+
+/// Slack reads these three as the start of a mention or a link, even in code.
+priv fn slack_text(s: str) -> str { s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;") }
+
+priv fn how_many(failed: i64, held: i64) -> str {
+    let parts: Vec<str> = []
+    if failed > 0 { parts.push("$failed failed") }
+    if held > 0 { parts.push("$held held") }
+    std.text.join(parts,", ")
+}
+
+/// As many whole lines as fit, then how many jobs aren't named.
+priv fn chat_lines(m: systole.core.AlertMessage, slack: bool, room: u64) -> str {
+    let lines: Vec<str> = ["Alert ${plain(m.alert.name,CHAT_NAME_CHARS)}"]
+    for c in m.counts { lines.push("${plain(c.queue,CHAT_NAME_CHARS)}: ${how_many(c.failed,c.held)}") }
+    // The jobs say more than a long list of queues.
+    let _ = lines.truncate(11)
+    if m.counts.len() > 10 { lines.push("and more queues") }
+    if !m.jobs.is_empty() { lines.push("") }
+    let first = lines.len()
+    for j in m.jobs {
+        let name = if j.name.is_empty() { "" } else { " ${plain(j.name,CHAT_NAME_CHARS)}" }
+        let held = if j.state is .Held { " (held)" } else { "" }
+        let error = if j.error is .Some(e) { ": ${plain(e,CHAT_NAME_CHARS * 3)}" } else { "" }
+        lines.push("Job ${j.id} ${plain(j.queue,CHAT_NAME_CHARS)}$name$held$error")
+    }
+    let out = ""
+    let named: i64 = 0
+    for i in 0..lines.len() {
+        let line = if slack { slack_text(lines[i]) } else { lines[i].clone() }
+        if out.len() + line.len() + 1 > room { break }
+        out.push(line)
+        out.push("\n")
+        if i >= first { named += 1 }
+    }
+    let rest = m.failed.saturating_add(m.held).saturating_sub(named)
+    if rest > 0 && !m.jobs.is_empty() { out.push("and $rest more\n") }
+    out
+}
+
+priv fn systole_body(m: systole.core.AlertMessage, trial: bool) -> str {
+    let out = "{\"alert\":${json(m.alert.name)},\"test\":$trial,\"failed\":${m.failed},\"held\":${m.held},\"counts\":["
+    for i in 0..m.counts.len() {
+        separator(mut out,i)
+        let c = m.counts[i]
+        out.push("{\"queue\":${json(c.queue)},\"failed\":${c.failed},\"held\":${c.held}}")
+    }
+    out.push("],\"jobs\":[")
+    for i in 0..m.jobs.len() {
+        separator(mut out,i)
+        let j = m.jobs[i]
+        out.push("{\"id\":\"${j.id}\",\"queue\":${json(j.queue)},\"name\":${json(j.name)},\"state\":\"${state_name(j.state)}\",\"error\":${json(j.error)}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn alert_body(m: systole.core.AlertMessage, trial: bool) -> str {
+    let title = if trial { "Systole: this is a test, nothing failed" } else { "Systole: jobs ${how_many(m.failed,m.held)}" }
+    match m.alert.format {
+        .Systole => systole_body(m,trial),
+        .Slack => {
+            let text = "*$title*\n```\n${chat_lines(m,true,SLACK_BYTES)}```"
+            // `verbatim` keeps Slack from looking for links and names by itself.
+            "{\"text\":${json(title)},\"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"verbatim\":true,\"text\":${json(text)}}}]}"
+        },
+        .Discord => {
+            let text = "**$title**\n```\n${chat_lines(m,false,DISCORD_BYTES)}```"
+            "{\"content\":${json(text)},\"allowed_mentions\":{\"parse\":[]}}"
+        },
+    }
+}
+
+priv fn alert_request(m: systole.core.AlertMessage, trial: bool, now: i64) -> http.ClientRequest
+    fails { http.InvalidHeader, std.json.Bad }
+{
+    let body = alert_body(m,trial)
+    let req = http.ClientRequest.post(m.alert.url)
+        .with_json_body(body)
+        .with_timeout(.{ connect_ms: ALERT_MS, headers_ms: ALERT_MS, total_ms: ALERT_MS, idle_ms: ALERT_MS })
+        .with_max_response_bytes(systole.core.MAX_TEXT_BYTES)
+    let .Some(secret) = m.alert.secret else { return move req }
+    let timestamp = now / 1000
+    let sig = signature(secret,m.id,timestamp,body)?
+    (move req).with_header("webhook-id",m.id)?.with_header("webhook-timestamp","$timestamp")?.with_header("webhook-signature",sig)?
+}
+
+/// Sends one message, or says in words that are safe to show why it didn't arrive.
+priv fn send_alert(m: systole.core.AlertMessage, trial: bool, tls: bool) -> (Delivered, Option<str>)
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    if (try check_address("alert url",m.alert.url,tls)).is_err() {
+        return (.Other,.Some("an https url needs --allow-unaudited-tls"))
+    }
+    let req = alert_request(m,trial,now_ms()) ?? return (.Other,.Some("the request could not be built"))
+    match (try send_hook(req)) {
+        .Ok(res) => if res.is_ok() { (.Ok,.None) } else { (.HttpError,.Some(http_failure(res.status))) },
+        .Err(e) => {
+            let f = why_failed(e)
+            (f.result,.Some(f.why.clone()))
+        },
+    }
+}
+
+/// Without this the message would go out again in a minute, so a full queue of writes is waited out.
+priv fn report(ch: std.sync.Channel<Request>, handle: Control, alert_id: i64, batch: i64, error: Option<str>) needs { std.sys.Clock } {
+    for _ in 0..100 {
+        match (try submit(ch,.Main,.AlertSent { id: alert_id, batch, error: error.clone() })) {
+            .Err(.Overloaded) => std.sys.Clock.sleep(std.time.millis(50)),
+            _ => return,
+        }
+        if stopping(handle) { return }
+    }
+}
+
+priv fn alerter(errands: std.sync.Channel<Errand>, busy: std.sync.Atomic<u64>, bell: Bell, stats: std.sync.Mutex<Stats>, handle: Control, ch: std.sync.Channel<Request>, tls: bool)
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+{
+    while true {
+        let item = errands.recv() ?? break
+        let Errand { message, trial, teller } = move item
+        let (result,failed) = send_alert(message,trial,tls)
+        let stopped = stopping(handle) || std.tasks.scope_cancelled()
+        match move teller {
+            .Http(job) => {
+                let a = if failed is .Some(why) { error(409,"conflict","The alert was not delivered: $why") } else { Answer {} }
+                let _ = job.complete(.Reply(response(move a)))
+                wake_server(handle)
+            },
+            // One that the server broke off by stopping is still due after the next start.
+            .Writer { alert_id, batch } => if failed.is_none() || !stopped {
+                if failed is .Some(why) { std.sys.Stdio.eprintln("Alert ${json(message.alert.name)} was not delivered and will be sent again: $why") }
+                report(ch,handle,alert_id,batch,failed)
+                alerted(stats,result)
+            },
+        }
+        let _ = busy.fetch_sub(1,.AcqRel)
+        let _ = bell.ring.try_send(true)
+    }
+}
+
+/// What a test sends. It has no job in it, because none failed.
+priv fn test_message(alert: systole.core.NewAlert, now: i64) -> systole.core.AlertMessage {
+    systole.core.AlertMessage { alert: alert.clone(), id: "alert_test_$now", alert_id: 0, batch: 0, failed: 0, held: 0, counts: [], jobs: [] }
+}
+
+/// The next thing to send, if there is any. Tests go first, since somebody waits for them.
+priv fn next_errand(bell: Bell, ch: std.sync.Channel<Request>, handle: Control) -> Option<Errand> needs { sql.Db, std.sys.Clock } {
+    while bell.tests.try_recv() is .Ok(t) {
+        let AlertTest { name, job } = move t
+        match (try systole.core.find_alert(name)) {
+            .Ok(.Some(alert)) => return .Some(Errand { message: test_message(alert,now_ms()), trial: true, teller: .Http(move job) }),
+            .Ok(.None) => { let _ = job.complete(.Reply(response(missing()))) },
+            .Err(_) => { let _ = job.complete(.Reply(response(overloaded()))) },
+        }
+        wake_server(handle)
+    }
+    let due = systole.core.next_alert(now_ms()) ?? return .None
+    if due != .Some(0) { return .None }
+    let reply = submit(ch,.Main,.TakeAlert) ?? return .None
+    let .Alert(.Some(message)) = move reply else { return .None }
+    let teller: Teller = .Writer { alert_id: message.alert_id, batch: message.batch }
+    .Some(Errand { message, trial: false, teller })
+}
+
+priv fn schedule_alerts(errands: std.sync.Channel<Errand>, busy: std.sync.Atomic<u64>, bell: Bell, handle: Control, ch: std.sync.Channel<Request>)
+    needs { sql.Db, std.sys.Clock }
+{
+    while !stopping(handle) && !ch.is_closed() {
+        while busy.load(.Acquire) < ALERTERS && !stopping(handle) {
+            let next = next_errand(bell,ch,handle) ?? break
+            let _ = busy.fetch_add(1,.AcqRel)
+            if errands.try_send(move next) is .Err(e) {
+                // It has room for every courier.
+                let lost = match move e { .Full(x) => move x, .Closed(x) => move x }
+                drop_errand(move lost)
+                return
+            }
+        }
+        let next: Option<i64> = systole.core.next_alert(now_ms()) ?? .None
+        // At least a little, in case the writer is too busy to hand out what is due.
+        let ms = if busy.load(.Acquire) == ALERTERS { ALERT_LOOK_MS } else { std.num.clamp(next ?? ALERT_LOOK_MS,50,ALERT_LOOK_MS) }
+        if bell.ring.recv_timeout(ms.to_u64() * 1_000_000) is .Err(.Closed) { return }
+    }
+}
+
+priv fn drop_errand(move e: Errand) {
+    let Errand { teller, .. } = move e
+    match move teller {
+        .Http(job) => { let _ = job.complete(.Reply(response(overloaded()))) },
+        .Writer { .. } => (),
+    }
+}
+
+priv fn alert_loop(bell: Bell, stats: std.sync.Mutex<Stats>, handle: Control, ch: std.sync.Channel<Request>, tls: bool)
+    needs { sql.Db, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Stdio }
+{
+    let errands = std.sync.Channel.new<Errand>(ALERTERS)
+    defer { errands.close_drain { move e => drop_errand(move e) } }
+    let busy = std.sync.Atomic.new<u64>(0)
+    scope {
+        let couriers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        for _ in 0..ALERTERS {
+            let task = fork { alerter(errands,busy,bell,stats,handle,ch,tls) }
+            couriers.push_linear(move task)
+        }
+        schedule_alerts(errands,busy,bell,handle,ch)
+        errands.close()
+        std.tasks.scope_token().cancel()
+        // From here on nobody in this part reads the database.
+        bell.quiet.notify_all()
+        for task in move couriers { task.join_ok() }
+    }
+}

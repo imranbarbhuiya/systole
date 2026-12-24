@@ -1,0 +1,75 @@
+namespace systole.app
+
+// What jobs can write into a chat.
+
+const NASTY: str = "a`b```<!channel> @everyone <https://x.test|y> & \u{202e}z\u{2028}"
+
+priv fn said(format: systole.core.AlertFormat, text: str) -> systole.core.AlertMessage {
+    let secret: Option<str> = if format is .Systole { .Some("whsec_YWJj") } else { .None }
+    let alert = systole.core.NewAlert { name: text.clone(), url: "http://a.test/hidden", secret, format }
+    systole.core.AlertMessage {
+        alert, id: "alert_1_2", alert_id: 1, batch: 2, failed: 12, held: 1,
+        counts: [systole.core.AlertCount { queue: text.clone(), failed: 12, held: 1 } for _i in 0..11],
+        jobs: [systole.core.AlertJob { id: i, queue: text.clone(), name: text.clone(), state: if i == 1 { .Held } else { .Failed }, error: .Some(text.clone()) } for i in 1i64..11],
+    }
+}
+
+/// What a JSON path of keys and first elements leads to.
+priv fn at(body: str, path: [str]) -> str fails { std.json.Bad } { std.json.Cursor.new(raw_at(body,path)?).as_str()? }
+
+priv fn raw_at(body: str, path: [str]) -> str fails { std.json.Bad } {
+    let out = body.clone()
+    for i in 0..path.len() {
+        let c = std.json.Cursor.new(out)
+        let next = if path[i] == "0" { raw(c.next_elem()? ?? fail bad("an element"))? } else { raw(c.field(path[i])?)? }
+        out = next
+    }
+    out
+}
+
+test "text from jobs can't leave the code block of a chat message" {
+    let slack = alert_body(said(.Slack,NASTY),false)
+    let text = at(slack,["blocks","0","text","text"])?
+    assert at(slack,["text"])? == "Systole: jobs 12 failed, 1 held"
+    assert raw_at(slack,["blocks","0","text","verbatim"])? == "true"
+    // Every < that Slack would read is escaped, and only the two marks of ours are left.
+    assert !text.contains("<") && !text.contains(">") && text.contains("&lt;!channel&gt;") && text.contains(" &amp; ")
+    assert text.starts_with("*Systole: jobs 12 failed, 1 held*\n```\n") && text.ends_with("\n```")
+    assert text.split("`").len() == 7
+    assert !text.contains("\u{202e}") && !text.contains("\u{2028}")
+
+    let discord = alert_body(said(.Discord,NASTY),false)
+    let content = at(discord,["content"])?
+    assert content.split("`").len() == 7 && content.ends_with("\n```") && content.contains("@everyone")
+    assert discord.ends_with(",\"allowed_mentions\":{\"parse\":[]}}")
+}
+
+test "chat messages stay short enough, whatever jobs are called" {
+    for text in ["&".repeat(500), "\u{1f525}".repeat(500), "x"] {
+        let slack = at(alert_body(said(.Slack,text),false),["blocks","0","text","text"])?
+        let discord = at(alert_body(said(.Discord,text),false),["content"])?
+        assert slack.len() <= 3_000 && discord.len() <= 2_000
+        assert slack.contains(" more\n```") && discord.contains(" more\n```")
+    }
+    let short = at(alert_body(said(.Discord,"x"),false),["content"])?
+    assert short.contains("Alert x\nx: 12 failed, 1 held\n") && short.contains("\nand more queues\n\nJob 1 x x (held): x\nJob 2 x x: x\n")
+    assert short.ends_with("Job 10 x x: x\nand 3 more\n```")
+}
+
+test "a message in the systole format is signed and has it all" {
+    let m = said(.Systole,NASTY)
+    let body = alert_body(m,false)
+    let c = std.json.Cursor.new(body)
+    assert c.field("failed")?.as_i64()? == 12 && c.field("held")?.as_i64()? == 1 && !c.field("test")?.as_bool()?
+    assert at(body,["jobs","0","error"])? == NASTY && at(body,["jobs","0","id"])? == "1" && at(body,["jobs","0","state"])? == "held"
+    assert at(body,["counts","0","queue"])? == NASTY
+    let req = alert_request(m,false,1_700_000_000_123) ?? fail bad("a request")
+    assert req.headers.get("webhook-id") == .Some("alert_1_2") && req.headers.get("webhook-timestamp") == .Some("1700000000")
+    assert req.headers.get("webhook-signature") == .Some(signature("whsec_YWJj","alert_1_2",1_700_000_000,body)?)
+}
+
+test "a list of alerts shows neither URL nor secret" {
+    let alert = systole.core.NewAlert { name: "ops", url: "http://hooks.test:81/T0/hidden?x=hidden", secret: .Some("whsec_hidden"), queues: ["a"], held: false }
+    let out = alerts_json([systole.core.Alert { alert, created_at: 1, waiting: 2, last_sent_at: .None, error: .Some("HTTP 404") }])
+    assert out == r#"{"alerts":[{"name":"ops","host":"hooks.test","format":"systole","queues":["a"],"on":["failed"],"every_ms":60000,"created_at":1,"waiting":2,"last_sent_at":null,"error":"HTTP 404"}]}"#
+}

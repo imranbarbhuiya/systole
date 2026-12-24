@@ -15,7 +15,7 @@ docker exec systole /systole backup /data/copy.db --force
 docker cp systole:/data/copy.db .
 ```
 
-**A backup holds everything:** payloads, results and webhook secrets, as plain text. Encrypt it before it leaves your machines.
+**A backup holds everything:** payloads, results, webhook secrets and the URLs of alerts, as plain text. Encrypt it before it leaves your machines.
 
 ### What stays after deleting
 

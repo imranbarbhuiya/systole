@@ -99,6 +99,7 @@ priv fn moved(mut g: Group, h: Stored, to: i64, rank: i64 = -1) needs { sql.Db }
     if to == FAILED { g.work[lane].failed += 1 }
     if to == CANCELLED { g.work[lane].cancelled += 1 } else if h.state == ACTIVE && to != HELD { ran(mut g, lane, h.started_at) }
     note(mut g, h.id, h.queue, state_of(to)?)
+    if to == FAILED || to == HELD { watch(mut g, h, to)? }
 }
 
 priv fn ran(mut g: Group, lane: u64, started_at: Option<i64>) {

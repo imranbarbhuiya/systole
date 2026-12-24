@@ -277,6 +277,37 @@ priv fn token_wanted(c: std.json.Cursor, name: str) -> systole.core.NewToken fai
     systole.core.NewToken { name: name.clone(), rights, secret: "", hash: "", renew }
 }
 
+priv fn new_alert(c: std.json.Cursor, name: str, tls: bool) -> systole.core.NewAlert fails { std.json.Bad } {
+    fields(c, ["url","secret","format","queues","on","every_ms"])?
+    let a = systole.core.NewAlert { name: name.clone(), url: c.field("url")?.as_str()? }
+    check_address("alert url", a.url, tls)?
+    if c.get_field("format")? is .Some(f) {
+        a.format = match f.as_str()? { "systole" => .Systole, "slack" => .Slack, "discord" => .Discord, _ => fail bad("format systole, slack or discord") }
+    }
+    if c.get_field("secret")? is .Some(s) {
+        let secret = s.as_str()?
+        let _ = secret_key(secret) ?? fail bad("an alert secret of whsec_ and base64")
+        a.secret = .Some(secret)
+    }
+    if c.get_field("queues")? is .Some(queues) && !(queues.kind()? is .Null) {
+        while queues.next_elem()? is .Some(v) {
+            if a.queues.len() >= 100 { fail bad("at most 100 queues") }
+            a.queues.push(named(v.as_str()?)?)
+        }
+        // It would mean every queue, which nobody expects.
+        if a.queues.is_empty() { fail bad("at least one queue, or no queues at all for every queue") }
+    }
+    if c.get_field("on")? is .Some(list) {
+        a.failed = false
+        a.held = false
+        while list.next_elem()? is .Some(v) {
+            match v.as_str()? { "failed" => a.failed = true, "held" => a.held = true, _ => fail bad("on of failed or held") }
+        }
+    }
+    a.every_ms = number(c, "every_ms", a.every_ms)?
+    a
+}
+
 priv fn operation(route: u32, arg: str, name: str, c: std.json.Cursor, tls: bool) -> systole.core.Op fails { std.json.Bad } {
     if route == ENQUEUE { return .Enqueue([new_job(c)?]) }
     if route == BATCH || route == COMPLETE_MANY { return batch(c, route == COMPLETE_MANY)? }
@@ -287,6 +318,11 @@ priv fn operation(route: u32, arg: str, name: str, c: std.json.Cursor, tls: bool
         fields(c, [])?
         if route == DELETE_SCHEDULE { return .DeleteSchedule(named(arg.clone())?) }
         return .RunSchedule(named(arg.clone())?)
+    }
+    if route == PUT_ALERT { return .PutAlert(new_alert(c,named(arg.clone())?,tls)?) }
+    if route == DELETE_ALERT {
+        fields(c, [])?
+        return .DeleteAlert(named(arg.clone())?)
     }
     if route == DELETE_TOKEN {
         fields(c, [])?

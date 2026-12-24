@@ -124,10 +124,31 @@ priv fn check_new_name(what: str, name: str) fails { Refusal } {
 priv fn later(now: i64, delay_ms: i64) -> i64 { std.num.min(now + delay_ms, MAX_TIME_MS) }
 
 priv fn check_push(p: Push) fails { Refusal } {
-    if !p.url.starts_with("http://") && !p.url.starts_with("https://") { fail invalid("push url must start with http:// or https://") }
-    if p.url.len() > MAX_URL_BYTES || has_control(p.url) { fail invalid("push url must be at most 2048 bytes without control characters") }
-    if !p.secret.starts_with("whsec_") { fail invalid("push secret must start with whsec_") }
-    check_name("push secret", p.secret)?
+    check_url("push url", p.url)?
+    check_secret("push secret", p.secret)?
+}
+
+priv fn check_url(what: str, url: str) fails { Refusal } {
+    if !url.starts_with("http://") && !url.starts_with("https://") { fail invalid("$what must start with http:// or https://") }
+    if url.len() > MAX_URL_BYTES || has_control(url) { fail invalid("$what must be at most 2048 bytes without control characters") }
+}
+
+priv fn check_secret(what: str, secret: str) fails { Refusal } {
+    if !secret.starts_with("whsec_") { fail invalid("$what must start with whsec_") }
+    check_name(what, secret)?
+}
+
+/// A queue's name, or the beginning of names with a `*` at its end.
+priv fn check_pattern(who: str, q: str) fails { Refusal } {
+    check_name("queue", q)?
+    if q[0..q.len() - 1].contains("*") { fail invalid("$who can name queues with a * only at the end") }
+}
+
+priv fn matches_any(patterns: Vec<str>, queue: str) -> bool {
+    for p in patterns {
+        if p == queue || (p.ends_with("*") && queue.starts_with(p[0..p.len() - 1])) { return true }
+    }
+    false
 }
 
 /// The last millisecond whose nanoseconds fit in an `i64`.

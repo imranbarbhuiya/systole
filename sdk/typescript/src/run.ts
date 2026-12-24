@@ -16,6 +16,7 @@ import type { Claimed } from "./wire.ts";
 export interface JobInfo {
   readonly id: string;
   readonly queue: string;
+  readonly group: string | null;
   readonly name: string;
   /** 1 on the first try. Waking from a sleep or a wait does not count. */
   readonly attempt: number;
@@ -56,6 +57,7 @@ const MAX_KEY = 190;
 export class Run implements JobInfo {
   readonly id: string;
   readonly queue: string;
+  readonly group: string | null;
   readonly name: string;
   readonly attempt: number;
   readonly maxAttempts: number;
@@ -88,6 +90,7 @@ export class Run implements JobInfo {
   constructor(api: LeaseApi, claimed: Claimed, leaseMs: number, askedAt: number) {
     this.id = claimed.id;
     this.queue = claimed.queue;
+    this.group = claimed.group;
     this.name = claimed.name;
     this.attempt = claimed.attempt;
     this.maxAttempts = claimed.maxAttempts;
@@ -102,6 +105,7 @@ export class Run implements JobInfo {
     this.context = {
       id: this.id,
       queue: this.queue,
+      group: this.group,
       name: this.name,
       attempt: this.attempt,
       maxAttempts: this.maxAttempts,

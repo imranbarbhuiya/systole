@@ -45,6 +45,7 @@ pub struct Unique {
 @derive(Eq, Show)
 pub struct NewJob {
     pub queue: str,
+    pub group: Option<str> = .None,
     pub name: str = "",
     /// JSON text, already checked by the caller.
     pub payload: str = "null",
@@ -66,6 +67,7 @@ pub struct Lease {
 pub struct Job {
     pub id: i64,
     pub queue: str,
+    pub group: Option<str> = .None,
     pub name: str,
     pub state: State,
     pub priority: i64,
@@ -92,6 +94,7 @@ pub struct Job {
 pub struct Claimed {
     pub lease: Lease,
     pub queue: str,
+    pub group: Option<str> = .None,
     pub name: str,
     pub payload: str,
     pub attempt: i64,
@@ -163,6 +166,7 @@ pub struct Queue {
     pub paused: bool,
     /// `0` is no cap.
     pub max_active: i64,
+    pub max_active_per_group: i64 = 0,
     pub rate: Option<RateLimit>,
     pub push: Option<Push>,
     pub counts: Counts,
@@ -179,6 +183,7 @@ pub enum Change<T> {
 pub struct QueuePatch {
     pub paused: Change<bool> = .Keep,
     pub max_active: Change<i64> = .Keep,
+    pub max_active_per_group: Change<i64> = .Keep,
     pub rate: Change<Option<RateLimit>> = .Keep,
     pub push: Change<Option<Push>> = .Keep,
 }

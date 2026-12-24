@@ -36,6 +36,8 @@ export interface SystoleOptions<Jobs extends JobDefinitions = UntypedJobs> {
 /** What each run of a schedule enqueues. */
 export interface JobSettings {
   queue: string;
+  /** Shares the queue's per-group concurrency limit with jobs of this group. */
+  group?: string | undefined;
   /** -100 to 100, higher first. Default 0. */
   priority?: number | undefined;
   /** Default 5. */
@@ -71,6 +73,8 @@ export type NewSchedule<Jobs extends JobDefinitions = UntypedJobs> = {
 } & ({ cron: string; everyMs?: undefined } | { everyMs: number; cron?: undefined });
 
 export interface JobFilter {
+  /** Requires a queue. */
+  group?: string | undefined;
   queue?: string | undefined;
   /** `ready` includes `scheduled`. */
   state?: JobState | undefined;
@@ -86,6 +90,8 @@ export interface QueueSettings {
   paused?: boolean | undefined;
   /** `0` is no cap. */
   maxActive?: number | undefined;
+  /** Applied separately to each group in this queue. Zero removes the cap. */
+  maxActivePerGroup?: number | undefined;
   rateLimit?: { limit: number; perMs: number } | null | undefined;
   push?: { url: string; secret: string } | null | undefined;
 }
@@ -166,7 +172,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
     /** Newest first. */
     list: async (filter: JobFilter = {}): Promise<JobSummary[]> => {
       const query = new URLSearchParams();
-      for (const key of ["queue", "state", "name", "before", "limit"] as const) {
+      for (const key of ["queue", "group", "state", "name", "before", "limit"] as const) {
         const value = filter[key];
         if (value !== undefined) query.set(key, String(value));
       }
@@ -192,6 +198,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
       const body = encode({
         paused: settings.paused,
         max_active: settings.maxActive,
+        max_active_per_group: settings.maxActivePerGroup,
         rate_limit: rateLimit ? { limit: rateLimit.limit, per_ms: rateLimit.perMs } : rateLimit,
         push: settings.push,
       });
@@ -242,6 +249,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
     const { runAt, backoff } = job;
     return {
       queue: checkName("queue", job.queue),
+      group: job.group,
       name: job.name,
       payload: job.payload,
       priority: job.priority,

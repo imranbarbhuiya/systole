@@ -1,0 +1,89 @@
+namespace systole.core
+
+priv fn customer(group: str, priority: i64 = 0) -> NewJob {
+    NewJob { queue: "q", group: .Some(group.clone()), priority }
+}
+
+priv fn cap(n: i64) -> QueuePatch { QueuePatch { max_active_per_group: .Set(n) } }
+
+test "a group's head competes in queue order after each claim, including ties and late arrivals" {
+    provide { TestDb } {
+        migrate()?
+        let _ = patch(Q0, "q", cap(2))?
+        let _ = run(Q0, .Enqueue { jobs: [
+            customer("A"), customer("A"), customer("B"), NewJob { queue: "q" }, customer("B"),
+        ] })?
+        assert take(Q0, "q")?.lease.id == 1
+        let _ = put(Q0 + 1, customer("A", 10))?
+        let _ = put(Q0 + 1, customer("B", 9))?
+        let jobs = take_all(Q0 + 1, "q", 10)?
+        assert [j.lease.id for j in jobs] == [6, 7, 3, 4]
+        assert [j.group.clone() for j in jobs] == [.Some("A"), .Some("B"), .Some("B"), .None]
+        assert take_all(Q0 + 1, "q", 1)?.is_empty()
+        assert find_queue("q")? is .Some(q) && q.counts == Counts { ready: 2, active: 5 }
+        assert ids(JobFilter { state: .Some(.Ready) })? == [5, 2]
+        assert ids(JobFilter { queue: .Some("q"), group: .Some("A"), before: .Some(6), state: .Some(.Active) })? == [1]
+        let _ = put(Q0 + 2, customer("A", 100))?
+        let (_, freed) = run_noting(Q0 + 2, .Complete { items: [Completion { lease: jobs[0].lease }] })?
+        assert freed.ready == ["q"]
+        assert take(Q0 + 2, "q")?.lease.id == 8
+    }
+}
+
+test "changing group limits applies to existing leases and jobs within the same transaction" {
+    provide { TestDb } {
+        migrate()?
+        let g = Group.new(Q0)
+        let ask = Op.Claim { queues: ["q"], limit: 10, worker: "", lease_ms: 1_000 }
+        let _ = g.apply(.Enqueue { jobs: [customer("A"), customer("A")] })?
+        assert g.apply(ask.clone())? is .Claimed(xs) && xs.len() == 2
+        let _ = g.apply(.Enqueue { jobs: [customer("A"), customer("A"), customer("B"), customer("B")] })?
+        assert g.apply(.PatchQueue { name: "q", patch: cap(1) })? == Reply.Done
+        assert g.apply(ask.clone())? is .Claimed(xs) && xs.len() == 1 && xs[0].lease.id == 5
+        let _ = g.apply(.Cancel { id: 1 })?
+        assert g.apply(ask.clone())? is .Claimed(xs) && xs.is_empty()
+        assert Group.finish(move g)?.ready.is_empty()
+        assert patch(Q0, "q", cap(2))? == ["q"]
+        assert [j.lease.id for j in take_all(Q0, "q", 10)?] == [3, 6]
+        assert patch(Q0, "q", cap(0))? == ["q"]
+        assert take(Q0, "q")?.lease.id == 4
+    }
+}
+
+test "group slots return on wait, failure, cancellation and expiry, and retry respects both caps" {
+    provide { TestDb } {
+        migrate()?
+        let _ = patch(Q0, "q", QueuePatch { max_active: .Set(1), ..cap(1) })?
+        let _ = run(Q0, .Enqueue { jobs: [customer("A", 5), customer("A"), customer("B")] })?
+        let a = take(Q0, "q")?
+        assert take_all(Q0, "q", 9)?.is_empty()
+        let wait_op = Op.Wait { lease: a.lease, signal: .Some("yes"), timeout_ms: 50_000 }
+        assert run_noting(Q0, move wait_op)?.1.ready == ["q"]
+        let b = take(Q0, "q")?
+        assert b.lease.id == 2
+        let _ = run(Q0, .SendSignal { id: 1, name: "yes", payload: "1" })?
+        assert run_noting(Q0, .Fail { lease: b.lease, error: "bad", retry: .Never })?.1.ready == ["q"]
+        assert take(Q0, "q")?.lease.id == 1
+        let _ = run(Q0, .Retry { id: 2 })?
+        assert run_noting(Q0, .Cancel { id: 1 })?.1.ready == ["q"]
+        let _ = patch(Q0, "q", QueuePatch { max_active: .Set(0) })?
+        let _ = put(Q0, customer("A"))?
+        assert [j.lease.id for j in take_all(Q0, "q", 10)?] == [2, 3]
+        assert tick(Q0 + 30_000)?.ready == ["q"]
+        assert take(Q0 + 30_000, "q")?.lease.id == 4
+    }
+}
+
+test "group constraints are checked before the first write" {
+    provide { TestDb } {
+        migrate()?
+        for group in ["", "a\n", "a\u{7f}", "é".repeat(101)] {
+            assert is_invalid(run(Q0, .Enqueue { jobs: [customer("A"), customer(group)] })?)
+        }
+        for n in [-1i64, 1_000_001] {
+            assert is_invalid(run(Q0, .PatchQueue { name: "q", patch: cap(n) })?)
+        }
+        assert list_queues()?.is_empty()
+        assert put(Q0, customer("é".repeat(100)))? == 1
+    }
+}

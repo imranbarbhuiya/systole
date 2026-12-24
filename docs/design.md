@@ -71,7 +71,7 @@ Times are Unix milliseconds. Payloads, results and errors are text. No partial o
 
 | Column | Meaning |
 |---|---|
-| `jobs.state` | 0 ready, 1 active, 2 waiting, 3 completed, 4 failed, 5 cancelled, 6 scheduled, kept apart from ready so claims never walk past it |
+| `jobs.state` | 0 ready, 1 active, 2 waiting, 3 completed, 4 failed, 5 cancelled, 6 scheduled, kept apart from ready so claims never walk past it, 7 ready with a group |
 | `jobs.rank` | Claim order of a ready job in one number: `(100 - priority) * 2^43 + run_at`. The id in the states a job has left the line for |
 | `jobs.wake_at` | When a tick must next look at the job: `run_at` if scheduled, the end of the lease if active, the timeout if waiting, the finishing time once finished, null if ready |
 | `jobs.parts` | How many steps and signals the job has, so a claim reads them only if there are any. Each is saved with the count before it, which keeps them in order |
@@ -83,13 +83,24 @@ Times are Unix milliseconds. Payloads, results and errors are text. No partial o
 
 `jobs_ready(queue, state, rank)` serves claims and `jobs_wake(state, wake_at)` every timer. More indexes cost more than they save: each one is written on every change of state. `jobs(name, id)` made batches of 512 enqueues 26% slower, and listing a name no job has took as long as before.
 
+### Limits per customer
+
+`group` is a queue-local name. The queue's `max_active_per_group` (default 0, unlimited) applies separately to each named group. Ungrouped jobs are exempt. Every active job still counts toward `max_active`. Waiting and scheduled jobs use neither slot. Jobs held by a full group still show and count as ready. Workers get the first eligible job by priority, run time and id. Lowering a cap leaves existing leases alone, even above the new cap.
+
+Migration 2 adds nullable group names to jobs and schedules, and the cap and a grouped-ready count to queues. Migration 1 is frozen. Old jobs need no backfill. The public ready count adds stored states 0, 7 and 6. Queues with no grouped ready jobs use the original batched claim query. Only grouped jobs write these additional tables.
+
+- `group_jobs` holds one row per grouped job until retention. A negative rank means it is out of line. `group_order(queue, group_name, rank)` finds the first ready member. `group_list(group_name, queue, job_id)` pages a group's ids newest first, then primary-key lookups apply any other filters.
+- `group_heads` holds the active count and first ready job per nonempty group (active or ready). Its rowid is that job's id, so equal ranks break ties by job id. With only active jobs it keeps the last head id and a negative rank. Ids cannot be reused. Each change updates membership, active count and head in the same transaction. A higher priority arrival can replace the head even while every slot is occupied.
+- `group_ready(queue, active, rank)` finds the best head at each distinct active count below the cap. A range seek skips to the next occupied count. Cap one needs just the rank probe at zero. Cost depends on distinct eligible active counts, never on the number of held jobs. With no cap, the first grouped job comes straight from `jobs_ready` at state 7. Compare the winner with the first ungrouped job, then repeat after taking a job. No later member can beat its own head.
+- Changing the cap writes one queue row. No job or head needs reclassification, so the next claim, even in this transaction, sees the new cap. A released slot or raised cap wakes workers when the queue can deliver work.
+
 The `queues` counters change in the same transaction as the job, so stats are always exact and never scan `jobs`. `attempts` records failed attempts only, by claim number, since a retried job counts its attempts from 1 again. An index or column that measurements show is wrong gets changed here first.
 
 `queues_push(push_url)` finds the queues that the server delivers itself, which `push_queues` returns. Updates never touch it.
 
 `find_job` reads in one transaction on a reader's connection, so the job, its attempts, steps and signals fit together however fast they change, and the writer never waits for it.
 
-`migrate` upgrades an older file and refuses one that a newer version wrote. Migration 1 may change until the first release, v0.1.0. After that it is frozen, and every change is a new migration.
+`migrate` upgrades an older file and refuses one that a newer version wrote. Version 0.1.0 refuses a version 2 file during schema inspection.
 
 Core checks stored states, limits and times when it reads them. A value it can't have written is a database error, not a crash.
 
@@ -114,7 +125,7 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 |---|---|
 | `POST /v1/jobs` | Enqueue. `201`, or `200` with `"duplicate": true` when `unique_key` matches |
 | `POST /v1/jobs/batch` | `{"jobs":[..]}`, up to 1,000, all or nothing |
-| `GET /v1/jobs?queue&state&name&before&limit` | Newest first, cursor is `before=<id>`, limit up to 200 |
+| `GET /v1/jobs?queue&group&state&name&before&limit` | Newest first, cursor is `before=<id>`, limit up to 200. `group` requires `queue` |
 | `GET /v1/jobs/{id}` | One job with payload, result, attempts, steps |
 | `POST /v1/jobs/{id}/cancel`, `/retry` | |
 | `POST /v1/claim` | `{"queues":["mail"],"limit":10,"worker":"host-1","lease_ms":30000}`. Never waits |
@@ -125,7 +136,7 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `PUT /v1/jobs/{id}/steps/{key}` | `{"lease","result"}`. Saves a step once; a repeat returns the saved result |
 | `POST /v1/jobs/{id}/wait` | `{"lease","signal"?,"timeout_ms"}`. Parks the job. No `signal` means sleep |
 | `POST /v1/jobs/{id}/signals/{name}` | Any JSON body. Saved even if the job isn't waiting yet; first one wins |
-| `GET /v1/queues`, `GET/PUT /v1/queues/{q}` | Stats; `{"paused"?,"max_active"?,"rate_limit"?: {"limit","per_ms"} or null, "push"?: {"url","secret"} or null}`. Reads never return the secret |
+| `GET /v1/queues`, `GET/PUT /v1/queues/{q}` | Stats; `{"paused"?,"max_active"?,"max_active_per_group"?,"rate_limit"?: {"limit","per_ms"} or null, "push"?: {"url","secret"} or null}`. Reads never return the secret |
 | `GET /v1/schedules`, `PUT/DELETE /v1/schedules/{name}`, `POST /v1/schedules/{name}/run` | `{"cron" or "every_ms","timezone"?,"job":{..},"paused"?}` |
 | `GET /v1/events?queues=a,b&jobs=true` | SSE. `ready` `{"queue"}` and `cancelled` `{"id","queue"}` by default. `jobs=true` adds `job` `{"id","queue","state"}` on changes. At most 256 queue names, and about 8 KB of URL. Without `queues`, every queue. On `refresh` `{}`, check for work or fetch current state |
 | `GET /healthz`, `/readyz`, `/metrics` | Metrics in Prometheus text |
@@ -136,14 +147,14 @@ Enqueue body:
 
 ```json
 {
-  "queue": "mail", "name": "welcome", "payload": {"to": "ada@example.com"},
+  "queue": "mail", "group": "customer-42", "name": "welcome", "payload": {"to": "ada@example.com"},
   "priority": 0, "delay_ms": 0, "max_attempts": 5,
   "backoff": {"kind": "exponential", "base_ms": 1000, "max_ms": 3600000},
   "unique_key": "welcome:42", "unique_for_ms": 86400000
 }
 ```
 
-Only `queue` is required. `name` defaults to `""`, `payload` to `null`. `run_at` (Unix ms) replaces `delay_ms`; both is `invalid`. A `unique_key` blocks duplicates until its job finishes, or for `unique_for_ms` from creation if that is given. Queue, name, key and signal names: 1 to 200 bytes, no control characters. A body is at most 1 MiB, a batch 16 MiB. An unknown field is `invalid`, so typos fail loudly. The window limits how often a job is added, not how many run, so an old job can be retried after its window even if a newer one has the key.
+Only `queue` is required. `name` defaults to `""`, `payload` to `null`. `run_at` (Unix ms) replaces `delay_ms`; both is `invalid`. A `unique_key` blocks duplicates until its job finishes, or for `unique_for_ms` from creation if that is given. Queue, group, name, key and signal names: 1 to 200 bytes, no control characters. A body is at most 1 MiB, a batch 16 MiB. An unknown field is `invalid`, so typos fail loudly. The window limits how often a job is added, not how many run, so an old job can be retried after its window even if a newer one has the key.
 
 Other limits, all checked in core:
 
@@ -157,7 +168,7 @@ Other limits, all checked in core:
 | Claim | 1 to 100 queues, `limit` 1 to 1,000. It stops before the job that would take payloads, steps and signals past 16 MiB, counting 32 bytes more for each step and signal, but always takes one |
 | `progress` | 0 to 100 |
 | Steps and signals | 10,000 per job together, and 16 MiB with their names; more bytes are `invalid`, more parts a `conflict` |
-| `max_active` | Up to 1,000,000 |
+| `max_active`, `max_active_per_group` | Integers from 0 to 1,000,000, zero means unlimited |
 | `rate_limit` | `limit` 1 to 1,000,000, `per_ms` 1 ms to 30 days. Up to `limit` claims may go at once |
 
 ### Answers
@@ -166,16 +177,16 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 
 | Answer | Shape |
 |---|---|
-| Job | `{"id","queue","name","state","priority","run_at","attempt","max_attempts","worker","lease_until","backoff":{"kind","base_ms","max_ms"},"unique_key","schedule","created_at","started_at","finished_at","progress","error","result","payload"}` |
+| Job | `{"id","queue","group","name","state","priority","run_at","attempt","max_attempts","worker","lease_until","backoff":{"kind","base_ms","max_ms"},"unique_key","schedule","created_at","started_at","finished_at","progress","error","result","payload"}` |
 | One job | The job, plus `"attempts":[{"attempt","worker","started_at","ended_at","error"}]`, `"steps":[{"key","result"}]`, `"signals":[{"name","payload"}]` |
 | Job list | `{"jobs":[..]}`, without `payload` and `result`, and with `error` cut to 1,000 characters |
 | Enqueue | `{"id","duplicate"}`, batch `{"jobs":[{"id","duplicate"}]}` |
-| Claim | `{"jobs":[{"id","lease","queue","name","payload","attempt","max_attempts","lease_until","steps","signals"}]}` |
+| Claim | `{"jobs":[{"id","lease","queue","group","name","payload","attempt","max_attempts","lease_until","steps","signals"}]}` |
 | Batch complete | `{"results":[{"ok":true} or {"error":{"code","message"}}]}`, in order |
 | Step | `{"result"}` |
 | Heartbeat | `{"lease_until","cancelled"}` |
 | Complete, fail, wait, signal, cancel, retry | `{"state"}`, the job's state now |
-| Queues | One is the bare object. `{"queues":[{"name","paused","max_active","rate_limit","push":{"url"},"counts":{"ready","active","waiting","completed","failed","cancelled"}}]}` |
+| Queues | One is the bare object. `{"queues":[{"name","paused","max_active","max_active_per_group","rate_limit","push":{"url"},"counts":{"ready","active","waiting","completed","failed","cancelled"}}]}` |
 | Schedules | `{"schedules":[{"name","cron","every_ms","timezone","job","paused","next_at","last_at","last_job"}]}` |
 | Everything else | `{"ok":true}` |
 
@@ -185,11 +196,11 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 
 The reactor sends at most one buffer per subscriber per commit, with at most one ready hint per queue. More than 64 job changes in a commit produce one `refresh` event for `jobs=true` subscribers. Workers still get filtered hints. More than 64 cancellations or 64 ready queues trigger a refresh for all subscribers. The same applies to an individual stream if its events would exceed 8 KiB. The writer queues at most eight commits of hints and requests a refresh on overflow. The server requests 8 KiB socket send buffers for streams and disconnects a reader on a blocked or partial send. It keeps no backlog for that reader.
 
-A queue gets a `ready` event whenever a claim that would have found nothing may now find a job: a job arrives or comes back, a delayed job comes due, a slot under `max_active` frees, the rate limit allows another claim, or the queue is resumed. A claim that stops at its `limit` or at 16 MiB names each of its queues that still has a job to give, so a worker that got less than it asked for claims again at once. The stream sends a comment every 15 s, so clients can tell a quiet server from a dead connection.
+A queue gets a `ready` event whenever a claim that would have found nothing may now find a job: a job arrives or comes back, a delayed job comes due, a slot under `max_active` or `max_active_per_group` frees, the rate limit allows another claim, or the queue is resumed. A claim that stops at its `limit` or at 16 MiB names each of its queues that still has a job to give, so a worker that got less than it asked for claims again at once. The stream sends a comment every 15 s, so clients can tell a quiet server from a dead connection.
 
 **Cancelling a running job** ends its lease for everything except `heartbeat`, which answers `"cancelled": true` until the job is claimed again, retried or deleted. `complete` and `fail` answer `lease_lost`.
 
-**Limits.** `max_active` caps running jobs per queue (0 is no cap). `rate_limit` is GCRA over claims. Both are enforced inside the claim transaction.
+**Limits.** `max_active` caps running jobs per queue (0 is no cap). `rate_limit` is GCRA over claims. All limits are enforced inside the claim transaction.
 
 ## Workflows
 
@@ -206,7 +217,7 @@ A client that wakes early calls `wait` again for the time left. This needs three
 
 ## Schedules
 
-Five-field cron and the `@daily` style presets, through Blood's `schedule` and `time` packages, in any IANA time zone (default `UTC`). A local time that a clock change skips fires at the change. One that happens twice fires the first time only. `every_ms` is at least 1,000 and counts from the previous due time, so it doesn't drift. Saving a schedule again with the same timing keeps its next run. A scheduled job may have `delay_ms` but not `run_at`.
+Five-field cron and the `@daily` style presets, through Blood's `schedule` and `time` packages, in any IANA time zone (default `UTC`). A local time that a clock change skips fires at the change. One that happens twice fires the first time only. `every_ms` is at least 1,000 and counts from the previous due time, so it doesn't drift. Saving a schedule again with the same timing keeps its next run. A schedule accepts `group` in its job template and returns it when set. A scheduled job may have `delay_ms` but not `run_at`.
 
 ## Push queues
 
@@ -226,8 +237,8 @@ Requests follow Standard Webhooks: `webhook-id` (the job id), `webhook-timestamp
 
 ```text
 systole serve [--addr 127.0.0.1:7717] [--data ./systole.db] [--workers N] [--keep-done 24h] [--keep-failed 7d]
-systole enqueue <queue> [json] [--name N] [--delay 5m] [--key K]
-systole queues | jobs [--queue Q] [--state S] | job <id> | retry <id> | cancel <id>
+systole enqueue <queue> [json] [--group G] [--name N] [--delay 5m] [--key K]
+systole queues | jobs [--queue Q] [--group G] [--state S] | job <id> | retry <id> | cancel <id>
 systole mcp | version
 ```
 

@@ -270,7 +270,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   #report(error: unknown, job?: JobInfo): void {
     const { onError } = this.#options;
     try {
-      if (onError) onError(error, job && { id: job.id, queue: job.queue, name: job.name, attempt: job.attempt, maxAttempts: job.maxAttempts });
+      if (onError) onError(error, job && { id: job.id, queue: job.queue, group: job.group, name: job.name, attempt: job.attempt, maxAttempts: job.maxAttempts });
       else if (job) console.error(`systole: job ${job.id} ("${job.name}" in "${job.queue}", attempt ${job.attempt})`, error);
       else console.error("systole:", error);
     } catch (thrown) {

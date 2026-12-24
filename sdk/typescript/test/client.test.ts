@@ -45,6 +45,23 @@ test("a batch is all or nothing, and lists page from the newest", async () => {
   assert.deepEqual((await client.jobs.list({ queue, name: "b", state: "ready" })).map((job) => job.id), [ids[1]]);
 });
 
+test("grouped enqueues, list filters and per-group limits", async () => {
+  const client = connect();
+  const queue = newQueue();
+  const group = "customer / 42";
+  const { id } = await client.enqueue({ queue, group });
+  await client.enqueueMany([{ queue, group }, { queue }, { queue, group: "other" }]);
+  assert.equal((await client.jobs.get(id))?.group, group);
+  assert.deepEqual((await client.jobs.list({ queue, group })).map(j => j.group), [group, group]);
+  assert.equal((await client.jobs.list({ queue }))[1]?.group, null);
+  await assert.rejects(client.jobs.list({ group }), code("invalid"));
+  assert.equal((await client.queues.get(queue)).maxActivePerGroup, 0);
+  await client.queues.update(queue, { maxActivePerGroup: 2 });
+  assert.equal((await client.queues.list()).find(q => q.name === queue)?.maxActivePerGroup, 2);
+  await client.queues.update(queue, { maxActivePerGroup: 0 });
+  assert.equal((await client.queues.get(queue)).maxActivePerGroup, 0);
+});
+
 test("cancel, retry and typed errors", async () => {
   const client = connect();
   const { id } = await client.enqueue({ queue: newQueue() });
@@ -90,11 +107,12 @@ test("queues and schedules", async () => {
   assert.equal((await client.queues.get(queue)).rateLimit, null);
 
   const name = newQueue();
-  await client.schedules.put(name, { cron: "0 9 * * 1-5", timezone: "Asia/Kolkata", job: { queue, name: "report" } });
+  await client.schedules.put(name, { cron: "0 9 * * 1-5", timezone: "Asia/Kolkata", job: { queue, name: "report", group: "reports" } });
   const schedule = (await client.schedules.list()).find((candidate) => candidate.name === name);
   assert.deepEqual([schedule?.cron, schedule?.everyMs, schedule?.timezone, schedule?.paused], ["0 9 * * 1-5", null, "Asia/Kolkata", false]);
+  assert.equal(schedule?.job.group, "reports");
   await client.schedules.run(name);
-  assert.deepEqual((await client.jobs.list({ queue })).map((job) => [job.name, job.schedule]), [["report", name]]);
+  assert.deepEqual((await client.jobs.list({ queue })).map((job) => [job.name, job.schedule, job.group]), [["report", name, "reports"]]);
   assert.equal((await client.queues.list()).find((candidate) => candidate.name === queue)?.counts.ready, 1);
   await client.schedules.delete(name);
   await assert.rejects(client.schedules.run(name), code("not_found"));

@@ -17,14 +17,14 @@ priv fn cut_steps() -> Vec<Step> {
     let first = Lease { id: 1, claim_no: 1 }
     let second = Lease { id: 2, claim_no: 1 }
     let third = Lease { id: 3, claim_no: 1 }
-    let beat = NewSchedule { name: "beat", timing: .Every { ms: 10_000 }, job: NewJob { queue: "r", name: "beat" } }
+    let beat = NewSchedule { name: "beat", timing: .Every { ms: 10_000 }, job: NewJob { queue: "r", group: .Some("A"), name: "beat" } }
     let push = Push { url: "http://127.0.0.1:9/hook", secret: "whsec_YWJj" }
     [
         Step { at: CUT, ops: [
             .Enqueue { jobs: [
-                NewJob { queue: "q", payload: text_of(9_000) }, NewJob { queue: "q", max_attempts: 1 },
-                NewJob { queue: "r", unique: .Some(Unique { key: "k" }) }, NewJob { queue: "q", unique: .Some(Unique { key: "w", for_ms: .Some(20_000) }) },
-                NewJob { queue: "q", start: .After { delay_ms: 6_000 } },
+                NewJob { queue: "q", group: .Some("A"), payload: text_of(9_000) }, NewJob { queue: "q", group: .Some("A"), max_attempts: 1 },
+                NewJob { queue: "r", group: .Some("A"), unique: .Some(Unique { key: "k" }) }, NewJob { queue: "q", group: .Some("A"), unique: .Some(Unique { key: "w", for_ms: .Some(20_000) }) },
+                NewJob { queue: "q", group: .Some("A"), start: .After { delay_ms: 6_000 } },
             ] },
             .PutSchedule { schedule: beat.clone() },
         ] },
@@ -36,11 +36,11 @@ priv fn cut_steps() -> Vec<Step> {
         Step { at: CUT + 2, ops: [
             .Complete { items: [Completion { lease: first, result: .Some("2") }] },
             .Fail { lease: second, error: "x", retry: .Policy },
-            .PatchQueue { name: "q", patch: QueuePatch { rate: .Set { to: .Some(RateLimit { limit: 1, per_ms: 5_000 }) }, push: .Set { to: .Some(push) } } },
+            .PatchQueue { name: "q", patch: QueuePatch { max_active_per_group: .Set(2), rate: .Set { to: .Some(RateLimit { limit: 1, per_ms: 5_000 }) }, push: .Set { to: .Some(push) } } },
         ] },
         Step { at: CUT + 3, ops: [
             .Wait { lease: third, signal: .Some("go"), timeout_ms: 5_000 },
-            .Enqueue { jobs: [NewJob { queue: "q" } for _i in 0..4] },
+            .Enqueue { jobs: [NewJob { queue: "q", group: .Some("A") } for _i in 0..4] },
             .RunSchedule { name: "beat" },
             .Claim { queues: ["q"], limit: 1, worker: "w", lease_ms: 1_000 },
         ] },
@@ -82,7 +82,7 @@ priv fn commit_step(s: Step) needs { sql.Db, Zones } fails { sql.Error } {
 /// Every column of every row in the file, as text.
 priv fn digest() -> str needs { sql.Db } fails { sql.Error } {
     let out: str = ""
-    for table in ["jobs", "uniques", "queues", "schedules", "steps", "signals", "attempts", "sqlite_sequence", "schema_migrations"] {
+    for table in ["jobs", "group_jobs", "group_heads", "uniques", "queues", "schedules", "steps", "signals", "attempts", "sqlite_sequence", "schema_migrations"] {
         let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT * FROM $table ORDER BY 1, 2", [], 0)? else { fail .Usage }
         out.push("$table ${rows.columns}\n")
         for r in rows.items { out.push("$r\n") }

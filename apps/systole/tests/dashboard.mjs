@@ -34,7 +34,7 @@ try {
   await live;
   await page.locator("body[data-conn=live]").waitFor();
   const queue = "mail";
-  const { id } = await api("POST", "jobs", { queue });
+  const { id } = await api("POST", "jobs", { queue, group: "customer <42>" });
   const click = async (selector, path) => {
     const response = page.waitForResponse(r => r.url() === s.url + "/v1/" + path && r.request().method() !== "GET");
     await page.locator(selector).click();
@@ -48,9 +48,15 @@ try {
   await page.getByRole("button", { name: "Resume", exact: true }).waitFor();
   await click('[data-k="pause:mail"]', "queues/mail");
   assert.equal((await api("GET", "queues/mail")).paused, false);
+  await page.locator('[data-k="limits:mail"]').click();
+  await page.getByLabel("Jobs per group at once", { exact: false }).fill("2");
+  await click("dialog button[type=submit]", "queues/mail");
+  assert.equal((await api("GET", "queues/mail")).max_active_per_group, 2);
+  await page.getByText("2 per group", { exact: true }).waitFor();
   const job = "jobs/" + id;
   await api("POST", job + "/cancel");
   await page.goto(s.url + "/#/" + job);
+  await page.getByText("customer <42>", { exact: true }).waitFor();
   await page.locator('[data-k="retry"]').click();
   await click("dialog button[type=submit]", job + "/retry");
   assert.equal((await api("GET", job)).state, "ready");

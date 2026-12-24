@@ -5,11 +5,12 @@ priv struct Lane {
     priv name: str,
     priv paused: bool,
     priv max_active: i64,
+    priv max_active_per_group: i64 = 0,
     priv rate: Option<RateLimit>,
     /// GCRA's theoretical arrival time, in Unix nanoseconds.
     priv tat: i64,
     /// Jobs by stored state.
-    priv counts: [i64; 7],
+    priv counts: [i64; 8],
     /// When the rate limit next lets a due job go, if that is all that holds the queue back.
     priv wake_at: Option<i64>,
     /// Something happened that may have made the queue claimable.
@@ -21,6 +22,7 @@ priv struct Lane {
 priv struct LaneRow {
     priv paused: bool,
     priv max_active: i64,
+    priv max_active_per_group: i64 = 0,
     priv rate_limit: i64,
     priv rate_per_ms: i64,
     priv rate_tat: i64,
@@ -32,19 +34,21 @@ priv struct LaneRow {
     priv failed: i64,
     priv cancelled: i64,
     priv scheduled: i64,
+    priv grouped: i64,
 }
 
 /// The queue's place in `g.lanes`, or `.None` when it doesn't exist.
 priv fn find_lane(mut g: Group, name: str) -> Option<u64> needs { sql.Db } fails { sql.Error } {
     if g.lane_of.get_cloned(name) is .Some(at) { return .Some(at) }
-    let found = sql"SELECT paused, max_active, rate_limit, rate_per_ms, rate_tat, wake_at, ready, active, waiting, completed, failed, cancelled, scheduled FROM queues WHERE name = $name".query_opt<LaneRow>()?
+    let found = sql"SELECT paused, max_active, max_active_per_group, rate_limit, rate_per_ms, rate_tat, wake_at, ready, active, waiting, completed, failed, cancelled, scheduled, grouped FROM queues WHERE name = $name".query_opt<LaneRow>()?
     let .Some(r) = found else { return .None }
-    let counts: [i64; 7] = [r.ready, r.active, r.waiting, r.completed, r.failed, r.cancelled, r.scheduled]
-    check_queue(r.max_active, r.rate_limit, r.rate_per_ms, counts)?
+    let counts: [i64; 8] = [r.ready, r.active, r.waiting, r.completed, r.failed, r.cancelled, r.scheduled, r.grouped]
+    check_queue(r.max_active, r.max_active_per_group, r.rate_limit, r.rate_per_ms, counts)?
     let lane = Lane {
         name: name.clone(),
         paused: r.paused,
         max_active: r.max_active,
+        max_active_per_group: r.max_active_per_group,
         rate: rate_of(r.rate_limit, r.rate_per_ms),
         tat: r.rate_tat,
         counts,
@@ -61,8 +65,8 @@ priv fn find_lane(mut g: Group, name: str) -> Option<u64> needs { sql.Db } fails
     .Some(add_lane(mut g, move lane))
 }
 
-priv fn check_queue(max_active: i64, limit: i64, per_ms: i64, counts: [i64; 7]) fails { sql.Error } {
-    sane(max_active >= 0 && within(limit, 0, MAX_RATE) && within(per_ms, 0, MAX_RATE_PER_MS))?
+priv fn check_queue(max_active: i64, per_group: i64, limit: i64, per_ms: i64, counts: [i64; 8]) fails { sql.Error } {
+    sane(within(max_active, 0, 1_000_000) && within(per_group, 0, 1_000_000) && within(limit, 0, MAX_RATE) && within(per_ms, 0, MAX_RATE_PER_MS))?
     for n in counts { sane(within(n, 0, 1_000_000_000_000_000))? }
 }
 
@@ -70,7 +74,7 @@ priv fn check_queue(max_active: i64, limit: i64, per_ms: i64, counts: [i64; 7]) 
 priv fn open_lane(mut g: Group, name: str) -> u64 needs { sql.Db } fails { sql.Error } {
     if find_lane(mut g, name)? is .Some(at) { return at }
     let _ = sql"INSERT INTO queues(name, paused, max_active, rate_limit, rate_per_ms, rate_tat, ready, active, waiting, completed, failed, cancelled, scheduled) VALUES($name, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)".exec()?
-    add_lane(mut g, Lane { name: name.clone(), paused: false, max_active: 0, rate: .None, tat: 0, counts: [0; 7], wake_at: .None })
+    add_lane(mut g, Lane { name: name.clone(), paused: false, max_active: 0, rate: .None, tat: 0, counts: [0; 8], wake_at: .None })
 }
 
 priv fn add_lane(mut g: Group, move lane: Lane) -> u64 {
@@ -101,13 +105,13 @@ priv fn rate_room(l: Lane, now_ms: i64) -> i64 {
 priv fn lane_room(l: Lane, now_ms: i64) -> i64 {
     if l.paused { return 0 }
     let slots = if l.max_active == 0 { std.i64.MAX } else { std.num.max(l.max_active - l.counts[1], 0) }
-    std.num.min(l.counts[0], std.num.min(slots, rate_room(l, now_ms)))
+    std.num.min(l.counts[0] + l.counts[7], std.num.min(slots, rate_room(l, now_ms)))
 }
 
 /// When the rate limit lets the next job go, if nothing else holds the queue back.
 priv fn rate_wake(l: Lane, now_ms: i64) -> Option<i64> {
     let .Some(r) = l.rate else { return .None }
-    if l.paused || l.counts[0] == 0 || (l.max_active > 0 && l.counts[1] >= l.max_active) { return .None }
+    if l.paused || l.counts[0] + l.counts[7] == 0 || (l.max_active > 0 && l.counts[1] >= l.max_active) { return .None }
     if rate_room(l, now_ms) > 0 { return .None }
     let free = rate_base(l, now_ms) - rate_cost(r) * (r.limit - 1)
     .Some((free + 999_999) / 1_000_000)
@@ -131,7 +135,7 @@ priv fn count_move(mut g: Group, lane: u64, from: Option<i64>, to: Option<i64>) 
     }
     if to is .Some(s) {
         g.lanes[lane].counts[s.to_u64()] += 1
-        if s == READY { g.lanes[lane].nudged = true }
+        if s == READY || s == GROUPED { g.lanes[lane].nudged = true }
     }
 }
 
@@ -140,11 +144,11 @@ priv fn store_lanes(mut g: Group) needs { sql.Db } fails { sql.Error } {
     for l in g.lanes {
         let wake = rate_wake(l, g.now_ms)
         let due = l.wake_at is .Some(at) && at <= g.now_ms
-        if (l.nudged || due) && lane_room(l, g.now_ms) > 0 { g.changes.ready.push(l.name.clone()) }
+        if (l.nudged || due) && lane_room(l, g.now_ms) > 0 && claimable(l)? { g.changes.ready.push(l.name.clone()) }
         if !l.changed && wake == l.wake_at { continue }
         let c = l.counts
         let limit = if l.rate is .Some(r) { r.limit } else { 0 }
         let per_ms = if l.rate is .Some(r) { r.per_ms } else { 0 }
-        let _ = sql"UPDATE queues SET paused = ${l.paused}, max_active = ${l.max_active}, rate_limit = $limit, rate_per_ms = $per_ms, rate_tat = ${l.tat}, wake_at = $wake, ready = ${c[0]}, active = ${c[1]}, waiting = ${c[2]}, completed = ${c[3]}, failed = ${c[4]}, cancelled = ${c[5]}, scheduled = ${c[6]} WHERE name = ${l.name}".exec()?
+        let _ = sql"UPDATE queues SET paused = ${l.paused}, max_active = ${l.max_active}, max_active_per_group = ${l.max_active_per_group}, rate_limit = $limit, rate_per_ms = $per_ms, rate_tat = ${l.tat}, wake_at = $wake, ready = ${c[0]}, active = ${c[1]}, waiting = ${c[2]}, completed = ${c[3]}, failed = ${c[4]}, cancelled = ${c[5]}, scheduled = ${c[6]}, grouped = ${c[7]} WHERE name = ${l.name}".exec()?
     }
 }

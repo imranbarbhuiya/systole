@@ -53,6 +53,16 @@ Failed calls throw a `SystoleError`. Its `code` is the server's (`not_found`, `c
 
 **Retries.** Reads and other calls that are safe to repeat are tried again after a network failure. `enqueue` is only when the job has a `uniqueKey`: without one, a lost answer could mean two jobs, so you get the error and decide. The key blocks duplicates until its job finishes. If that could happen before the retry, set `uniqueForMs` too.
 
+### Limits per customer
+
+```ts
+await systole.queues.update("mail", { maxActive: 10, maxActivePerGroup: 2 });
+await systole.enqueue({ queue: "mail", group: "customer-42", name: "welcome" });
+const jobs = await systole.jobs.list({ queue: "mail", group: "customer-42" });
+```
+
+Each group gets up to two running jobs within the queue's ten slots. `enqueueMany` and a schedule's `job` accept the same optional `group`. Read it on jobs or as `ctx.group` in a handler. Ungrouped jobs return `null` and only share the queue limit. Set `maxActivePerGroup` to zero to remove the group limit.
+
 ## Worker
 
 It keeps one event stream open, claims when the server reports work, and never claims more jobs than it has free slots (`concurrency`, default 10).

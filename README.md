@@ -55,6 +55,18 @@ new Worker(systole, {
 
 From any other language, a worker is three calls: `POST /v1/claim`, do the work, `POST /v1/jobs/{id}/complete` or `/fail`. `GET /v1/events` tells it when to claim. The [HTTP API](docs/design.md#http-api) has every route.
 
+## Limits per customer
+
+Give jobs in a shared queue a `group` so a busy customer leaves room for others. This example allows two running jobs per customer and ten across the queue.
+
+```sh
+curl -X PUT http://127.0.0.1:7717/v1/queues/mail -H 'content-type: application/json' \
+  -d '{"max_active":10,"max_active_per_group":2}'
+./systole enqueue mail '{"to":"ada@example.com"}' --group customer-42
+```
+
+When a group is full, its jobs stay ready and workers take the next eligible job. Jobs without a group only share the queue limit. Set the group limit to zero to remove it.
+
 ## What it promises
 
 - **A confirmed job is never lost.** The server answers only after the job is flushed to disk. Tests cut the power at every disk write, and kill the server under load.

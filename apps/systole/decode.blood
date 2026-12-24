@@ -100,8 +100,9 @@ priv fn backoff(c: std.json.Cursor) -> systole.core.Backoff fails { std.json.Bad
 }
 
 priv fn new_job(c: std.json.Cursor) -> systole.core.NewJob fails { std.json.Bad } {
-    fields(c, ["queue","name","payload","priority","delay_ms","run_at","max_attempts","backoff","unique_key","unique_for_ms"])?
+    fields(c, ["queue","group","name","payload","priority","delay_ms","run_at","max_attempts","backoff","unique_key","unique_for_ms"])?
     let job = systole.core.NewJob { queue: named(c.field("queue")?.as_str()?)? }
+    if c.get_field("group")? is .Some(n) { job.group = .Some(named(n.as_str()?)?) }
     if c.get_field("name")? is .Some(n) { job.name = named(n.as_str()?)? }
     if c.get_field("payload")? is .Some(p) { job.payload = raw(p)? }
     job.priority = number(c, "priority", 0)?
@@ -173,9 +174,10 @@ priv fn failure(c: std.json.Cursor, id: i64) -> systole.core.Op fails { std.json
 }
 
 priv fn queue_patch(c: std.json.Cursor, tls: bool) -> systole.core.QueuePatch fails { std.json.Bad } {
-    fields(c, ["paused","max_active","rate_limit","push"])?
+    fields(c, ["paused","max_active","max_active_per_group","rate_limit","push"])?
     let patch = systole.core.QueuePatch {}
     if c.get_field("paused")? is .Some(p) { patch.paused = .Set(p.as_bool()?) }
+    if opt_num(c,"max_active_per_group")? is .Some(n) { patch.max_active_per_group = .Set(n) }
     if opt_num(c,"max_active")? is .Some(n) { patch.max_active = .Set(n) }
     if c.get_field("rate_limit")? is .Some(r) {
         if r.kind()? is .Null { patch.rate = .Set(.None) } else {

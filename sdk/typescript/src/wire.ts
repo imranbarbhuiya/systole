@@ -14,6 +14,7 @@ export interface Backoff {
 export interface JobSummary {
   id: string;
   queue: string;
+  group: string | null;
   name: string;
   state: JobState;
   priority: number;
@@ -60,6 +61,7 @@ export interface Queue {
   paused: boolean;
   /** `0` is no cap. */
   maxActive: number;
+  maxActivePerGroup: number;
   rateLimit: { limit: number; perMs: number } | null;
   push: { url: string } | null;
   counts: { ready: number; active: number; waiting: number; completed: number; failed: number; cancelled: number };
@@ -71,7 +73,7 @@ export interface Schedule {
   everyMs: number | null;
   timezone: string | null;
   /** The body each run enqueues, as the server stores it. */
-  job: Json;
+  job: { [key: string]: Json; queue: string; group?: string };
   paused: boolean;
   nextAt: number;
   lastAt: number | null;
@@ -82,6 +84,7 @@ export interface Claimed {
   id: string;
   lease: string;
   queue: string;
+  group: string | null;
   name: string;
   payload: Json;
   attempt: number;
@@ -166,6 +169,7 @@ export function readSummary(job: Fields): JobSummary {
   return {
     id: job.string("id"),
     queue: job.string("queue"),
+    group: job.stringOrNull("group"),
     name: job.string("name"),
     state: job.state(),
     priority: job.number("priority"),
@@ -218,6 +222,7 @@ export function readClaimed(job: Fields): Claimed {
     id: job.string("id"),
     lease: job.string("lease"),
     queue: job.string("queue"),
+    group: job.stringOrNull("group"),
     name: job.string("name"),
     payload: job.json("payload"),
     attempt: job.number("attempt"),
@@ -236,6 +241,7 @@ export function readQueue(queue: Fields): Queue {
     name: queue.string("name"),
     paused: queue.boolean("paused"),
     maxActive: queue.number("max_active"),
+    maxActivePerGroup: queue.numberOrNull("max_active_per_group") ?? 0,
     rateLimit: rate === null ? null : { limit: rate.number("limit"), perMs: rate.number("per_ms") },
     push: push === null ? null : { url: push.string("url") },
     counts: {
@@ -250,12 +256,15 @@ export function readQueue(queue: Fields): Queue {
 }
 
 export function readSchedule(schedule: Fields): Schedule {
+  const job = schedule.object("job");
+  job.string("queue");
+  if (job.json("group") !== null) job.string("group");
   return {
     name: schedule.string("name"),
     cron: schedule.stringOrNull("cron"),
     everyMs: schedule.numberOrNull("every_ms"),
     timezone: schedule.stringOrNull("timezone"),
-    job: schedule.json("job"),
+    job: schedule.json("job") as Schedule["job"],
     paused: schedule.boolean("paused"),
     nextAt: schedule.number("next_at"),
     lastAt: schedule.numberOrNull("last_at"),

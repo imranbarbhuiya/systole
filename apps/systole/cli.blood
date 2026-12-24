@@ -3,7 +3,7 @@ namespace systole.app
 priv const VERSION: str = "0.1.0"
 
 priv fn usage() -> Stop {
-    Stop { message: "Usage: systole serve | enqueue <queue> [json] | queues | jobs | job <id> | retry <id> | cancel <id> | mcp | version" }
+    Stop { message: "Usage: systole serve | enqueue <queue> [json] [--group G] | queues | jobs [--queue Q] [--group G] | job <id> | retry <id> | cancel <id> | mcp | version" }
 }
 
 priv fn duration(s: str) -> i64 fails { Stop } {
@@ -83,7 +83,7 @@ priv fn client_request(args: Vec<str>, base: str) -> http.ClientRequest fails { 
         while i < args.len() {
             let flag = args.get_view(i) ?? fail usage()
             let value = args.get_view(i+1) ?? fail usage()
-            if flag != "--queue" && flag != "--state" { fail usage() }
+            if flag != "--queue" && flag != "--group" && flag != "--state" { fail usage() }
             if i > 1 { url.push("&") }
             url.push("${flag[2..]}=")
             std.enc.push_percent(mut url,value,.Component)
@@ -105,6 +105,7 @@ priv fn client_request(args: Vec<str>, base: str) -> http.ClientRequest fails { 
             let flag = args.get_view(i) ?? fail usage()
             let v = args.get_view(i+1) ?? fail usage()
             match flag {
+                "--group" => body.push(",\"group\":${json(v)}"),
                 "--name" => body.push(",\"name\":${json(v)}"),
                 "--key" => body.push(",\"unique_key\":${json(v)}"),
                 "--delay" => {

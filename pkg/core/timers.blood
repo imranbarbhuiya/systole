@@ -77,14 +77,16 @@ priv fn wake_queues(mut g: Group) -> bool needs { sql.Db } fails { sql.Error } {
 priv struct OldRow {
     priv id: i64,
     priv queue: str,
+    priv group_name: Option<str>,
     priv claim_no: i64,
     priv parts: i64,
 }
 
 priv fn delete_finished(mut g: Group, state: i64, before: i64) -> bool needs { sql.Db } fails { sql.Error } {
     for _round in 0..TICK_ROWS / CHUNK {
-        let old = sql"SELECT id, queue, claim_no, parts FROM jobs WHERE state = $state AND wake_at <= $before ORDER BY wake_at LIMIT $CHUNK".query_as<OldRow>()?
+        let old = sql"SELECT id, queue, group_name, claim_no, parts FROM jobs WHERE state = $state AND wake_at <= $before ORDER BY wake_at LIMIT $CHUNK".query_as<OldRow>()?
         for r in old {
+            if r.group_name.is_some() { let _ = sql"DELETE FROM group_jobs WHERE job_id = ${r.id}".exec()? }
             if r.parts > 0 { drop_parts(r.id)? }
             if r.claim_no > 0 { let _ = sql"DELETE FROM attempts WHERE job_id = ${r.id}".exec()? }
             let _ = sql"DELETE FROM jobs WHERE id = ${r.id}".exec()?

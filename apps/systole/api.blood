@@ -33,6 +33,7 @@ priv fn filter_by(pairs: Vec<(str,str)>) -> systole.core.JobFilter fails { std.j
         seen.push(key.clone())
         match key {
             "queue" => f.queue = .Some(named(v.clone())?),
+            "group" => f.group = .Some(named(v.clone())?),
             "name" => f.name = .Some(named(v.clone())?),
             "before" => f.before = .Some(positive(v)?),
             "limit" => {
@@ -55,6 +56,7 @@ priv fn filter_by(pairs: Vec<(str,str)>) -> systole.core.JobFilter fails { std.j
             _ => fail bad("known job filter"),
         }
     }
+    if f.group.is_some() && f.queue.is_none() { fail bad("queue with group") }
     f
 }
 

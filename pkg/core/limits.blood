@@ -72,6 +72,7 @@ priv fn check_backoff(b: Backoff) fails { Refusal } {
 /// Checks everything about a job, and says when it may first run.
 priv fn check_job(j: NewJob, now: i64) -> i64 fails { Refusal } {
     check_name("queue", j.queue)?
+    if j.group is .Some(group) { check_name("group", group)? }
     check_optional_name("name", j.name)?
     check_text("payload", j.payload)?
     check_range("priority", j.priority, -100, 100)?

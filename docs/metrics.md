@@ -17,8 +17,8 @@ Counters and histograms live in memory. They start at zero when the server start
 
 | Metric | Type | Counts |
 |---|---|---|
-| `systole_jobs{state}` | gauge | Jobs now, by state. `ready` includes jobs scheduled for later |
-| `systole_oldest_ready_job_age_seconds` | gauge | How long the oldest job that could run has waited, 0 if there is none. Paused and limited queues count too |
+| `systole_jobs{state}` | gauge | Jobs now, by state. `ready` includes jobs scheduled for later and jobs that a full group holds back |
+| `systole_oldest_ready_job_age_seconds` | gauge | How long the oldest job that could run has waited, 0 if there is none. Pauses and limits don't stop the clock, so a job held back by a full group counts too |
 | `systole_jobs_added_total` | counter | Jobs added, by requests and schedules. Not duplicates |
 | `systole_attempts_started_total` | counter | Claims, including those that resume a workflow after a wait |
 | `systole_jobs_completed_total` | counter | Jobs completed |

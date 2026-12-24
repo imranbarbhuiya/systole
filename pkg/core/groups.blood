@@ -1,0 +1,115 @@
+namespace systole.core
+
+// Only grouped jobs pay for these indexes. Each group contributes its first ready
+// job to the race, regardless of how many slots it has. After every removal we
+// find its next head before choosing another job, even within one claim.
+@derive(sql.Row, Copy, Eq)
+priv struct Candidate {
+    priv id: i64,
+    priv rank: i64,
+}
+
+@derive(sql.Row, Copy, Eq)
+priv struct Head {
+    priv id: i64,
+    priv rank: i64,
+    priv active: i64,
+}
+
+priv fn precedes(a: Candidate, b: Candidate) -> bool {
+    a.rank < b.rank || (a.rank == b.rank && a.id < b.id)
+}
+
+priv fn ready_state(group: Option<str>) -> i64 { if group.is_some() { GROUPED } else { READY } }
+
+/// A negative rank keeps a member out of the ready range while preserving the list index.
+/// Call after changing jobs, before the next op in the transaction.
+priv fn move_group(mut lane: Lane, group: str, id: i64, from: Option<i64>, to: i64, rank: i64)
+    needs { sql.Db } fails { sql.Error }
+{
+    let q = lane.name
+    let place = if to == GROUPED { rank } else { -1 }
+    if from is .None {
+        let _ = sql"INSERT INTO group_jobs(job_id, queue, group_name, rank, list_id) VALUES($id, $q, $group, $place, $id)".exec()?
+    } else if from == .Some(GROUPED) || to == GROUPED {
+        sane(sql"UPDATE group_jobs SET rank = $place WHERE job_id = $id".exec()? == 1)?
+    }
+    if from != .Some(ACTIVE) && from != .Some(GROUPED) && to != ACTIVE && to != GROUPED { return }
+    let old = sql"SELECT id, rank, active FROM group_heads WHERE queue = $q AND group_name = $group".query_opt<Head>()?
+    let next = Head { id, rank: -1, active: 0 }
+    if old is .Some(h) {
+        sane(within(h.active, 0, 1_000_000_000_000_000))?
+        next = h
+    }
+    if from == .Some(ACTIVE) {
+        sane(next.active > 0)?
+        if next.active == lane.max_active_per_group { lane.nudged = true }
+        next.active -= 1
+    }
+    if to == ACTIVE {
+        sane(lane.max_active_per_group == 0 || next.active < lane.max_active_per_group)?
+        next.active += 1
+    }
+    if to == GROUPED {
+        if next.rank < 0 || rank < next.rank || (rank == next.rank && id < next.id) {
+            next.id = id
+            next.rank = rank
+        }
+    } else if from == .Some(GROUPED) && next.id == id {
+        let first = sql"SELECT job_id AS id, rank FROM group_jobs WHERE queue = $q AND group_name = $group AND rank >= 0 ORDER BY rank LIMIT 1".query_opt<Candidate>()?
+        // An active group with no ready job keeps the last head's id. Job ids
+        // never change groups or get reused, even after retention.
+        next.rank = -1
+        if first is .Some(c) {
+            next.id = c.id
+            next.rank = c.rank
+        }
+    }
+    if old == .Some(next) { return }
+    if old is .Some(h) { let _ = sql"DELETE FROM group_heads WHERE id = ${h.id}".exec()? }
+    if next.rank >= 0 || next.active > 0 {
+        let _ = sql"INSERT INTO group_heads(id, queue, group_name, active, ready, rank) VALUES(${next.id}, $q, $group, ${next.active}, ${next.rank >= 0}, ${next.rank})".exec()?
+    }
+}
+
+/// Each seek skips an entire active count. Never visit a full group's jobs.
+/// At cap one there is just one probe. Larger caps need one rank probe per
+/// distinct eligible count, skipping gaps, independent of backlog and group count.
+priv fn group_candidate(l: Lane) -> Option<Candidate> needs { sql.Db } fails { sql.Error } {
+    let q = l.name
+    if l.max_active_per_group == 0 {
+        return sql"SELECT id, rank FROM jobs WHERE queue = $q AND state = 7 ORDER BY rank LIMIT 1".query_opt<Candidate>()?
+    }
+    let best: Option<Candidate> = .None
+    let level: i64 = 0
+    while level < l.max_active_per_group {
+        let first = sql"SELECT id, rank FROM group_heads WHERE queue = $q AND ready = 1 AND active = $level ORDER BY rank LIMIT 1".query_opt<Candidate>()?
+        if first is .Some(c) {
+            if best is .Some(b) {
+                if precedes(c, b) { best = .Some(c) }
+            } else { best = .Some(c) }
+        }
+        if level + 1 >= l.max_active_per_group || level >= l.counts[1] { break }
+        let more = sql"SELECT active FROM group_heads WHERE queue = $q AND ready = 1 AND active > $level ORDER BY active LIMIT 1".scalar_opt<i64>()?
+        let .Some(n) = more else { break }
+        sane(n > level)?
+        level = n
+    }
+    best
+}
+
+priv fn claimable(l: Lane) -> bool needs { sql.Db } fails { sql.Error } {
+    if l.counts[0] > 0 || l.max_active_per_group == 0 { return true }
+    // A cap change needs only an existence check, regardless of the number
+    // of active counts. The least occupied group wins this comparison.
+    let least = sql"SELECT active FROM group_heads WHERE queue = ${l.name} AND ready = 1 ORDER BY active LIMIT 1".scalar_opt<i64>()?
+    least is .Some(n) && n < l.max_active_per_group
+}
+
+priv fn next_candidate(l: Lane) -> Option<Candidate> needs { sql.Db } fails { sql.Error } {
+    let grouped = group_candidate(l)?
+    if l.counts[0] == 0 { return grouped }
+    let plain = sql"SELECT id, rank FROM jobs WHERE queue = ${l.name} AND state = 0 ORDER BY rank LIMIT 1".query_one<Candidate>()?
+    if grouped is .Some(c) && precedes(c, plain) { return grouped }
+    .Some(plain)
+}

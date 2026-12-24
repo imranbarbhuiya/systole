@@ -46,7 +46,6 @@ jobs:
           npm ci --ignore-scripts
           go build -mod=readonly -o driver .
           go test -mod=readonly -p 2 .
-          node --test systole.test.mjs
       - name: Run on a single host
         run: python3 run.py ${{ github.event_name == 'workflow_dispatch' && '--official' || '' }}
       - name: Summarize

@@ -160,7 +160,7 @@ priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>,
         fail e
     }
     // Before the replies, so a client that has its answer finds it counted.
-    if result is .Ok(_) { committed(stats,work,if wrote { .Some(commit_ns) } else { .None }) }
+    committed(stats,work,if wrote { .Some(commit_ns) } else { .None })
     let i: u64 = 0
     for dest in move answers {
         match move (try replies.replace(i, .Done)) {

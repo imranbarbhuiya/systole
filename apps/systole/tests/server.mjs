@@ -8,8 +8,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 export const binary = resolve(process.argv[2] || "./systole");
 
-export async function start(dir, token = "", extra = []) {
-  const child = spawn(binary, ["serve", "--addr", "127.0.0.1:0", "--workers", "2", ...extra], {
+export async function start(dir, token = "", extra = [], executable = binary) {
+  const child = spawn(executable, ["serve", "--addr", "127.0.0.1:0", "--workers", "2", ...extra], {
     cwd: dir,
     env: { ...process.env, SYSTOLE_TOKEN: token },
     stdio: ["ignore", "ignore", "pipe"],

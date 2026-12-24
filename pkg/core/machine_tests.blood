@@ -212,7 +212,7 @@ test "exponential backoff doubles up to its cap, within 10%" {
 
 priv fn held_for_backoff(id: i64, attempt: i64, b: Backoff) -> Held {
     Held {
-        id, queue: "q", state: 1, priority: 0, attempt, max_attempts: 1_000, claim_no: 1, worker: "", started_at: .None, wake_at: .None,
+        id, queue: "q", group_name: .None, state: 1, priority: 0, attempt, max_attempts: 1_000, claim_no: 1, worker: "", started_at: .None, wake_at: .None,
         backoff: 1, backoff_base_ms: b.base_ms, backoff_max_ms: b.max_ms, unique_key: .None, unique_for: .None, wait_for: .None,
         parts: 0, part_bytes: 0, was_active: .None,
     }

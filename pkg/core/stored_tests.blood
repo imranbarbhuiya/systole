@@ -28,7 +28,7 @@ priv fn notices() -> bool needs { sql.Db, Zones } {
 
 test "damaged jobs give an error" {
     for change in [
-        "state = 7", "state = -1", "priority = 9223372036854775807", "attempt = -1", "attempt = 9223372036854775807",
+        "state = 7", "state = 8", "state = -1", "priority = 9223372036854775807", "attempt = -1", "attempt = 9223372036854775807",
         "max_attempts = -9223372036854775808", "claim_no = 9223372036854775807", "part_bytes = 9223372036854775807", "parts = -5", "parts = 9223372036854775807",
         "state = 2, wake_at = -9223372036854775808", "state = 1, wake_at = 0, backoff_base_ms = 9223372036854775807",
     ] {
@@ -49,7 +49,7 @@ test "damaged jobs give an error" {
 test "damaged queues give an error" {
     for change in [
         "rate_limit = 1, rate_per_ms = 9223372036854775807", "rate_limit = 9223372036854775807, rate_per_ms = 1", "rate_limit = -1",
-        "max_active = -9223372036854775808", "ready = 9223372036854775807", "scheduled = 9223372036854775807",
+        "max_active_per_group = -1", "max_active_per_group = 1000001", "grouped = -1", "max_active = -9223372036854775808", "ready = 9223372036854775807", "scheduled = 9223372036854775807",
     ] {
         provide { TestDb } {
             migrate()?

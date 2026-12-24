@@ -66,21 +66,26 @@ priv struct ReadySince {
     priv created_at: i64,
 }
 
-/// Since when the oldest ready job of a queue could run. Pauses and limits don't change that.
+/// Since when the oldest ready job of a queue could run. Pauses and limits don't change that, so
+/// a job that a full group holds back counts too.
+pub fn oldest_ready(queue: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sooner(oldest_of(queue, READY)?, oldest_of(queue, GROUPED)?)
+}
+
 /// It reads the front of each priority in use, at most 201 rows, and goes on only past jobs that
 /// were added with a `run_at` in the past: up to 256 for each priority.
-pub fn oldest_ready(queue: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+priv fn oldest_of(queue: str, state: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
     let oldest: Option<i64> = .None
     let from: i64 = 0
     for _priority in 0..201 {
-        let first = sql"SELECT rank, run_at, created_at FROM jobs WHERE queue = $queue AND state = 0 AND rank >= $from ORDER BY rank LIMIT 1".query_opt<ReadySince>()?
+        let first = sql"SELECT rank, run_at, created_at FROM jobs WHERE queue = $queue AND state = $state AND rank >= $from ORDER BY rank LIMIT 1".query_opt<ReadySince>()?
         let .Some(r) = first else { break }
         sane(within(r.rank, 0, rank_of(-100, MAX_TIME_MS)))?
         let next = (r.rank / rank_of(99, 0) + 1) * rank_of(99, 0)
         oldest = sooner(oldest, .Some(std.num.max(r.run_at, r.created_at)))
         if r.created_at > r.run_at {
             // Behind it can be a job that has waited longer, until `run_at` passes the best so far.
-            let more = sql"SELECT rank, run_at, created_at FROM jobs WHERE queue = $queue AND state = 0 AND rank >= $from ORDER BY rank LIMIT $CHUNK".query_as<ReadySince>()?
+            let more = sql"SELECT rank, run_at, created_at FROM jobs WHERE queue = $queue AND state = $state AND rank >= $from ORDER BY rank LIMIT $CHUNK".query_as<ReadySince>()?
             for m in more {
                 if m.rank >= next || m.run_at >= (oldest ?? 0) { break }
                 oldest = sooner(oldest, .Some(std.num.max(m.run_at, m.created_at)))

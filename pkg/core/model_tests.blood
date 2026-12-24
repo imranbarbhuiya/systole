@@ -17,6 +17,7 @@ priv struct MQueue {
     priv name: str,
     priv paused: bool,
     priv max_active: i64,
+    priv per_group: i64 = 0,
     priv rate: Option<RateLimit>,
     /// Tokens as nanoseconds of refill, at `filled_at`.
     priv level: i64,
@@ -74,12 +75,29 @@ priv fn m_tokens(q: MQueue, now: i64) -> i64 {
     std.num.min(q.level + (now - q.filled_at) * 1_000_000, cost * r.limit) / cost
 }
 
+priv fn m_blocked(m: Model, j: Job) -> bool {
+    let .Some(group) = j.group else { return false }
+    let .Some(at) = m_queue(m, j.queue) else { return false }
+    let cap = m.queues[at].per_group
+    if cap == 0 { return false }
+    let active: i64 = 0
+    for row in m.jobs {
+        let other = row.d.job
+        if other.state is .Active && other.queue == j.queue && other.group is .Some(g) && g == group { active += 1 }
+    }
+    active >= cap
+}
+
 priv fn m_room(m: Model, queue: str, now: i64) -> i64 {
     let .Some(i) = m_queue(m, queue) else { return 0 }
     let q = m.queues[i]
     if q.paused { return 0 }
     let slots: i64 = if q.max_active == 0 { 1_000_000 } else { q.max_active - m_count(m, queue, .Active) }
-    std.num.max(std.num.min(m_count(m, queue, .Ready), std.num.min(slots, m_tokens(m.queues[i], now))), 0)
+    let available: i64 = 0
+    for row in m.jobs {
+        if row.d.job.queue == queue && row.d.job.state is .Ready && !m_blocked(m, row.d.job) { available += 1 }
+    }
+    std.num.max(std.num.min(available, std.num.min(slots, m_tokens(m.queues[i], now))), 0)
 }
 
 priv fn m_spend(mut m: Model, i: u64, now: i64) {
@@ -168,7 +186,7 @@ priv fn m_insert(mut m: Model, j: NewJob, schedule: Option<str>, now: i64) -> En
         m_hold(mut m, j.queue, k, id, expires)
     }
     let row = Job {
-        id, queue: j.queue.clone(), name: j.name.clone(), state: if run_at > now { .Scheduled } else { .Ready }, priority: j.priority, run_at, attempt: 0, max_attempts: j.max_attempts,
+        id, queue: j.queue.clone(), group: j.group.clone(), name: j.name.clone(), state: if run_at > now { .Scheduled } else { .Ready }, priority: j.priority, run_at, attempt: 0, max_attempts: j.max_attempts,
         claim_no: 0, lease_until: 0, worker: "", backoff: j.backoff, unique_key: key.clone(), schedule: schedule.clone(), created_at: now, started_at: .None,
         finished_at: .None, progress: 0, error: .None, result: .None, payload: j.payload.clone(),
     }
@@ -191,7 +209,7 @@ priv fn m_claim(mut m: Model, queues: Vec<str>, limit: i64, worker: str, lease_m
             let best: Option<u64> = .None
             for i in 0..m.jobs.len() {
                 let j = m.jobs[i].d.job.clone()
-                if j.queue != q || !(j.state is .Ready) { continue }
+                if j.queue != q || !(j.state is .Ready) || m_blocked(m, j) { continue }
                 if best is .Some(b) {
                     let c = m.jobs[b].d.job.clone()
                     let first = j.priority > c.priority || (j.priority == c.priority && (j.run_at < c.run_at || (j.run_at == c.run_at && j.id < c.id)))
@@ -215,7 +233,7 @@ priv fn m_claim(mut m: Model, queues: Vec<str>, limit: i64, worker: str, lease_m
             m.jobs[i].d.job.started_at = .Some(now)
             let d = m.jobs[i].d.clone()
             out.push(Claimed {
-                lease: Lease { id: d.job.id, claim_no: d.job.claim_no }, queue: q.clone(), name: d.job.name.clone(), payload: d.job.payload.clone(),
+                lease: Lease { id: d.job.id, claim_no: d.job.claim_no }, queue: q.clone(), group: d.job.group.clone(), name: d.job.name.clone(), payload: d.job.payload.clone(),
                 attempt: d.job.attempt, max_attempts: d.job.max_attempts, lease_until: now + lease_ms, steps: d.steps.clone(), signals: d.signals.clone(),
             })
         }
@@ -336,6 +354,7 @@ priv fn m_apply(mut m: Model, op: Op, now: i64) -> Reply needs { sql.Db, std.tes
         .PatchQueue { name, patch } => {
             let i = m_open(mut m, name)
             if patch.paused is .Set(to) { m.queues[i].paused = to }
+            if patch.max_active_per_group is .Set(to) { m.queues[i].per_group = to }
             if patch.max_active is .Set(to) { m.queues[i].max_active = to }
             if patch.rate is .Set(to) && to != m.queues[i].rate {
                 m.queues[i].rate = to
@@ -458,8 +477,18 @@ priv fn check_all(m: Model) needs { sql.Db, std.test.Asserts } fails { sql.Error
             ready: m_count(m, q.name, .Ready) + m_count(m, q.name, .Scheduled), scheduled: m_count(m, q.name, .Scheduled), active: m_count(m, q.name, .Active), waiting: m_count(m, q.name, .Waiting),
             completed: m_count(m, q.name, .Completed), failed: m_count(m, q.name, .Failed), cancelled: m_count(m, q.name, .Cancelled),
         }
-        assert got.counts == c && got.paused == q.paused && got.max_active == q.max_active && got.rate == q.rate
+        assert got.counts == c && got.paused == q.paused && got.max_active == q.max_active && got.max_active_per_group == q.per_group && got.rate == q.rate
     }
+    let grouped: i64 = 0
+    for row in m.jobs {
+        let j = row.d.job
+        if j.group is .Some(group) {
+            grouped += 1
+            let rank = if j.state is .Ready { rank_of(j.priority, j.run_at) } else { -1 }
+            assert sql"SELECT rank FROM group_jobs WHERE job_id = ${j.id} AND queue = ${j.queue} AND group_name = $group".scalar<i64>()? == rank
+        }
+    }
+    assert sql"SELECT count(*) FROM group_jobs".scalar<i64>()? == grouped
     let steps: u64 = 0
     let signals: u64 = 0
     let tries: u64 = 0
@@ -524,13 +553,14 @@ priv fn pick_job(mut d: Dice, now: i64) -> NewJob {
     }
     let kind: BackoffKind = if roll(mut d, 2) == 0 { .Fixed } else { .Exponential }
     NewJob {
-        queue: pick_queue(mut d), name: "n", payload: "[${roll(mut d, 100)}]", priority: roll(mut d, 3).to_i64() - 1, start,
+        queue: pick_queue(mut d), group: match roll(mut d, 3) { 0 => .None, 1 => .Some("A"), _ => .Some("B") }, name: "n", payload: "[${roll(mut d, 100)}]", priority: roll(mut d, 3).to_i64() - 1, start,
         max_attempts: 1 + roll(mut d, 4).to_i64(), backoff: Backoff { kind, base_ms: 100, max_ms: 350 }, unique,
     }
 }
 
 priv fn pick_patch(mut d: Dice) -> QueuePatch {
-    match roll(mut d, 3) {
+    match roll(mut d, 5) {
+        2 | 3 => QueuePatch { max_active_per_group: .Set { to: roll(mut d, 3).to_i64() } },
         0 => QueuePatch { paused: .Set { to: roll(mut d, 4) == 0 } },
         1 => QueuePatch { max_active: .Set { to: roll(mut d, 4).to_i64() } },
         _ => {

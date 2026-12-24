@@ -45,6 +45,23 @@ test("a batch is all or nothing, and lists page from the newest", async () => {
   assert.deepEqual((await client.jobs.list({ queue, name: "b", state: "ready" })).map((job) => job.id), [ids[1]]);
 });
 
+test("grouped enqueues, list filters and per-group limits", async () => {
+  const client = connect();
+  const queue = newQueue();
+  const group = "customer / 42";
+  const { id } = await client.enqueue({ queue, group });
+  await client.enqueueMany([{ queue, group }, { queue }, { queue, group: "other" }]);
+  assert.equal((await client.jobs.get(id))?.group, group);
+  assert.deepEqual((await client.jobs.list({ queue, group })).map(j => j.group), [group, group]);
+  assert.equal((await client.jobs.list({ queue }))[1]?.group, null);
+  await assert.rejects(client.jobs.list({ group }), code("invalid"));
+  assert.equal((await client.queues.get(queue)).maxActivePerGroup, 0);
+  await client.queues.update(queue, { maxActivePerGroup: 2 });
+  assert.equal((await client.queues.list()).find(q => q.name === queue)?.maxActivePerGroup, 2);
+  await client.queues.update(queue, { maxActivePerGroup: 0 });
+  assert.equal((await client.queues.get(queue)).maxActivePerGroup, 0);
+});
+
 test("cancel, retry and typed errors", async () => {
   const client = connect();
   const { id } = await client.enqueue({ queue: newQueue() });
@@ -79,6 +96,36 @@ test("a lost answer repeats an enqueue only with a unique key", async () => {
   assert.equal(network.sent.length, 1);
 });
 
+test("jobs added together share requests, and a bad one fails alone", async () => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const numbers = Array.from({ length: 200 }, (_, n) => n);
+  const answers = await Promise.allSettled(
+    numbers.map((n) => client.enqueue({ queue, payload: n, ...(n === 77 ? { delayMs: 1, runAt: 1 } : {}), ...(n === 78 ? { uniqueKey: "k" } : {}) })),
+  );
+  assert.ok(network.sent.length < 25, `${network.sent.length} requests`);
+  const bad = answers[77];
+  assert.ok(bad?.status === "rejected" && code("invalid")(bad.reason));
+  const ids = answers.flatMap((answer) => (answer.status === "fulfilled" ? [answer.value.id] : []));
+  assert.equal(new Set(ids).size, 199);
+  const added = await client.jobs.list({ queue, limit: 200 });
+  assert.equal(added.length, 199);
+  for (const n of [0, 76, 78, 199]) {
+    const answer = answers[n];
+    assert.ok(answer?.status === "fulfilled");
+    assert.equal((await client.jobs.get(answer.value.id))?.payload, n);
+  }
+
+  // Only the job with a key may be sent twice.
+  network.sent.length = 0;
+  network.fault = () => (network.sent.length <= 2 ? "unanswered" : undefined);
+  const other = newQueue();
+  const lost = await Promise.allSettled([client.enqueue({ queue: other }), client.enqueue({ queue: other }), client.enqueue({ queue: other, uniqueKey: "l" })]);
+  assert.deepEqual(lost.map((answer) => answer.status), ["rejected", "rejected", "fulfilled"]);
+  assert.equal((await client.jobs.list({ queue: other })).length, 3);
+});
+
 test("queues and schedules", async () => {
   const client = connect();
   const queue = newQueue();
@@ -90,11 +137,12 @@ test("queues and schedules", async () => {
   assert.equal((await client.queues.get(queue)).rateLimit, null);
 
   const name = newQueue();
-  await client.schedules.put(name, { cron: "0 9 * * 1-5", timezone: "Asia/Kolkata", job: { queue, name: "report" } });
+  await client.schedules.put(name, { cron: "0 9 * * 1-5", timezone: "Asia/Kolkata", job: { queue, name: "report", group: "reports" } });
   const schedule = (await client.schedules.list()).find((candidate) => candidate.name === name);
   assert.deepEqual([schedule?.cron, schedule?.everyMs, schedule?.timezone, schedule?.paused], ["0 9 * * 1-5", null, "Asia/Kolkata", false]);
+  assert.equal(schedule?.job.group, "reports");
   await client.schedules.run(name);
-  assert.deepEqual((await client.jobs.list({ queue })).map((job) => [job.name, job.schedule]), [["report", name]]);
+  assert.deepEqual((await client.jobs.list({ queue })).map((job) => [job.name, job.schedule, job.group]), [["report", name, "reports"]]);
   assert.equal((await client.queues.list()).find((candidate) => candidate.name === queue)?.counts.ready, 1);
   await client.schedules.delete(name);
   await assert.rejects(client.schedules.run(name), code("not_found"));

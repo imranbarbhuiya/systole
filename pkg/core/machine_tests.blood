@@ -8,15 +8,16 @@ const T: i64 = 1_000_000
 priv fn arrange(state: State) -> Lease needs { sql.Db, Zones } fails { sql.Error } {
     let start: Start = if state is .Scheduled { .After { delay_ms: 60_000 } } else { .Now }
     let after: Option<After> = if state is .Blocked { .Some(After { jobs: [put(T, NewJob { queue: "other" })?] }) } else { .None }
-    let id = put(T, NewJob { queue: "q", max_attempts: 1, start, after })?
+    let began = if state is .Held { T - 30_000 } else { T }
+    let id = put(began, NewJob { queue: "q", max_attempts: 1, start, after, on_lost: .Hold })?
     if state is .Ready | .Scheduled | .Blocked { return Lease { id, claim_no: 0 } }
-    let lease = take(T, "q")?.lease
+    let lease = take(began, "q")?.lease
     match state {
         .Waiting => { let _ = run(T, .Wait { lease, signal: .Some("go"), timeout_ms: 60_000 })? },
         .Completed => { let _ = finish_one(T, lease)? },
         .Failed => { let _ = run(T, .Fail { lease, error: "no", retry: .Policy })? },
         .Cancelled => { let _ = run(T, .Cancel { id })? },
-        .Held => { let _ = run(T, .Fail { lease, error: "no", retry: .Hold })? },
+        .Held => { let _ = tick(T)? },
         .Ready | .Active | .Scheduled | .Blocked => (),
     }
     lease

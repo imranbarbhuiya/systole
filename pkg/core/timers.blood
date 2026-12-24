@@ -38,7 +38,7 @@ priv fn expire_leases(mut g: Group) -> bool needs { sql.Db } fails { sql.Error }
         let due = due_jobs(ACTIVE, g.now_ms)?
         for h in due {
             let retry: Retry = if on_lost_of(h.on_lost) is .Hold { .Hold } else { .Policy }
-            let _ = end_attempt(mut g, h, "lease expired", retry)?
+            let _ = end_attempt(mut g, h, "lease expired", retry, h.wake_at)?
             let lane = open_lane(mut g, h.queue)?
             g.work[lane].expired += 1
         }

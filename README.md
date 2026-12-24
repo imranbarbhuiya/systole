@@ -54,11 +54,11 @@ new Worker(systole, {
 }).start();
 ```
 
-If your data is in Postgres, the client's [outbox](sdk/typescript/README.md#postgres-outbox) adds a job only if your transaction commits (from 0.3.0, not released yet).
+If your data is in Postgres, the client's [outbox](sdk/typescript/README.md#postgres-outbox) adds a job only if your transaction commits.
 
 With the [Rust client](sdk/rust/README.md), `cargo add systole`: the same client, worker and workflows for Tokio, with your own `serde` types.
 
-The [Python client and worker](sdk/python/README.md) work with plain functions and asyncio. Install with `pip install systole-client` and import from `systole_client` (from 0.3.0, not released yet).
+The [Python client and worker](sdk/python/README.md) work with plain functions and asyncio. Install with `pip install systole-client` and import from `systole_client`.
 
 From any other language, a worker is three calls: `POST /v1/claim`, do the work, `POST /v1/jobs/{id}/complete` or `/fail`. `GET /v1/events` tells it when to claim. The [HTTP API](docs/design.md#http-api) has every route.
 
@@ -100,7 +100,7 @@ Or name the jobs: `./systole enqueue publish --after 12,13`. If one of them fail
 
 ## A token for each app
 
-`SYSTOLE_TOKEN` opens everything. Give each app its own token instead, for its queues and for what it does there (from 0.3.0, not released yet):
+`SYSTOLE_TOKEN` opens everything. Give each app its own token instead, for its queues and for what it does there:
 
 ```sh
 ./systole token add shop --queue mail --queue 'billing-*' --access enqueue,read
@@ -110,7 +110,7 @@ This prints the token once. To the app, all other queues and their jobs don't ex
 
 ## Alerts
 
-Hear of jobs that failed for good or are held, in Slack, in Discord or at your own URL (from 0.3.0, not released yet):
+Hear of jobs that failed for good or are held, in Slack, in Discord or at your own URL:
 
 ```sh
 curl -X PUT http://127.0.0.1:7717/v1/alerts/ops -H 'content-type: application/json' \
@@ -121,7 +121,7 @@ The first failure is told at once, and what follows in one message a minute, wit
 
 ## Private data
 
-Finished jobs stay for a day, failed ones for a week. A queue can have times of its own, and can drop what is private sooner (from 0.3.0, not released yet):
+Finished jobs stay for a day, failed ones for a week. A queue can have times of its own, and can drop what is private sooner:
 
 ```sh
 curl -X PUT http://127.0.0.1:7717/v1/queues/mail -H 'content-type: application/json' \
@@ -132,7 +132,7 @@ Jobs in `mail` now lose their payload, result, steps and errors the moment they 
 
 ## Backups
 
-`./systole backup copy.db` downloads a checked copy of the database while jobs go on (from 0.3.0, not released yet). [Every night, to other storage, and how to restore](docs/backups.md).
+`./systole backup copy.db` downloads a checked copy of the database while jobs go on. [Every night, to other storage, and how to restore](docs/backups.md).
 
 ## What it promises
 

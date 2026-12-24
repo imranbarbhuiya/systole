@@ -4,7 +4,7 @@
 systole backup systole-copy.db
 ```
 
-This downloads a copy of the whole database from the running server (from 0.3.0, not released yet). Jobs go on meanwhile. The copy has every job that was confirmed before the backup began, and is checked before it is sent. It is an ordinary Systole database in one file.
+This downloads a copy of the whole database from the running server. Jobs go on meanwhile. The copy has every job that was confirmed before the backup began, and is checked before it is sent. It is an ordinary Systole database in one file.
 
 The command needs the server's own `SYSTOLE_TOKEN`, so start the server with one. An app's token can't take a backup. Set `SYSTOLE_URL` for a server elsewhere. The file gets its name only once all of it is on the disk, and an existing one is left alone unless you add `--force`.
 

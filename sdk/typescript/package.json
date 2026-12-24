@@ -1,6 +1,6 @@
 {
   "name": "systole",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Client and worker for Systole, a background job server",
   "license": "MIT",
   "repository": {

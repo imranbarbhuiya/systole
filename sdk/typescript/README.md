@@ -204,8 +204,6 @@ Throws unless your server signed the request within the last five minutes. Use t
 
 ## Postgres outbox
 
-From 0.3.0, which isn't released yet.
-
 An app that saves an order in its own Postgres and then calls `enqueue` can crash between the two, and the job is never added. With an outbox, the app writes the job to a table **in the same transaction** as the order. A relay sends it to Systole after the commit.
 
 ```ts

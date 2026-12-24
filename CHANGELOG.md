@@ -1,6 +1,6 @@
 # Changes
 
-## 0.3.0 (not released)
+## 0.3.0
 
 **Before you upgrade:** stop the server and copy the database with the files beside it (`systole.db*`). The first start of 0.3.0 changes the database, and older versions can't open it afterwards. Older servers refuse the new fields, so upgrade the server first. TypeScript clients before 0.3.0 can't read jobs that are `held` or `blocked`, so upgrade them before you use what makes such jobs.
 
@@ -30,6 +30,7 @@
 - **[Python client and worker](sdk/python/README.md)** for plain functions and asyncio. Install with `pip install systole-client`.
 - **Postgres outbox** for the TypeScript client, `systole/outbox`: add a job in the same transaction as your own data. [How it works](sdk/typescript/README.md#postgres-outbox).
 - **TypeScript client**: a finished result is always sent, even when the lease seems over, so work that still counts isn't repeated. A job state it doesn't know reads as `"unknown"` instead of making a whole list unreadable. The outbox takes `onLost`, `onDuplicate` and `after`. A slow answer to a claim no longer costs the lease. A sleep or a retry delay of more than ten years is an error that says so. Results may be exactly 1 MiB, and payloads in the outbox too.
+- Error messages of the TypeScript and Rust clients no longer quote the query of a request, which can have a unique key or a group in it.
 - **Rust client**: `retry_in` no longer turns a `fatal` error into one that is tried again. When a proxy refuses a result for its size, only that job fails, and for good. A handler no longer starts when its lease ran out before the claim was read.
 
 ## 0.2.0

@@ -1,5 +1,9 @@
 # Changes
 
+## 0.3.0 (not released)
+
+- **TypeScript client**: a finished result is always sent, even when the lease seems over, so work that still counts isn't repeated. A slow answer to a claim no longer costs the lease. A sleep or a retry delay of more than ten years is an error that says so. Results may be exactly 1 MiB.
+
 ## 0.2.0
 
 **Before you upgrade from 0.1.0:** stop the server and copy the database with the files beside it (`systole.db*`). The first start of 0.2.0 changes the database, and 0.1.0 can't open it afterwards. Upgrade the server before a client uses `group`. Everything else works between 0.1.0 and 0.2.0 clients and servers.

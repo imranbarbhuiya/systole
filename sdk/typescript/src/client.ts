@@ -209,7 +209,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
         rate_limit: rateLimit ? { limit: rateLimit.limit, per_ms: rateLimit.perMs } : rateLimit,
         push: settings.push,
       });
-      await this.#transport.call({ method: "PUT", path: `/v1/queues/${segment("queue", name)}`, body, repeatable: true });
+      await this.#transport.done({ method: "PUT", path: `/v1/queues/${segment("queue", name)}`, body, repeatable: true });
     },
   };
 
@@ -225,16 +225,16 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
         job: await this.#jobBody(schedule.job),
         paused: schedule.paused,
       });
-      await this.#transport.call({ method: "PUT", path: `/v1/schedules/${segment("schedule", name)}`, body, repeatable: true });
+      await this.#transport.done({ method: "PUT", path: `/v1/schedules/${segment("schedule", name)}`, body, repeatable: true });
     },
 
     delete: async (name: string): Promise<void> => {
-      await this.#transport.call({ method: "DELETE", path: `/v1/schedules/${segment("schedule", name)}`, repeatable: false });
+      await this.#transport.done({ method: "DELETE", path: `/v1/schedules/${segment("schedule", name)}`, repeatable: false });
     },
 
     /** Runs it now, on top of its usual times. */
     run: async (name: string): Promise<void> => {
-      await this.#transport.call({ method: "POST", path: `/v1/schedules/${segment("schedule", name)}/run`, repeatable: false });
+      await this.#transport.done({ method: "POST", path: `/v1/schedules/${segment("schedule", name)}/run`, repeatable: false });
     },
   };
 

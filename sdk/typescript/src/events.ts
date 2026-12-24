@@ -3,6 +3,8 @@ import { decode, type Json } from "./json.ts";
 import { backoff, delay, monotonic } from "./time.ts";
 
 const MAX_LIST = 7_000;
+/** The server's events are far shorter. */
+const MAX_LINE = 64 * 1024;
 
 export interface ServerEvent {
   event: string;
@@ -25,6 +27,7 @@ export class EventParser {
       const event = this.#line(line);
       if (event) events.push(event);
     }
+    if (this.#buffer.length > MAX_LINE) throw new Error("the event stream sent a line that is too long");
     return events;
   }
 

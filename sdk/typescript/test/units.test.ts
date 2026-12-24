@@ -19,6 +19,12 @@ test("events parse the same however the chunks fall", () => {
   }
 });
 
+test("an event line without an end stops the stream", () => {
+  const parser = new EventParser();
+  for (let i = 0; i < 4; i++) parser.push(" ".repeat(16 * 1024));
+  assert.throws(() => parser.push(" "), /too long/);
+});
+
 test("webhooks need the right secret, body, id and time", async () => {
   const key = Buffer.from("a very secret key of some length");
   const secret = `whsec_${key.toString("base64")}`;

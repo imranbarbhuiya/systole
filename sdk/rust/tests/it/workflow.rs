@@ -253,7 +253,7 @@ async fn a_parked_handler_is_dropped_and_can_neither_complete_nor_fail_its_job()
             .handle("swallows", move |(): (), ctx: Context| {
                 let after = after.clone();
                 async move {
-                    if ctx.sleep("s", ms(200)).await.is_err() {
+                    if ctx.sleep("s", ms(1_000)).await.is_err() {
                         after.add();
                         return Ok("wrong");
                     }
@@ -276,7 +276,7 @@ async fn a_parked_handler_is_dropped_and_can_neither_complete_nor_fail_its_job()
                 let left_behind = left_behind.clone();
                 async move {
                     let task = tokio::spawn(async move {
-                        let outcome = ctx.sleep("s", ms(200)).await;
+                        let outcome = ctx.sleep("s", ms(2_000)).await;
                         if let Err(Error::Stopped(reason)) = &outcome {
                             left_behind.push(*reason);
                         }
@@ -291,7 +291,8 @@ async fn a_parked_handler_is_dropped_and_can_neither_complete_nor_fail_its_job()
         let found = finished(&client, id).await;
         assert_eq!((found.result.get(), found.job.attempt, found.attempts.len()), ("\"right\"", 1, 0), "{}", found.job.name);
     }
-    assert_eq!((after.get(), left_behind.all()), (0, vec![StopReason::Parked]));
+    until("the task hears of it", async || left_behind.all() == [StopReason::Parked]).await;
+    assert_eq!(after.get(), 0);
     assert!(working.reports.kinds().is_empty());
 }
 

@@ -386,6 +386,7 @@ impl Client {
 #[must_use]
 pub struct JobFilter {
     queue: Option<String>,
+    group: Option<String>,
     state: Option<JobState>,
     name: Option<String>,
     before: Option<String>,
@@ -409,6 +410,17 @@ impl JobFilter {
     /// ```
     pub fn queue(mut self, queue: impl Into<String>) -> Self {
         self.queue = Some(queue.into());
+        self
+    }
+
+    /// Only jobs of this [`group`](NewJob::group). Groups belong to a queue, so set that too. A
+    /// server before 0.2 refuses it as [`Code::Invalid`].
+    ///
+    /// ```
+    /// let theirs = systole::JobFilter::new().queue("exports").group("customer-42");
+    /// ```
+    pub fn group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
         self
     }
 
@@ -456,6 +468,7 @@ impl JobFilter {
         use crate::error::percent_encode as encode;
         let pairs = [
             self.queue.as_deref().map(|queue| format!("queue={}", encode(queue))),
+            self.group.as_deref().map(|group| format!("group={}", encode(group))),
             self.state.map(|state| format!("state={state}")),
             self.name.as_deref().map(|name| format!("name={}", encode(name))),
             self.before.as_deref().map(|id| format!("before={}", encode(id))),
@@ -686,8 +699,8 @@ mod tests {
     #[test]
     fn filters_escape_their_values() {
         assert_eq!(JobFilter::new().path(), "/v1/jobs");
-        let filter = JobFilter::new().queue("a&b").state(JobState::Ready).before("7").limit(3);
-        assert_eq!(filter.path(), "/v1/jobs?queue=a%26b&state=ready&before=7&limit=3");
+        let filter = JobFilter::new().queue("a&b").group("c d").state(JobState::Ready).before("7").limit(3);
+        assert_eq!(filter.path(), "/v1/jobs?queue=a%26b&group=c%20d&state=ready&before=7&limit=3");
     }
 
     #[test]

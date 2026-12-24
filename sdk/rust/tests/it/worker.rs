@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use systole::{Backoff, Client, Context, Error, JobError, JobState, NewJob, StopReason, Worker};
+use systole::{Backoff, Client, Context, Error, JobError, JobState, NewJob, QueueSettings, StopReason, Worker};
 use tokio::sync::oneshot;
 use tokio::time::sleep;
 
@@ -84,6 +84,41 @@ async fn never_claims_more_than_its_free_slots() {
     assert_eq!(most.all().into_iter().max(), Some(3));
     let limits = limits.all();
     assert!(limits.len() > 1 && limits.iter().all(|fits| *fits), "{limits:?}");
+}
+
+/// The server holds back a full group, and its event says when there is room again.
+#[tokio::test]
+async fn a_busy_group_leaves_room_for_others() {
+    if std::env::var_os("SYSTOLE_OLD_SERVER").is_some() {
+        return; // `client::groups` checks what it does instead.
+    }
+    let server = Server::start().await;
+    let client = server.client();
+    client.update_queue("q", QueueSettings::new().max_active_per_group(1)).await.unwrap();
+    let busy = client.enqueue_many((0..4).map(|_| job("job").group("busy"))).await.unwrap();
+    let other = client.enqueue(job("job").group("other")).await.unwrap();
+    let (active, most, order) = (Counter::default(), Seen::new(), Seen::new());
+    let _working = work(&client, |worker| {
+        let (active, most, order) = (active.clone(), most.clone(), order.clone());
+        worker.poll_interval(NEVER).handle("job", move |(): (), ctx: Context| {
+            let (active, most, order) = (active.clone(), most.clone(), order.clone());
+            async move {
+                let group = ctx.info().group.clone().unwrap_or_default();
+                order.push(group.clone());
+                if group == "busy" {
+                    most.push(active.add());
+                    sleep(ms(100)).await;
+                    active.sub();
+                }
+                Ok(())
+            }
+        })
+    });
+    for added in busy.iter().chain([&other]) {
+        assert_eq!(finished(&client, &added.id).await.job.state, JobState::Completed);
+    }
+    assert_eq!(most.all(), [1; 4]);
+    assert!(order.all().iter().position(|group| group == "other") <= Some(1), "{:?}", order.all());
 }
 
 #[tokio::test]

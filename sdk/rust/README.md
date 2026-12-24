@@ -51,7 +51,7 @@ async fn main() -> Result<(), systole::Error> {
 
 **Retries.** Reads and other calls that are safe to repeat are tried again after a network failure. `enqueue` is only when the job has a `unique_key`: without one, a lost answer could mean two jobs, so you get the error and decide. The key blocks duplicates until its job finishes. If that could happen before the retry, set `unique_for` too. A call that never got a connection did nothing, so that is always tried again.
 
-**Groups.** `NewJob::group("customer-42")` with `QueueSettings::max_active_per_group(2)` keeps one customer from taking every worker. This needs server 0.2.
+**Groups.** `NewJob::group("customer-42")` with `QueueSettings::max_active_per_group(2)` keeps one customer from taking every worker. `JobFilter::new().queue("mail").group("customer-42")` lists their jobs. This needs server 0.2.
 
 ## Worker
 
@@ -132,3 +132,5 @@ The tests in the [repository](https://github.com/imranbarbhuiya/systole/tree/mai
 ```sh
 SYSTOLE_BIN=/path/to/systole cargo test
 ```
+
+Set `SYSTOLE_OLD_SERVER=1` as well for a server before 0.2.

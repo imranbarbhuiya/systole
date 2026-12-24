@@ -159,29 +159,37 @@ async fn queues_and_schedules() {
     assert_eq!(code(client.run_schedule("weekdays").await), Code::NotFound);
 }
 
-/// Servers before 0.2 refuse groups. Newer ones must give them back.
+/// Servers before 0.2 refuse groups, and leave them out of their answers. `SYSTOLE_OLD_SERVER` says
+/// that this is one, so that a new server can't pass for an old one.
 #[tokio::test]
 async fn groups() {
     let server = Server::start().await;
     let client = server.client();
-    match client.enqueue(NewJob::new("q").group("acme")).await {
-        Err(error) => {
-            assert_eq!(error.code(), Some(&Code::Invalid), "{error}");
-            let old = client.update_queue("q", QueueSettings::new().max_active_per_group(2)).await;
-            assert_eq!(code(old), Code::Invalid);
-            let id = client.enqueue(NewJob::new("q")).await.unwrap().id;
-            assert_eq!(get(&client, &id).await.job.group, None);
-            assert_eq!(client.queue("q").await.unwrap().max_active_per_group, 0);
-        }
-        Ok(added) => {
-            assert_eq!(get(&client, &added.id).await.job.group.as_deref(), Some("acme"));
-            client.update_queue("q", QueueSettings::new().max_active_per_group(2)).await.unwrap();
-            assert_eq!(client.queue("q").await.unwrap().max_active_per_group, 2);
-            client.put_schedule("s", NewSchedule::cron("@daily", NewJob::new("s").group("acme"))).await.unwrap();
-            client.run_schedule("s").await.unwrap();
-            assert_eq!(client.jobs(JobFilter::new().queue("s")).await.unwrap()[0].group.as_deref(), Some("acme"));
-        }
+    let in_group = || NewJob::new("q").group("customer / 42");
+    let cap = QueueSettings::new().max_active_per_group(2);
+    if std::env::var_os("SYSTOLE_OLD_SERVER").is_some() {
+        assert_eq!(code(client.enqueue(in_group()).await), Code::Invalid);
+        assert_eq!(code(client.update_queue("q", cap).await), Code::Invalid);
+        let id = client.enqueue(NewJob::new("q")).await.unwrap().id;
+        assert_eq!(get(&client, &id).await.job.group, None);
+        assert_eq!(client.queue("q").await.unwrap().max_active_per_group, 0);
+        return;
     }
+    let added = client.enqueue_many([in_group(), in_group(), NewJob::new("q"), NewJob::new("q").group("other")]).await.unwrap();
+    assert_eq!(get(&client, &added[0].id).await.job.group.as_deref(), Some("customer / 42"));
+    assert_eq!(get(&client, &added[2].id).await.job.group, None);
+    let theirs = client.jobs(JobFilter::new().queue("q").group("customer / 42")).await.unwrap();
+    assert_eq!(theirs.iter().map(|job| &job.id).collect::<Vec<_>>(), [&added[1].id, &added[0].id]);
+    assert_eq!(code(client.jobs(JobFilter::new().group("customer / 42")).await), Code::Invalid);
+
+    assert_eq!(client.queue("q").await.unwrap().max_active_per_group, 0);
+    client.update_queue("q", cap).await.unwrap();
+    assert_eq!(client.queue("q").await.unwrap().max_active_per_group, 2);
+
+    client.put_schedule("s", NewSchedule::cron("@daily", NewJob::new("s").group("acme"))).await.unwrap();
+    assert!(client.schedules().await.unwrap()[0].job.get().contains("\"group\":\"acme\""));
+    client.run_schedule("s").await.unwrap();
+    assert_eq!(client.jobs(JobFilter::new().queue("s")).await.unwrap()[0].group.as_deref(), Some("acme"));
 }
 
 #[tokio::test]

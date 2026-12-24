@@ -342,6 +342,12 @@ pub struct Job {
     pub group: Option<String>,
     /// The schedule that added it.
     pub schedule: Option<String>,
+    /// The W3C trace context it was added with. Always `None` before server 0.3.
+    pub traceparent: Option<String>,
+    /// Its payload, result, errors, steps and signals were removed, by
+    /// [`redact`](crate::Client::redact) or its queue's settings.
+    #[serde(default)]
+    pub redacted: bool,
     /// When it was added.
     #[serde(deserialize_with = "time")]
     pub created_at: SystemTime,
@@ -371,9 +377,10 @@ pub struct Job {
 pub struct JobDetail {
     /// What lists show too.
     pub job: Job,
-    /// What it was enqueued with.
+    /// What it was enqueued with. `null` if the job is [`redacted`](Job::redacted).
     pub payload: Json,
-    /// What its handler returned. `null` until then.
+    /// What its handler returned. `null` until then, and again once the job is
+    /// [`redacted`](Job::redacted). So parse it as an `Option` if that can happen.
     pub result: Json,
     /// The failed attempts, oldest first.
     pub attempts: Vec<Attempt>,
@@ -487,6 +494,15 @@ pub struct Queue {
     pub rate_limit: Option<RateLimit>,
     /// Where the server delivers its jobs, if it does.
     pub push: Option<Push>,
+    /// How long it keeps completed and cancelled jobs. `None` is the server's own setting.
+    #[serde(default, rename = "keep_done_ms", deserialize_with = "optional_duration")]
+    pub keep_done: Option<Duration>,
+    /// The same for failed jobs.
+    #[serde(default, rename = "keep_failed_ms", deserialize_with = "optional_duration")]
+    pub keep_failed: Option<Duration>,
+    /// How long after a job finished it is [redacted](crate::Client::redact). `None` is never.
+    #[serde(default, rename = "redact_after_ms", deserialize_with = "optional_duration")]
+    pub redact_after: Option<Duration>,
     /// How many jobs it holds.
     pub counts: Counts,
     /// Since when the oldest job that could run has been able to. `None` without one, and before server 0.2.
@@ -630,6 +646,7 @@ pub(crate) struct Claimed {
     pub(crate) after: Option<Vec<AwaitedJob>>,
     /// `None` if the server doesn't say.
     pub(crate) on_lost: Option<OnLost>,
+    pub(crate) traceparent: Option<String>,
 }
 
 /// `{"error":{"code","message"}}`, as a whole answer or as one entry of a batch.
@@ -657,6 +674,10 @@ mod tests {
     fn answers_of_older_and_newer_servers_read_the_same() {
         let old = detail("null", "").unwrap();
         assert_eq!((old.job.group, old.job.priority, old.job.on_lost, old.after), (None, -3, None, None));
+        assert_eq!((old.job.traceparent, old.job.redacted), (None, false));
+        let redacted = detail("null", r#","traceparent":"00-a-b-01","redacted":true"#).unwrap();
+        assert_eq!((redacted.job.traceparent.as_deref(), redacted.job.redacted), (Some("00-a-b-01"), true));
+        assert_eq!(redacted.result.parse::<Option<String>>().unwrap(), None);
         let waits = r#","on_lost":"ask","after":[{"id":"3","state":"paused","waiting":true},{"id":"4","state":null,"waiting":false}]"#;
         let waits = detail("null", waits).unwrap();
         assert_eq!(waits.job.on_lost, Some(OnLost::Unknown));
@@ -669,7 +690,11 @@ mod tests {
         let queue = r#"{"name":"q","paused":false,"max_active":0,"rate_limit":{"limit":1,"per_ms":9},"push":null,
             "counts":{"ready":0,"active":0,"waiting":0,"completed":0,"failed":0,"cancelled":0}}"#;
         assert_eq!(serde_json::from_str::<Queue>(queue).unwrap().max_active_per_group, 0);
-        assert_eq!(serde_json::from_str::<Queue>(queue).unwrap().oldest_ready_at, None);
+        let old = serde_json::from_str::<Queue>(queue).unwrap();
+        assert_eq!((old.oldest_ready_at, old.keep_done, old.keep_failed, old.redact_after), (None, None, None, None));
+        let kept = queue.replacen('{', r#"{"keep_done_ms":1000,"keep_failed_ms":null,"redact_after_ms":0,"#, 1);
+        let kept = serde_json::from_str::<Queue>(&kept).unwrap();
+        assert_eq!((kept.keep_done, kept.keep_failed, kept.redact_after), (Some(Duration::from_secs(1)), None, Some(Duration::ZERO)));
         let counts = serde_json::from_str::<Queue>(queue).unwrap().counts;
         assert_eq!((counts.held, counts.blocked), (0, 0));
         let capped = queue.replacen('{', r#"{"max_active_per_group":2,"oldest_ready_at":7,"surprise":1,"#, 1);

@@ -314,6 +314,24 @@ impl StdError for StopReason {}
 pub struct JobError {
     source: Box<dyn StdError + Send + Sync>,
     pub(crate) retry: Retry,
+    /// The type of the error before it was boxed.
+    pub(crate) kind: &'static str,
+}
+
+/// How an attempt ended. Only [`Failed`](Outcome::Failed) is an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Completed,
+    Failed,
+    Sleeping,
+    /// For a signal.
+    Waiting,
+    Held,
+    Cancelled,
+    /// Or an end that the server never heard of.
+    LeaseLost,
+    /// A worker that stops gave it back.
+    Released,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,6 +355,10 @@ pub(crate) enum Retry {
 pub type JobResult<T = ()> = Result<T, JobError>;
 
 impl JobError {
+    fn new<E: Into<Box<dyn StdError + Send + Sync>>>(error: E, retry: Retry) -> Self {
+        JobError { source: error.into(), retry, kind: std::any::type_name::<E>() }
+    }
+
     /// Fails the job for good, whatever attempts it has left.
     ///
     /// ```
@@ -345,7 +367,7 @@ impl JobError {
     /// assert_eq!(error.to_string(), "no such user");
     /// ```
     pub fn fatal(error: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
-        JobError { source: error.into(), retry: Retry::Never }
+        JobError::new(error, Retry::Never)
     }
 
     /// For a handler that can't tell whether its work happened, such as a payment request that got no
@@ -365,7 +387,7 @@ impl JobError {
     /// }
     /// ```
     pub fn outcome_unknown(error: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
-        JobError { source: error.into(), retry: Retry::Hold }
+        JobError::new(error, Retry::Hold)
     }
 
     /// Tries again after `delay` instead of the job's own backoff, if attempts are left. An error that
@@ -426,18 +448,17 @@ impl JobError {
 
 impl<E: Into<Box<dyn StdError + Send + Sync>>> From<E> for JobError {
     fn from(error: E) -> Self {
-        let source = error.into();
-        let mut cause: Option<&(dyn StdError + 'static)> = Some(&*source);
-        let mut retry = Retry::Backoff;
+        let mut error = JobError::new(error, Retry::Backoff);
+        let mut cause: Option<&(dyn StdError + 'static)> = Some(&*error.source);
         for _ in 0..32 {
-            let Some(error) = cause else { break };
-            if error.downcast_ref::<Error>().is_some_and(Error::permanent) {
-                retry = Retry::Never;
+            let Some(inner) = cause else { break };
+            if inner.downcast_ref::<Error>().is_some_and(Error::permanent) {
+                error.retry = Retry::Never;
                 break;
             }
-            cause = error.source();
+            cause = inner.source();
         }
-        JobError { source, retry }
+        error
     }
 }
 

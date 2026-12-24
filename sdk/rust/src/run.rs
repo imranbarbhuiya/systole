@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, RwLockReadGuard, oneshot, watch};
 use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::error::{Code, Error, JobError, StopReason, check_name, segment};
+use crate::error::{Code, Error, JobError, Outcome, StopReason, check_name, segment};
 use crate::model::{AwaitedJob, Claimed, JobState, Json, OnLost, State as Moved};
+use crate::spans::Attempt;
 use crate::time::{MAX_DELAY, MAX_TIME_MS, backoff, millis};
 use crate::transport::{Call, Transport};
 
@@ -48,6 +49,8 @@ pub struct JobInfo {
     /// What happens to it when its worker is lost: [`Hold`](OnLost::Hold) keeps it for a person instead
     /// of running it again. `None` before server 0.3.
     pub on_lost: Option<OnLost>,
+    /// The W3C trace context it was added with, such as `00-…-…-01`. Pass it on to be part of its trace.
+    pub traceparent: Option<String>,
 }
 
 /// What a handler can do with its job. Clones belong to the same run of the job.
@@ -230,10 +233,13 @@ impl Context {
         let result = match unsaved {
             Some(result) => result,
             None => {
-                let value = tokio::select! {
-                    biased;
-                    reason = run.left_behind() => return Err(Error::Stopped(reason).into()),
-                    value = work => value?,
+                let value = {
+                    let span = run.span.step(key);
+                    tokio::select! {
+                        biased;
+                        reason = run.left_behind() => return Err(Error::Stopped(reason).into()),
+                        value = span.run(work) => value.inspect_err(|error| span.failed(error))?,
+                    }
                 };
                 let result = Json::new(&value).map_err(|source| Error::decode(format!("the result of step {key:?}"), source))?;
                 lock(&run.state).unsaved.insert(key.to_owned(), result.clone());
@@ -331,6 +337,7 @@ impl Context {
 pub(crate) struct Run {
     pub(crate) info: JobInfo,
     pub(crate) lease: String,
+    pub(crate) span: Attempt,
     transport: Arc<Transport>,
     lease_for: Duration,
     /// When the lease ends, the server holds the job and still takes calls from us.
@@ -357,6 +364,8 @@ pub(crate) struct Run {
     gone: watch::Sender<Option<StopReason>>,
     /// Set when the handler's future has been dropped or has returned.
     handler_over: watch::Sender<bool>,
+    /// The job is parked until a signal, and not only for a time.
+    awaits_signal: AtomicBool,
     /// The handler has heard of a shutdown.
     told: AtomicBool,
     check_now: Notify,
@@ -424,16 +433,31 @@ struct WaitBody<'a> {
 
 impl Run {
     pub(crate) fn new(transport: Arc<Transport>, claimed: Claimed, lease_for: Duration, asked_at: Instant) -> (Arc<Self>, Json) {
-        let Claimed { id, lease, queue, name, payload, group, attempt, max_attempts, lease_until, steps, signals, after, on_lost } =
-            claimed;
+        let Claimed {
+            id,
+            lease,
+            queue,
+            name,
+            payload,
+            group,
+            attempt,
+            max_attempts,
+            lease_until,
+            steps,
+            signals,
+            after,
+            on_lost,
+            traceparent,
+        } = claimed;
         let state = State {
             steps: steps.into_iter().map(|step| (step.key, step.result)).collect(),
             signals: signals.into_iter().map(|signal| (signal.name, signal.payload)).collect(),
             ..State::default()
         };
         let run = Run {
-            info: JobInfo { id, queue, name, group, attempt, max_attempts, after, on_lost },
+            info: JobInfo { id, queue, name, group, attempt, max_attempts, after, on_lost, traceparent },
             lease,
+            span: Attempt::default(),
             transport,
             lease_for,
             outlives_lease: on_lost == Some(OnLost::Hold),
@@ -450,6 +474,7 @@ impl Run {
             stop: watch::Sender::new(None),
             gone: watch::Sender::new(None),
             handler_over: watch::Sender::new(false),
+            awaits_signal: AtomicBool::new(false),
             told: AtomicBool::new(false),
             check_now: Notify::new(),
             confirmed: Notify::new(),
@@ -642,6 +667,7 @@ impl Run {
             let left = deadline.saturating_sub(run.server_now()).max(1);
             match run.wait(signal.as_deref(), left).await {
                 Ok(()) => {
+                    run.awaits_signal.store(signal.is_some(), Ordering::Release);
                     run.end(StopReason::Parked);
                     Ok(StopReason::Parked)
                 }
@@ -662,6 +688,16 @@ impl Run {
     /// Why the job is not ours any more.
     pub(crate) fn gone(&self) -> Option<StopReason> {
         *self.gone.borrow()
+    }
+
+    /// How an attempt ended whose job is gone.
+    pub(crate) fn outcome(&self) -> Outcome {
+        match self.gone() {
+            Some(StopReason::Parked) if self.awaits_signal.load(Ordering::Acquire) => Outcome::Waiting,
+            Some(StopReason::Parked) => Outcome::Sleeping,
+            Some(StopReason::Cancelled) => Outcome::Cancelled,
+            _ => Outcome::LeaseLost,
+        }
     }
 
     async fn until_gone(&self) -> StopReason {
@@ -751,7 +787,7 @@ impl Run {
     }
 
     /// Leaves the job for a person, because nobody knows whether its work happened.
-    pub(crate) async fn hold(&self, error: &str) -> Result<(), Error> {
+    pub(crate) async fn hold(&self, error: &str) -> Result<Outcome, Error> {
         #[derive(Serialize)]
         struct Body<'a> {
             lease: &'a str,
@@ -761,9 +797,10 @@ impl Run {
         self.be_quiet().await;
         match self.last_call("fail", &Body { lease: &self.lease, error, hold: true }).await {
             Err(refusal) if refusal.code() == Some(&Code::Invalid) => {
-                self.fail(&format!("{error}\n(Failed for good, because this server can't hold jobs)"), false, None).await
+                let error = format!("{error}\n(Failed for good, because this server can't hold jobs)");
+                self.fail(&error, false, None).await.map(|()| Outcome::Failed)
             }
-            answer => answer,
+            answer => answer.map(|()| Outcome::Held),
         }
     }
 

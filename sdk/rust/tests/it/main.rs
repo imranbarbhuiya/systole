@@ -6,5 +6,7 @@ mod client;
 mod crash;
 mod harness;
 mod outcomes;
+#[cfg(feature = "tracing")]
+mod spans;
 mod worker;
 mod workflow;

@@ -70,6 +70,10 @@ pub struct PushedJob {
     pub attempt: u32,
     /// What it was enqueued with.
     pub payload: Json,
+    /// The W3C trace context it was enqueued with. The signature doesn't cover this header, so only
+    /// use it for tracing. [`verify_parts`](Webhook::verify_parts) leaves it `None`.
+    #[serde(skip)]
+    pub traceparent: Option<String>,
 }
 
 /// Why a request was refused. Answer it with `401` or `400`, and don't act on it.
@@ -157,11 +161,14 @@ impl Webhook {
     /// ```
     pub fn verify(&self, headers: &HeaderMap, body: &[u8]) -> Result<PushedJob, WebhookError> {
         let text = |name| headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or_default();
-        self.verify_parts(text("webhook-id"), text("webhook-timestamp"), text("webhook-signature"), body)
+        let mut job = self.verify_parts(text("webhook-id"), text("webhook-timestamp"), text("webhook-signature"), body)?;
+        job.traceparent = Some(text("traceparent").to_owned()).filter(|header| !header.is_empty());
+        Ok(job)
     }
 
     /// The same for a framework without [`http::HeaderMap`]: takes the headers `webhook-id`,
-    /// `webhook-timestamp` and `webhook-signature`, empty if missing.
+    /// `webhook-timestamp` and `webhook-signature`, empty if missing. Read `traceparent` yourself if you
+    /// need it.
     ///
     /// ```
     /// # fn f(webhook: systole::Webhook) -> Result<(), systole::WebhookError> {
@@ -245,7 +252,9 @@ mod tests {
             headers.insert(name, value.parse().unwrap());
         }
         let both = Webhook::new("whsec_b2xk").unwrap().or_secret(secret.trim_end_matches('=')).unwrap();
-        assert!(both.verify(&headers, BODY.as_bytes()).is_ok());
+        assert_eq!(both.verify(&headers, BODY.as_bytes()).unwrap().traceparent, None);
+        headers.insert("traceparent", "00-a-b-01".parse().unwrap());
+        assert_eq!(both.verify(&headers, BODY.as_bytes()).unwrap().traceparent.as_deref(), Some("00-a-b-01"));
         assert!(matches!(both.verify(&HeaderMap::new(), BODY.as_bytes()), Err(WebhookError::MissingHeader("webhook-id"))));
 
         let other = Webhook::new("whsec_b2xk").unwrap();

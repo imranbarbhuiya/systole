@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use systole::{Backoff, Client, Context, Error, JobError, JobState, NewJob, QueueSettings, StopReason, Worker};
+use systole::{Backoff, Client, Code, Context, Error, JobError, JobState, NewJob, QueueSettings, StopReason, Worker};
 use tokio::sync::oneshot;
 use tokio::time::sleep;
 
@@ -772,4 +772,29 @@ fn settings_are_checked() {
     assert!(worker().queue("q").shutdown_timeout(Duration::MAX).build().is_err());
     assert!(worker().queue("q").stop_grace(Duration::MAX).build().is_err());
     assert!(worker().queue("q").name("host").build().is_ok_and(|worker| worker.name() == "host"));
+}
+
+#[tokio::test]
+async fn a_result_of_exactly_1_mib_fits_and_one_that_is_redacted_at_once_is_null() {
+    if older_than(3) {
+        return;
+    }
+    let server = Server::start().await;
+    let client = server.client();
+    let _working = work(&client, |worker| worker.handle("echo", |text: String, _| async move { Ok(text) }));
+    // Two quotes come on top.
+    let largest = "x".repeat(1024 * 1024 - 2);
+    let added = client.enqueue(job("echo").payload(&largest)).await.unwrap();
+    let found = finished(&client, &added.id).await;
+    assert_eq!((found.job.state, found.result.get().len()), (JobState::Completed, 1024 * 1024));
+    let refused = client.enqueue(job("echo").payload(&format!("{largest}x"))).await.unwrap_err();
+    assert_eq!(refused.code(), Some(&Code::Invalid));
+    let refused = client.enqueue(job("echo").payload(&largest.repeat(2))).await.unwrap_err();
+    assert_eq!(refused.code(), Some(&Code::TooLarge));
+
+    client.update_queue("q", QueueSettings::new().redact_after(Duration::ZERO)).await.unwrap();
+    let added = client.enqueue(job("echo").payload("private")).await.unwrap();
+    let found = finished(&client, &added.id).await;
+    assert_eq!((found.job.state, found.job.redacted, found.result.get()), (JobState::Completed, true, "null"));
+    assert_eq!(found.result.parse::<Option<String>>().unwrap(), None);
 }

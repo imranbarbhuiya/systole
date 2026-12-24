@@ -47,6 +47,7 @@ async fn main() -> Result<(), systole::Error> {
 | `job(id)`, `jobs(filter)`, `cancel(id)`, `retry(id)` | |
 | `run_job(id)` | Start a delayed job now, or one that waits for its next retry |
 | `settle(id, &result)` | Complete a held job by hand |
+| `redact(id)` | Remove the private data of a finished job |
 | `job_by_key(queue, key)`, `run_by_key(queue, key)`, `cancel_by_key(queue, key)` | The same for the job that has a `unique_key` now |
 | `queues()`, `queue(name)`, `update_queue(name, settings)` | Pause, cap, rate limit or push |
 | `schedules()`, `put_schedule(name, schedule)`, `delete_schedule(name)`, `run_schedule(name)` | Cron or fixed interval |
@@ -64,6 +65,27 @@ The next two need server 0.3. Older ones refuse these options as `Code::Invalid`
 **Replace a waiting job.** With `unique_key("digest:42").on_duplicate(OnDuplicate::Replace)`, a job that has this key and that no worker has had yet gets the new values, and the answer says `replaced`. Otherwise nothing changes, as without the option. The last write wins: a call that is repeated after a lost answer can undo values that somebody else wrote in between.
 
 **Run a job after others.** `after([a.id, b.id], When::Completed)` keeps a job `Blocked` until all of them have completed. If one fails or is cancelled, it stays blocked, because a retry can still complete that one. With `When::Finished` it runs however they ended, and its handler sees that in `ctx.info().after`. `after` can't go with a delay or in a schedule. `enqueue_many_then` adds a job after a whole batch. It is repeated after a lost answer only if every job and the last one have a `unique_key`.
+
+### Remove private data
+
+This needs server 0.3 too.
+
+```rust
+use std::time::Duration;
+use systole::QueueSettings;
+
+# async fn f(client: systole::Client, id: &str) -> Result<(), systole::Error> {
+client.redact(id).await?;
+
+let day = Duration::from_secs(86_400);
+let settings = QueueSettings::new().redact_after(Duration::ZERO).keep_done(day).keep_failed(day * 7);
+client.update_queue("mail", settings).await?;
+# Ok(()) }
+```
+
+Redacting removes the payload, result, errors, steps and signals of a finished job for good. The job stays in lists and counts, with `redacted: true`, and can't be retried. With `redact_after` a queue does it by itself, that long after a job finished. With zero it happens at once, so the result of such a job always reads as `null`: parse it as an `Option`, or save it somewhere else.
+
+`keep_done` and `keep_failed` say when the queue deletes its jobs. `None` turns any of the three off again.
 
 ## Worker
 
@@ -154,9 +176,79 @@ let job = webhook.verify(&headers, body)?;
 
 It refuses a request unless your server signed it within the last five minutes. Use the raw body.
 
+`job.traceparent` has the trace context of the job, if it was added with one.
+
+## Tracing
+
+With the `tracing` feature, one trace shows the request that added a job and every attempt that ran it. Needs server 0.3, since older ones refuse a job with a `traceparent`.
+
+The spans are those of the [`tracing`](https://docs.rs/tracing) crate, with the names and fields that [`tracing-opentelemetry`](https://docs.rs/tracing-opentelemetry) turns into OpenTelemetry's. A few lines in your app carry the trace to the server and back. They are in your app because OpenTelemetry's crates change their types every few months, and this way you choose their versions.
+
+```sh
+cargo add systole --features tracing
+cargo add tracing tracing-subscriber tracing-opentelemetry opentelemetry opentelemetry_sdk
+```
+
+```rust
+# #[cfg(feature = "tracing")] mod app {
+use std::collections::HashMap;
+
+use opentelemetry::{propagation::TextMapPropagator, trace::TracerProvider};
+use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider};
+use systole::{Client, TraceContext};
+use tracing::Span;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_subscriber::layer::SubscriberExt;
+
+struct Otel;
+
+impl TraceContext for Otel {
+    fn traceparent(&self, span: &Span) -> Option<String> {
+        let mut headers = HashMap::new();
+        TraceContextPropagator::new().inject_context(&span.context(), &mut headers);
+        headers.remove("traceparent")
+    }
+
+    fn set_parent(&self, span: &Span, traceparent: &str) {
+        let headers = HashMap::from([("traceparent".to_owned(), traceparent.to_owned())]);
+        let _ = span.set_parent(TraceContextPropagator::new().extract(&headers));
+    }
+}
+
+pub fn start() -> Result<Client, Box<dyn std::error::Error>> {
+    let provider = SdkTracerProvider::builder().build(); // add your exporter here
+    let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("my-app"));
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))?;
+    Ok(Client::builder().tracing(Otel).build()?)
+}
+# }
+# #[cfg(feature = "tracing")] app::start().unwrap();
+```
+
+The client's workers are traced too. Without the feature or without `.tracing(…)`, there are no spans.
+
+| Span | Kind | Around |
+|---|---|---|
+| `send {queue}` | producer | One `enqueue` |
+| `create {queue}` | producer | Each job of an `enqueue_many` or `enqueue_many_then` |
+| `send {queue}` | client | The request of such a batch. It links to its jobs |
+| `process {queue}` | consumer | One attempt, as a child of the span that added the job |
+| `step {key}` | internal | A step that really runs, not one that was saved |
+
+In a handler, the attempt is the current span, so your own spans go under it. A task that you spawn needs [`in_current_span`](https://docs.rs/tracing/latest/tracing/trait.Instrument.html) for that, as always. The attempt's `systole.job.outcome` says how it ended. `failed` is the only one that is an error, and it has the exception. The others are `completed`, `sleeping`, `waiting`, `held`, `cancelled`, `released` when a worker that stops gave the job back, and `lease_lost`. A workflow that wakes up is a new span in the same trace.
+
+- **What is in a span:** the queue, the job's id and name, the attempt, the worker, step keys and the text of errors. Never payloads, results, groups or unique keys. So keep private data out of names and error messages.
+- **Your own `NewJob::traceparent`** wins. That job gets no producer span. A handler reads it as `ctx.info().traceparent`, also without the feature.
+- **`tracestate` is dropped**, because the server doesn't store it. Baggage isn't sent either.
+- **Sampling** follows the span that added the job, with the usual parent-based sampler.
+- **Filters:** the spans have the target `systole` and the level `INFO`, and exceptions are events of the level `ERROR`. If a filter hides them, jobs still belong to your own span, but attempts aren't seen.
+- **A subscriber that panics** never fails or repeats a job.
+- **Names may still change.** They follow the [messaging conventions](https://opentelemetry.io/docs/specs/semconv/messaging/messaging-spans/) of version 1.46, which aren't stable yet.
+
 ## Features and versions
 
 - `rustls-tls` (default): `https` servers, with the operating system's certificates. Building it needs a C compiler. Without it, `default-features = false`, the client only speaks `http`.
+- `tracing`: spans, as above. Off by default.
 - Needs Rust 1.88 or newer. Raising that is a minor release.
 - Works with servers from 0.1.0. It ignores answer fields it doesn't know.
 

@@ -8,6 +8,11 @@ mod events;
 mod job;
 mod model;
 mod run;
+#[cfg(not(feature = "tracing"))]
+#[path = "no_spans.rs"]
+mod spans;
+#[cfg(feature = "tracing")]
+mod spans;
 mod time;
 mod transport;
 mod webhook;
@@ -21,5 +26,7 @@ pub use model::{
     RateLimit, Schedule, Signal, Step,
 };
 pub use run::{Context, JobInfo};
+#[cfg(feature = "tracing")]
+pub use spans::TraceContext;
 pub use webhook::{PushedJob, Webhook, WebhookError};
 pub use worker::{Worker, WorkerBuilder, WorkerError, WorkerErrorKind};

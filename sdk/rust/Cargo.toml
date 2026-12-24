@@ -16,6 +16,8 @@ include = ["/src", "/examples", "/README.md", "/LICENSE"]
 default = ["rustls-tls"]
 # `https` servers, with the operating system's certificates.
 rustls-tls = ["reqwest/rustls"]
+# Spans for jobs, attempts and steps, for OpenTelemetry.
+tracing = ["dep:tracing"]
 
 [dependencies]
 base64 = "0.23"
@@ -27,10 +29,16 @@ serde = { version = "1.0.219", features = ["derive"] }
 serde_json = { version = "1.0.140", features = ["raw_value"] }
 sha2 = "0.11"
 tokio = { version = "1.45", features = ["macros", "rt", "sync", "time"] }
+tracing = { version = "0.1.41", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 anyhow = "1"
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "testing"] }
 tokio = { version = "1.45", features = ["io-util", "net", "process", "rt-multi-thread", "signal"] }
+tracing = { version = "0.1.41", default-features = false }
+tracing-opentelemetry = { version = "0.34", default-features = false }
+tracing-subscriber = { version = "0.3.22", default-features = false, features = ["registry"] }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -10,6 +10,7 @@ use serde::de::Error as _;
 use crate::error::{Code, Error, MAX_NAME, check_name, check_text, percent_encode, segment};
 use crate::job::{NewJob, When};
 use crate::model::{Enqueued, EnqueuedThen, Job, JobDetail, JobState, Jobs, Queue, Queues, Schedule, Schedules, State};
+use crate::spans::Tracer;
 use crate::time::millis;
 use crate::transport::{Call, Transport};
 
@@ -36,6 +37,7 @@ const MAX_BATCH: usize = 1_000;
 #[derive(Clone)]
 pub struct Client {
     pub(crate) transport: Arc<Transport>,
+    pub(crate) tracer: Tracer,
 }
 
 impl fmt::Debug for Client {
@@ -65,6 +67,8 @@ pub struct ClientBuilder {
     token: Option<String>,
     timeout: Duration,
     retries: u32,
+    #[cfg(feature = "tracing")]
+    tracing: Option<Arc<dyn crate::TraceContext>>,
 }
 
 impl fmt::Debug for ClientBuilder {
@@ -118,6 +122,24 @@ impl ClientBuilder {
         self
     }
 
+    /// Makes spans with the [`tracing`](https://docs.rs/tracing) crate for jobs that are added, for each
+    /// attempt and for each step that runs. `context` carries the trace from one to the other:
+    /// [`TraceContext`](crate::TraceContext) shows how. Workers of this client do the same.
+    ///
+    /// ```
+    /// # struct Otel;
+    /// # impl systole::TraceContext for Otel {
+    /// #     fn traceparent(&self, _: &tracing::Span) -> Option<String> { None }
+    /// #     fn set_parent(&self, _: &tracing::Span, _: &str) {}
+    /// # }
+    /// let builder = systole::Client::builder().tracing(Otel);
+    /// ```
+    #[cfg(feature = "tracing")]
+    pub fn tracing(mut self, context: impl crate::TraceContext) -> Self {
+        self.tracing = Some(Arc::new(context));
+        self
+    }
+
     /// Checks the settings. It does not connect yet.
     ///
     /// ```
@@ -132,7 +154,12 @@ impl ClientBuilder {
             Some(token) => Some(token),
             None => variable("SYSTOLE_TOKEN")?,
         };
-        Ok(Client { transport: Transport::new(&url, token.as_deref(), self.timeout, self.retries)? })
+        let transport = Transport::new(&url, token.as_deref(), self.timeout, self.retries)?;
+        #[cfg(feature = "tracing")]
+        let tracer = self.tracing.map(|context| Tracer::new(context, transport.base())).unwrap_or_default();
+        #[cfg(not(feature = "tracing"))]
+        let tracer = Tracer;
+        Ok(Client { transport, tracer })
     }
 }
 
@@ -164,7 +191,14 @@ impl Client {
     /// # Ok(()) }
     /// ```
     pub fn builder() -> ClientBuilder {
-        ClientBuilder { url: None, token: None, timeout: Duration::from_secs(10), retries: 3 }
+        ClientBuilder {
+            url: None,
+            token: None,
+            timeout: Duration::from_secs(10),
+            retries: 3,
+            #[cfg(feature = "tracing")]
+            tracing: None,
+        }
     }
 
     /// Adds a job.
@@ -180,9 +214,12 @@ impl Client {
     /// let added = client.enqueue(NewJob::new("mail").name("welcome").unique_key("welcome:42")).await?;
     /// # Ok(()) }
     /// ```
-    pub async fn enqueue(&self, job: NewJob) -> Result<Enqueued, Error> {
+    pub async fn enqueue(&self, mut job: NewJob) -> Result<Enqueued, Error> {
         job.check()?;
-        self.transport.call(Call::post("/v1/jobs").body(&job)?.repeatable(job.repeatable())).await
+        let adding = self.tracer.add(&mut job);
+        let outcome = self.transport.call(Call::post("/v1/jobs").body(&job)?.repeatable(job.repeatable())).await;
+        adding.ended(&outcome, |added: &Enqueued| std::iter::once(added.id.as_str()));
+        outcome
     }
 
     /// Adds up to 1,000 jobs, all or none. The answers are in the same order.
@@ -195,16 +232,20 @@ impl Client {
     /// # Ok(()) }
     /// ```
     pub async fn enqueue_many(&self, jobs: impl IntoIterator<Item = NewJob>) -> Result<Vec<Enqueued>, Error> {
-        let batch = Batch { jobs: jobs.into_iter().collect(), then: None };
+        let mut batch = Batch { jobs: jobs.into_iter().collect(), then: None };
         if batch.jobs.is_empty() {
             return Ok(Vec::new());
         }
+        batch.check()?;
+        let adding = self.tracer.add_all(batch.jobs.iter_mut());
         let sent = batch.jobs.len();
         let read = |text: &[u8]| {
             let Jobs { jobs } = serde_json::from_slice(text)?;
             all_of(jobs, sent)
         };
-        self.transport.call_with(batch.call()?, read).await
+        let outcome = self.transport.call_with(batch.call()?, read).await;
+        adding.ended(&outcome, |added: &Vec<Enqueued>| added.iter().map(|job| job.id.as_str()));
+        outcome
     }
 
     /// Like [`enqueue_many`](Client::enqueue_many), with one more job that runs after all of them.
@@ -227,12 +268,16 @@ impl Client {
             return Ok(EnqueuedThen { jobs: Vec::new(), then: self.enqueue(then).await? });
         }
         let sent = jobs.len();
-        let batch = Batch { jobs, then: Some(Then { job: then, when }) };
+        let mut batch = Batch { jobs, then: Some(Then { job: then, when }) };
+        batch.check()?;
+        let adding = self.tracer.add_all(batch.jobs.iter_mut().chain(batch.then.iter_mut().map(|then| &mut then.job)));
         let read = |text: &[u8]| {
             let EnqueuedThen { jobs, then } = serde_json::from_slice(text)?;
             Ok(EnqueuedThen { jobs: all_of(jobs, sent)?, then })
         };
-        self.transport.call_with(batch.call()?, read).await
+        let outcome = self.transport.call_with(batch.call()?, read).await;
+        adding.ended(&outcome, |added: &EnqueuedThen| added.jobs.iter().chain([&added.then]).map(|job| job.id.as_str()));
+        outcome
     }
 
     /// Sends a signal to a job. It is kept if the job isn't waiting for it yet. The first one with a
@@ -377,8 +422,22 @@ impl Client {
         self.state(Call::post(format!("/v1/jobs/{}/settle", segment("job id", id)?)).body(&Body { result })?).await
     }
 
+    /// Removes the payload, result, errors, steps and signals of a finished job for good. The job stays
+    /// in lists and counts, and says that it is [`redacted`](Job::redacted). Doing it twice changes
+    /// nothing. [`QueueSettings::redact_after`] does it for every job of a queue. Needs server 0.3.
+    ///
+    /// ```
+    /// # async fn f(client: systole::Client) -> Result<(), systole::Error> {
+    /// client.redact("42").await?;
+    /// assert!(client.job("42").await?.is_some_and(|found| found.job.redacted));
+    /// # Ok(()) }
+    /// ```
+    pub async fn redact(&self, id: &str) -> Result<JobState, Error> {
+        self.state(Call::post(format!("/v1/jobs/{}/redact", segment("job id", id)?)).repeatable(true)).await
+    }
+
     /// Runs a failed, cancelled, completed or held job again, with all its attempts. A failed or
-    /// cancelled one goes on from its saved steps.
+    /// cancelled one goes on from its saved steps. One that is [`redacted`](Job::redacted) can't run again.
     ///
     /// ```
     /// # async fn f(client: systole::Client) -> Result<(), systole::Error> {
@@ -504,13 +563,19 @@ struct Then {
 }
 
 impl Batch {
-    fn call(&self) -> Result<Call, Error> {
+    fn all(&self) -> impl Iterator<Item = &NewJob> {
+        self.jobs.iter().chain(self.then.iter().map(|then| &then.job))
+    }
+
+    fn check(&self) -> Result<(), Error> {
         if self.jobs.len() > MAX_BATCH {
             return Err(Error::InvalidInput(format!("at most {MAX_BATCH} jobs at a time, not {}", self.jobs.len())));
         }
-        let all = || self.jobs.iter().chain(self.then.iter().map(|then| &then.job));
-        all().try_for_each(NewJob::check)?;
-        Ok(Call::post("/v1/jobs/batch").body(self)?.repeatable(all().all(NewJob::repeatable)))
+        self.all().try_for_each(NewJob::check)
+    }
+
+    fn call(&self) -> Result<Call, Error> {
+        Ok(Call::post("/v1/jobs/batch").body(self)?.repeatable(self.all().all(NewJob::repeatable)))
     }
 }
 
@@ -643,6 +708,12 @@ pub struct QueueSettings {
     rate_limit: Option<Option<NewRateLimit>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     push: Option<Option<NewPush>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep_done_ms: Option<Option<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep_failed_ms: Option<Option<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redact_after_ms: Option<Option<i64>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -665,6 +736,9 @@ impl fmt::Debug for QueueSettings {
             .field("max_active_per_group", &self.max_active_per_group)
             .field("rate_limit", &self.rate_limit)
             .field("push", &self.push.as_ref().map(|push| push.as_ref().map(|push| &push.url)))
+            .field("keep_done_ms", &self.keep_done_ms)
+            .field("keep_failed_ms", &self.keep_failed_ms)
+            .field("redact_after_ms", &self.redact_after_ms)
             .finish()
     }
 }
@@ -751,6 +825,41 @@ impl QueueSettings {
         self.push = Some(None);
         self
     }
+
+    /// How long the queue keeps completed and cancelled jobs before it deletes them. `None` goes back to
+    /// the server's own setting. Needs server 0.3, as do the next two.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// let a_day = systole::QueueSettings::new().keep_done(Duration::from_secs(86_400));
+    /// let default = systole::QueueSettings::new().keep_done(None);
+    /// ```
+    pub fn keep_done(mut self, time: impl Into<Option<Duration>>) -> Self {
+        self.keep_done_ms = Some(time.into().map(millis));
+        self
+    }
+
+    /// The same for failed jobs.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// let a_week = systole::QueueSettings::new().keep_failed(Duration::from_secs(7 * 86_400));
+    /// ```
+    pub fn keep_failed(mut self, time: impl Into<Option<Duration>>) -> Self {
+        self.keep_failed_ms = Some(time.into().map(millis));
+        self
+    }
+
+    /// [Redacts](Client::redact) each job this long after it finished. With zero it happens at once, so
+    /// the result of such a job always reads as `null`. `None` stops it.
+    ///
+    /// ```
+    /// let private = systole::QueueSettings::new().redact_after(std::time::Duration::ZERO);
+    /// ```
+    pub fn redact_after(mut self, time: impl Into<Option<Duration>>) -> Self {
+        self.redact_after_ms = Some(time.into().map(millis));
+        self
+    }
 }
 
 /// A schedule for [`Client::put_schedule`].
@@ -834,6 +943,9 @@ mod tests {
         assert_eq!(json(&QueueSettings::new()), "{}");
         let settings = QueueSettings::new().no_rate_limit().max_active_per_group(2).no_push();
         assert_eq!(json(&settings), r#"{"max_active_per_group":2,"rate_limit":null,"push":null}"#);
+        let settings = QueueSettings::new().keep_done(Duration::from_secs(1)).keep_failed(None).redact_after(Duration::ZERO);
+        assert_eq!(json(&settings), r#"{"keep_done_ms":1000,"keep_failed_ms":null,"redact_after_ms":0}"#);
+        assert_eq!(json(&NewJob::new("q").traceparent("00-a-b-01")), r#"{"queue":"q","traceparent":"00-a-b-01"}"#);
         let schedule = NewSchedule::every(Duration::from_secs(1), NewJob::new("q"));
         assert_eq!(json(&schedule), r#"{"every_ms":1000,"job":{"queue":"q"}}"#);
     }

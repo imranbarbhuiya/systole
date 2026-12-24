@@ -14,10 +14,11 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::client::Client;
 use crate::completer::Completer;
-use crate::error::{Error, JobError, JobResult, MAX_NAME, Retry, StopReason, check_name};
+use crate::error::{Error, JobError, JobResult, MAX_NAME, Outcome, Retry, StopReason, check_name};
 use crate::events::{Hint, listen};
 use crate::model::{Claimed, Jobs, Json};
 use crate::run::{Context, JobInfo, Run, lock};
+use crate::spans::Tracer;
 use crate::time::{MAX_DELAY, backoff, millis, random};
 use crate::transport::{Call, Transport};
 
@@ -356,7 +357,16 @@ impl WorkerBuilder {
         if let Some((name, time)) = times.into_iter().find(|(_, time)| *time > MAX_DELAY) {
             return invalid(format!("the {name} must be at most ten years, not {time:?}"));
         }
-        let shared = Shared { transport: client.transport, handlers, stop_grace, on_error, wake: Notify::new(), live: Mutex::default() };
+        let shared = Shared {
+            transport: client.transport,
+            tracer: client.tracer,
+            worker: settings.name.clone(),
+            handlers,
+            stop_grace,
+            on_error,
+            wake: Notify::new(),
+            live: Mutex::default(),
+        };
         Ok(Worker { shared: Arc::new(shared), settings })
     }
 }
@@ -374,6 +384,9 @@ fn encode<R: Serialize>(result: &R) -> JobResult<Json> {
 /// What the claiming loop, the event stream and the running jobs share.
 struct Shared {
     transport: Arc<Transport>,
+    tracer: Tracer,
+    /// The worker's name.
+    worker: String,
     handlers: HashMap<String, Handler>,
     stop_grace: Duration,
     on_error: OnError,
@@ -520,6 +533,7 @@ impl Worker {
                         // Only a handler that blocks its thread, or a server that doesn't answer, gets here.
                         for run in lock(&shared.live).values() {
                             shared.report(Some(run), WorkerErrorKind::Stuck);
+                            run.span.end(Outcome::LeaseLost);
                         }
                         return;
                     }
@@ -610,7 +624,10 @@ impl Shared {
                 // The answer to the claim may have taken longer than the lease.
                 run.confirm_lease().await;
                 let ending = match run.stop_reason() {
-                    None => self.handle(&run, payload).await,
+                    None => {
+                        run.span.start(&self.tracer, &run.info, &self.worker);
+                        self.handle(&run, payload).await
+                    }
                     Some(_) => Ending::NotStarted,
                 };
                 let done = matches!(&ending, Ending::Returned(Ok(_)));
@@ -629,13 +646,14 @@ impl Shared {
                     None => self.finish(&run, ending, &completer).await,
                 }
             }
-            None => run.put_back().await,
+            None => run.put_back().await.map(|()| Outcome::Released),
         };
+        run.span.end(outcome.as_ref().map_or_else(|_| run.outcome(), |outcome| *outcome));
         if let Some(error) = run.take_unanswered() {
             return self.report(Some(&run), WorkerErrorKind::Server(error));
         }
         match outcome {
-            Ok(()) | Err(Error::Stopped(StopReason::Parked | StopReason::Cancelled | StopReason::Shutdown)) => {}
+            Ok(_) | Err(Error::Stopped(StopReason::Parked | StopReason::Cancelled | StopReason::Shutdown)) => {}
             Err(Error::Stopped(_)) => self.report(Some(&run), WorkerErrorKind::LeaseLost),
             Err(error) => self.report(Some(&run), WorkerErrorKind::Server(error)),
         }
@@ -647,7 +665,8 @@ impl Shared {
         };
         let context = Context::new(Arc::clone(run));
         // A task of its own, so that a panic stays in it. The handler is called in there too.
-        let mut task = AbortOnDrop(tokio::spawn(async move { handler(payload, context).await }));
+        let span = run.span.inside();
+        let mut task = AbortOnDrop(tokio::spawn(async move { span.run(async { handler(payload, context).await }).await }));
         let mut stop = run.stop_changes();
         let mut drop_at = None;
         loop {
@@ -674,16 +693,16 @@ impl Shared {
     }
 
     /// Tells the server how it went. The job is still ours.
-    async fn finish(&self, run: &Arc<Run>, ending: Ending, completer: &Completer) -> Result<(), Error> {
+    async fn finish(&self, run: &Arc<Run>, ending: Ending, completer: &Completer) -> Result<Outcome, Error> {
         let error = match ending {
             Ending::Returned(Ok(result)) => match completer.complete(run, result).await {
                 // The work is done, so running it again would only repeat it.
                 Err(error) if error.permanent() => JobError::fatal(format!("the result can't be saved: {error}")),
-                outcome => return outcome,
+                outcome => return outcome.map(|()| Outcome::Completed),
             },
             Ending::Returned(Err(mut error)) if run.told_of_shutdown() && !matches!(error.retry, Retry::Never | Retry::Hold) => {
                 if !run.held_when_lost() {
-                    return run.put_back().await;
+                    return run.put_back().await.map(|()| Outcome::Released);
                 }
                 // Cut off in the middle. For a job that must not silently run twice, that is as good as lost.
                 error.retry = Retry::Hold;
@@ -691,13 +710,14 @@ impl Shared {
             }
             Ending::Returned(Err(error)) => error,
             Ending::Dropped if run.held_when_lost() => JobError::outcome_unknown("the worker shut down before the handler was done"),
-            Ending::Dropped | Ending::NotStarted => return run.put_back().await,
+            Ending::Dropped | Ending::NotStarted => return run.put_back().await.map(|()| Outcome::Released),
             Ending::Stuck => {
                 // It still runs. Nobody else may start before the lease ends.
                 self.report(Some(run), WorkerErrorKind::Stuck);
-                return Ok(());
+                return Ok(Outcome::LeaseLost);
             }
         };
+        run.span.failed(&error);
         let mut text = error.describe();
         let (retry, retry_in) = match error.retry {
             Retry::Backoff => (true, None),
@@ -714,7 +734,7 @@ impl Shared {
             }
         };
         self.report(Some(run), WorkerErrorKind::Failed(error));
-        run.fail(&text, retry, retry_in).await
+        run.fail(&text, retry, retry_in).await.map(|()| Outcome::Failed)
     }
 
     fn report(&self, run: Option<&Arc<Run>>, kind: WorkerErrorKind) {
@@ -731,7 +751,9 @@ fn ending(returned: Result<JobResult<Json>, JoinError>) -> Ending {
         Err(error) => match error.try_into_panic() {
             Ok(panic) => {
                 let message = panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str));
-                Ending::Returned(Err(format!("the handler panicked: {}", message.unwrap_or("no message")).into()))
+                let mut error = JobError::from(format!("the handler panicked: {}", message.unwrap_or("no message")));
+                error.kind = "panic";
+                Ending::Returned(Err(error))
             }
             Err(_) => Ending::Dropped,
         },
@@ -746,6 +768,7 @@ struct Over<'a> {
 
 impl Drop for Over<'_> {
     fn drop(&mut self) {
+        self.run.span.end(Outcome::LeaseLost);
         self.run.close();
         lock(&self.shared.live).remove(&self.run.lease);
     }

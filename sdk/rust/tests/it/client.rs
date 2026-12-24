@@ -284,3 +284,55 @@ async fn answers_that_are_not_the_servers() {
     let error = client.enqueue(NewJob::new("q")).await.unwrap_err();
     assert!(matches!(error, Error::Network { sent: true, .. }), "{error:?}");
 }
+
+#[tokio::test]
+async fn a_finished_job_can_be_redacted() {
+    let server = Server::start().await;
+    let client = server.client();
+    let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    if older_than(3) {
+        let added = client.enqueue(NewJob::new("q")).await.unwrap();
+        assert_eq!(code(client.enqueue(NewJob::new("q").traceparent(header)).await), Code::Invalid);
+        assert_eq!(code(client.update_queue("q", QueueSettings::new().redact_after(Duration::ZERO)).await), Code::Invalid);
+        assert_eq!(code(client.redact(&added.id).await), Code::NotFound);
+        return;
+    }
+    let added = client.enqueue(NewJob::new("q").payload("private").traceparent(header)).await.unwrap();
+    assert_eq!(code(client.redact(&added.id).await), Code::Conflict);
+    assert_eq!(code(client.enqueue(NewJob::new("q").traceparent("no")).await), Code::Invalid);
+    client.cancel(&added.id).await.unwrap();
+    let before = get(&client, &added.id).await;
+    assert_eq!((before.job.redacted, before.payload.get()), (false, r#""private""#));
+    assert_eq!(client.redact(&added.id).await.unwrap(), JobState::Cancelled);
+    assert_eq!(client.redact(&added.id).await.unwrap(), JobState::Cancelled);
+    let after = get(&client, &added.id).await;
+    assert_eq!((after.job.redacted, after.job.traceparent.as_deref(), after.payload.get()), (true, Some(header), "null"));
+    assert_eq!(after.payload.parse::<Option<String>>().unwrap(), None);
+    assert!(client.jobs(JobFilter::new()).await.unwrap()[0].redacted);
+    assert_eq!(code(client.retry(&added.id).await), Code::Conflict);
+
+    let settings =
+        QueueSettings::new().keep_done(Duration::from_secs(60)).keep_failed(Duration::from_secs(120)).redact_after(Duration::ZERO);
+    client.update_queue("q", settings).await.unwrap();
+    let queue = client.queue("q").await.unwrap();
+    assert_eq!((queue.keep_done, queue.keep_failed), (Some(Duration::from_secs(60)), Some(Duration::from_secs(120))));
+    assert_eq!(queue.redact_after, Some(Duration::ZERO));
+    client.update_queue("q", QueueSettings::new().keep_done(None).redact_after(None)).await.unwrap();
+    let queue = client.queue("q").await.unwrap();
+    assert_eq!((queue.keep_done, queue.keep_failed, queue.redact_after), (None, Some(Duration::from_secs(120)), None));
+}
+
+#[tokio::test]
+async fn a_lost_answer_repeats_a_redact() {
+    if older_than(3) {
+        return;
+    }
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    let client = network.client();
+    let added = client.enqueue(NewJob::new("q")).await.unwrap();
+    client.cancel(&added.id).await.unwrap();
+    network.fault_once("/redact", Fault::Unanswered);
+    assert_eq!(client.redact(&added.id).await.unwrap(), JobState::Cancelled);
+    assert_eq!(network.count("/redact"), 2);
+}

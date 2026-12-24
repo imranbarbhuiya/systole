@@ -27,9 +27,9 @@ use crate::time::{millis, unix_millis};
 #[derive(Debug, Clone, Serialize)]
 #[must_use = "a job does nothing until it is enqueued"]
 pub struct NewJob {
-    queue: String,
+    pub(crate) queue: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     payload: Option<Json>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,6 +54,8 @@ pub struct NewJob {
     on_lost: Option<OnLost>,
     #[serde(skip_serializing_if = "Option::is_none")]
     after: Option<After>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) traceparent: Option<String>,
     /// Why the payload is not JSON. Reported when the job is sent, so that calls can be chained.
     #[serde(skip)]
     broken: Option<String>,
@@ -120,6 +122,7 @@ impl NewJob {
             on_duplicate: None,
             on_lost: None,
             after: None,
+            traceparent: None,
             broken: None,
         }
     }
@@ -278,6 +281,19 @@ impl NewJob {
     /// ```
     pub fn after(mut self, jobs: impl IntoIterator<Item = impl Into<String>>, when: When) -> Self {
         self.after = Some(After { jobs: jobs.into_iter().map(Into::into).collect(), when });
+        self
+    }
+
+    /// The W3C trace context that the job belongs to. A handler finds it in
+    /// [`JobInfo::traceparent`](crate::JobInfo::traceparent). With the `tracing` feature the client can
+    /// set it by itself, and one that you give wins. Not in a schedule. Needs server 0.3.
+    ///
+    /// ```
+    /// let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    /// let job = systole::NewJob::new("mail").traceparent(header);
+    /// ```
+    pub fn traceparent(mut self, traceparent: impl Into<String>) -> Self {
+        self.traceparent = Some(traceparent.into());
         self
     }
 

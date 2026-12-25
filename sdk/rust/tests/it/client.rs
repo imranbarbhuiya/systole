@@ -415,11 +415,19 @@ async fn concurrent_enqueues_isolate_forbidden_and_proxy_413_and_preserve_order_
         if req.path == "/v1/jobs/batch" { Fault::Instead(answer("413 Payload Too Large", "<html>too large</html>")) } else { Fault::None }
     });
     let client = Client::builder().url(format!("http://127.0.0.1:{}", network.port)).token(TOKEN).retries(0).build().unwrap();
-    let (a, b) = tokio::join!(client.enqueue(NewJob::new("q").payload(&10u32)), client.enqueue(NewJob::new("q").payload(&20u32)));
+    // Three concurrent callers: first uses the direct /v1/jobs fast path, the other two share a /v1/jobs/batch
+    // that hits proxy 413 and splits until each /v1/jobs succeeds.
+    let (a, b, c) = tokio::join!(
+        client.enqueue(NewJob::new("q").payload(&10u32)),
+        client.enqueue(NewJob::new("q").payload(&20u32)),
+        client.enqueue(NewJob::new("q").payload(&30u32)),
+    );
     let a = a.unwrap();
     let b = b.unwrap();
+    let c = c.unwrap();
     assert_eq!(get(&client, &a.id).await.payload.parse::<u32>().unwrap(), 10);
     assert_eq!(get(&client, &b.id).await.payload.parse::<u32>().unwrap(), 20);
+    assert_eq!(get(&client, &c.id).await.payload.parse::<u32>().unwrap(), 30);
     assert!(network.count("/v1/jobs/batch") >= 1);
 
     // 3. Batch results map back to the exact caller in order (catches reversed batch results).
@@ -485,7 +493,7 @@ async fn concurrent_enqueues_isolate_forbidden_and_proxy_413_and_preserve_order_
 #[test]
 fn enqueue_recovers_after_runtime_drops_with_waiting_call() {
     // Point B: dropping a current-thread runtime while an enqueue is scheduled must not wedge the Client.
-    let server_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let server_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let server = server_rt.block_on(Server::start());
     let client = server.client();
 
@@ -508,5 +516,315 @@ fn enqueue_recovers_after_runtime_drops_with_waiting_call() {
         .expect("second runtime enqueue hung after first runtime dropped")
         .expect("second runtime enqueue failed");
     assert!(!res.id.is_empty());
+    drop(server);
+}
+
+#[test]
+fn enqueue_cross_runtime_idle_and_drop_guards() {
+    use tokio::sync::oneshot;
+    // Covers #3 (dropped direct caller wakes queued caller), P3 (waiting caller on runtime B does not hang
+    // when runtime A finishes a batch and sits idle between block_on calls), and P6 (RequestGuard releases
+    // full slots when a runtime drops, and BatchGuard reports outcome_unknown=true when dropped mid-send).
+    let server_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let server = server_rt.block_on(Server::start());
+
+    // 0. #3 (direct fast path + dropped direct caller releases slot and wakes queued caller):
+    {
+        let net = server_rt.block_on(Network::to(&server));
+        let gates: std::sync::Arc<std::sync::Mutex<Vec<oneshot::Sender<()>>>> = Default::default();
+        let gates_c = gates.clone();
+        net.fault(move |req| {
+            if req.path == "/v1/jobs" && req.body.contains("direct-slot") {
+                let (tx, rx) = oneshot::channel();
+                gates_c.lock().unwrap().push(tx);
+                Fault::Slow(rx)
+            } else {
+                Fault::None
+            }
+        });
+        let client = Client::builder().url(format!("http://127.0.0.1:{}", net.port)).token(TOKEN).retries(0).build().unwrap();
+        server_rt.block_on(async {
+            // Single idle enqueue uses /v1/jobs directly.
+            let single = client.enqueue(NewJob::new("d-q").payload(&"single-direct")).await.unwrap();
+            assert!(!single.id.is_empty());
+            assert_eq!(net.count("/v1/jobs/batch"), 0);
+
+            // Fill all 4 slots (slot 0 is direct caller; slots 1..3 are spawned batch tasks).
+            let mut holders = Vec::new();
+            for i in 0..4u32 {
+                let c = client.clone();
+                holders.push(tokio::spawn(async move { c.enqueue(NewJob::new("d-q").payload(&format!("direct-slot-{i}"))).await }));
+                let target = i as usize + 1;
+                for _ in 0..200 {
+                    if gates.lock().unwrap().len() >= target {
+                        break;
+                    }
+                    tokio::time::sleep(ms(5)).await;
+                }
+            }
+            assert_eq!(gates.lock().unwrap().len(), 4);
+            // Queue caller 5 behind the 4 full slots, then drop caller 0 (the direct caller).
+            let c5 = client.clone();
+            let fifth = tokio::spawn(async move { c5.enqueue(NewJob::new("d-q").payload(&"woken-by-direct-drop")).await });
+            tokio::time::sleep(ms(20)).await;
+            holders[0].abort();
+            let added = tokio::time::timeout(Duration::from_secs(3), fifth)
+                .await
+                .expect("queued caller hung after direct caller dropped")
+                .unwrap()
+                .expect("queued caller failed");
+            assert!(!added.id.is_empty());
+            for tx in gates.lock().unwrap().drain(..) {
+                let _ = tx.send(());
+            }
+            for h in holders.into_iter().skip(1) {
+                let _ = h.await;
+            }
+        });
+    }
+
+    // 1. P3: Runtime B does not hang when Runtime A finishes its batches and goes idle (NOT dropped).
+    {
+        let net = server_rt.block_on(Network::to(&server));
+        let gates: std::sync::Arc<std::sync::Mutex<Vec<oneshot::Sender<()>>>> = Default::default();
+        let gates_c = gates.clone();
+        net.fault(move |req| {
+            if req.path == "/v1/jobs" && req.body.contains("p3-slot") {
+                let (tx, rx) = oneshot::channel();
+                gates_c.lock().unwrap().push(tx);
+                Fault::Slow(rx)
+            } else {
+                Fault::None
+            }
+        });
+        let client = Client::builder().url(format!("http://127.0.0.1:{}", net.port)).token(TOKEN).retries(0).build().unwrap();
+        let rt_a = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt_b = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        // Start 4 requests on rt_a to fill all 4 request slots, while keeping rt_a polling in a background thread.
+        let c_a = client.clone();
+        let gates_a = gates.clone();
+        let (a_filled_tx, a_filled_rx) = std::sync::mpsc::channel();
+        let (a_release_tx, a_release_rx) = std::sync::mpsc::channel();
+        let (a_idle_tx, a_idle_rx) = std::sync::mpsc::channel();
+        let (a_done_tx, a_done_rx) = std::sync::mpsc::channel();
+        let thread_a = std::thread::spawn(move || {
+            rt_a.block_on(async {
+                let mut holders = Vec::new();
+                for i in 0..4u32 {
+                    let c = c_a.clone();
+                    holders.push(tokio::spawn(async move { c.enqueue(NewJob::new("p3-q").payload(&format!("p3-slot-{i}"))).await }));
+                    let target = i as usize + 1;
+                    for _ in 0..200 {
+                        if gates_a.lock().unwrap().len() >= target {
+                            break;
+                        }
+                        tokio::time::sleep(ms(5)).await;
+                    }
+                }
+                assert_eq!(gates_a.lock().unwrap().len(), 4);
+                a_filled_tx.send(()).unwrap();
+                a_release_rx.recv().unwrap();
+                for tx in gates_a.lock().unwrap().drain(..) {
+                    let _ = tx.send(());
+                }
+                for h in holders {
+                    h.await.unwrap().unwrap();
+                }
+            });
+            // rt_a is now IDLE (not dropped!) between block_on calls.
+            a_idle_tx.send(()).unwrap();
+            a_done_rx.recv().unwrap();
+            drop(rt_a);
+        });
+
+        a_filled_rx.recv().unwrap();
+        // Queue a caller on rt_b while all 4 slots are busy on rt_a.
+        let c_b = client.clone();
+        let thread_b = std::thread::spawn(move || {
+            rt_b.block_on(async {
+                let fut = c_b.enqueue(NewJob::new("p3-q").payload(&"from-rt-b"));
+                tokio::pin!(fut);
+                // Poll once via select so the caller registers in state.queue before rt_a releases.
+                let mut first = None;
+                tokio::select! {
+                    biased;
+                    res = &mut fut => first = Some(res),
+                    () = tokio::time::sleep(ms(40)) => {}
+                }
+                a_release_tx.send(()).unwrap();
+                a_idle_rx.recv().unwrap();
+                let res = match first {
+                    Some(r) => r,
+                    None => tokio::time::timeout(Duration::from_secs(3), fut).await.expect("rt_b caller hung while rt_a sat idle"),
+                };
+                res.expect("rt_b enqueue failed")
+            })
+        });
+        let added = thread_b.join().unwrap();
+        assert!(!added.id.is_empty());
+        a_done_tx.send(()).unwrap();
+        thread_a.join().unwrap();
+    }
+
+    // 2. P6 (RequestGuard): dropping a runtime holding all 4 in-flight spawned batch requests frees slots for rt2.
+    {
+        let net = server_rt.block_on(Network::to(&server));
+        let direct_gate: std::sync::Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>> = Default::default();
+        let gates: std::sync::Arc<std::sync::Mutex<Vec<oneshot::Sender<()>>>> = Default::default();
+        let dg = direct_gate.clone();
+        let gates_c = gates.clone();
+        net.fault(move |req| {
+            if req.path == "/v1/jobs" && req.body.contains("rg-direct") {
+                let (tx, rx) = oneshot::channel();
+                *dg.lock().unwrap() = Some(tx);
+                Fault::Slow(rx)
+            } else if req.path == "/v1/jobs" && req.body.contains("rg-slot") {
+                let (tx, rx) = oneshot::channel();
+                gates_c.lock().unwrap().push(tx);
+                Fault::Slow(rx)
+            } else {
+                Fault::None
+            }
+        });
+        let client = Client::builder().url(format!("http://127.0.0.1:{}", net.port)).token(TOKEN).retries(0).build().unwrap();
+        let rt1 = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt1.block_on(async {
+            // Hold 1 direct slot so the next 3 callers take spawned RequestGuard slots.
+            let c0 = client.clone();
+            let direct_task = tokio::spawn(async move { c0.enqueue(NewJob::new("rg-q").payload(&"rg-direct")).await });
+            for _ in 0..200 {
+                if direct_gate.lock().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(ms(5)).await;
+            }
+            assert!(direct_gate.lock().unwrap().is_some());
+            for i in 0..3u32 {
+                let c = client.clone();
+                tokio::spawn(async move {
+                    let _ = c.enqueue(NewJob::new("rg-q").payload(&format!("rg-slot-{i}"))).await;
+                });
+                let target = i as usize + 1;
+                for _ in 0..200 {
+                    if gates.lock().unwrap().len() >= target {
+                        break;
+                    }
+                    tokio::time::sleep(ms(5)).await;
+                }
+            }
+            assert_eq!(gates.lock().unwrap().len(), 3);
+            // Finish the direct caller, then take the 4th slot with another spawned RequestGuard task.
+            direct_gate.lock().unwrap().take().unwrap().send(()).unwrap();
+            direct_task.await.unwrap().unwrap();
+            let c4 = client.clone();
+            tokio::spawn(async move {
+                let _ = c4.enqueue(NewJob::new("rg-q").payload(&"rg-slot-3")).await;
+            });
+            for _ in 0..200 {
+                if gates.lock().unwrap().len() >= 4 {
+                    break;
+                }
+                tokio::time::sleep(ms(5)).await;
+            }
+            assert_eq!(gates.lock().unwrap().len(), 4);
+        });
+        // Drop rt1 while all 4 request slots are held strictly by spawned send_batch RequestGuards.
+        drop(rt1);
+        gates.lock().unwrap().clear();
+
+        let rt2 = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let res = rt2
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), client.enqueue(NewJob::new("rg-q").payload(&"after-rg-drop"))).await
+            })
+            .expect("RequestGuard did not release request slots after rt1 dropped")
+            .expect("enqueue after rt1 drop failed");
+        assert!(!res.id.is_empty());
+    }
+
+    // 3. P6 (BatchGuard sent=true): dropping a runtime mid-batch answers a foreign caller with outcome_unknown=true.
+    {
+        let net = server_rt.block_on(Network::to(&server));
+        let slot_gates: std::sync::Arc<std::sync::Mutex<Vec<oneshot::Sender<()>>>> = Default::default();
+        let batch_gate: std::sync::Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>> = Default::default();
+        let batch_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sg = slot_gates.clone();
+        let bg = batch_gate.clone();
+        let bs = batch_seen.clone();
+        net.fault(move |req| {
+            if req.path == "/v1/jobs" && req.body.contains("bg-slot") {
+                let (tx, rx) = oneshot::channel();
+                sg.lock().unwrap().push(tx);
+                Fault::Slow(rx)
+            } else if req.path == "/v1/jobs/batch" && req.body.contains("foreign-in-batch") {
+                let (tx, rx) = oneshot::channel();
+                *bg.lock().unwrap() = Some(tx);
+                bs.store(true, std::sync::atomic::Ordering::Release);
+                Fault::Slow(rx)
+            } else {
+                Fault::None
+            }
+        });
+        let client = Client::builder().url(format!("http://127.0.0.1:{}", net.port)).token(TOKEN).retries(0).build().unwrap();
+        let rt1 = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt2 = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        // Fill all 4 slots on rt1.
+        rt1.block_on(async {
+            for i in 0..4u32 {
+                let c = client.clone();
+                tokio::spawn(async move {
+                    let _ = c.enqueue(NewJob::new("bg-q").payload(&format!("bg-slot-{i}"))).await;
+                });
+                let target = i as usize + 1;
+                for _ in 0..200 {
+                    if slot_gates.lock().unwrap().len() >= target {
+                        break;
+                    }
+                    tokio::time::sleep(ms(5)).await;
+                }
+            }
+            assert_eq!(slot_gates.lock().unwrap().len(), 4);
+        });
+
+        // Push foreign caller into state.queue on rt2 without polling further, then stop polling rt2.
+        let mut foreign_fut = Box::pin(client.enqueue(NewJob::new("bg-q").payload(&"foreign-in-batch")));
+        rt2.block_on(async {
+            tokio::select! {
+                biased;
+                _ = &mut foreign_fut => panic!("foreign caller should wait while all 4 slots are busy"),
+                () = tokio::time::sleep(ms(20)) => {}
+            }
+        });
+
+        // On rt1, enqueue a companion caller and free one slot so rt1's spawned send_batch picks up both.
+        rt1.block_on(async {
+            let c = client.clone();
+            tokio::spawn(async move {
+                let _ = c.enqueue(NewJob::new("bg-q").payload(&"companion-a")).await;
+            });
+            tokio::task::yield_now().await;
+            if let Some(tx) = slot_gates.lock().unwrap().pop() {
+                let _ = tx.send(());
+            }
+            for _ in 0..200 {
+                if batch_seen.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(ms(5)).await;
+            }
+            assert!(batch_seen.load(std::sync::atomic::Ordering::Acquire), "batch with foreign caller was not sent");
+        });
+
+        // Drop rt1 while /v1/jobs/batch is in flight -> BatchGuard must answer foreign caller with outcome_unknown=true.
+        drop(rt1);
+        let err = rt2
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), foreign_fut).await })
+            .expect("foreign caller did not receive BatchGuard reply")
+            .expect_err("foreign caller should get an error when rt1 drops mid-batch");
+        assert!(err.outcome_unknown(), "BatchGuard dropped mid-send must report outcome_unknown=true, got: {err:?}");
+    }
+
     drop(server);
 }

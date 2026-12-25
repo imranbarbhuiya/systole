@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use serde::de::Error as _;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use crate::error::{Code, Error};
 use crate::job::NewJob;
@@ -23,6 +24,8 @@ struct Item {
     /// Serialized `NewJob` JSON bytes.
     body: Bytes,
     reply: oneshot::Sender<Result<Enqueued, Error>>,
+    /// Set once popped into an in-flight batch so this caller never schedules a foreign batch.
+    taken: Arc<AtomicBool>,
 }
 
 struct State {
@@ -32,7 +35,7 @@ struct State {
 }
 
 /// Sends concurrent `Client::enqueue` calls in shared `/v1/jobs/batch` requests without waiting on a
-/// timer to fill a batch.
+/// timer to fill a batch. When idle, sends directly on the caller's own task with zero spawns.
 #[derive(Clone)]
 pub(crate) struct Enqueuer {
     inner: Arc<Inner>,
@@ -42,6 +45,8 @@ struct Inner {
     transport: Arc<Transport>,
     repeatable: bool,
     state: Mutex<State>,
+    /// Wakes queued callers on their own runtime whenever a request slot frees up or a guard drops.
+    slot_free: Notify,
 }
 
 impl Enqueuer {
@@ -51,36 +56,83 @@ impl Enqueuer {
                 transport,
                 repeatable,
                 state: Mutex::new(State { queue: VecDeque::new(), requests: 0, scheduled: false }),
+                slot_free: Notify::new(),
             }),
         }
     }
 
     pub(crate) async fn add(&self, job: &NewJob) -> Result<Enqueued, Error> {
         let json = serde_json::to_vec(job).map_err(|source| Error::decode("the request", source))?;
-        let (reply, answer) = oneshot::channel();
-        let should_schedule = {
+        let body: Bytes = json.into();
+        let direct = {
             let mut state = lock(&self.inner.state);
-            state.queue.push_back(Item { body: json.into(), reply });
-            if !state.scheduled && state.requests < MAX_REQUESTS {
-                state.scheduled = true;
+            if state.requests == 0 && state.queue.is_empty() && !state.scheduled {
+                state.requests = 1;
                 true
             } else {
                 false
             }
         };
-        if should_schedule {
-            let inner = Arc::clone(&self.inner);
-            let mut guard = ScheduleGuard { inner: Arc::clone(&inner), active: true };
-            tokio::spawn(async move {
-                // Jobs added in the same scheduler turn share the first request.
+        if direct {
+            let _guard = CallerSlotGuard { inner: Arc::clone(&self.inner) };
+            let call = Call::post("/v1/jobs").raw_body(body).repeatable(self.inner.repeatable);
+            return self.inner.transport.call::<Enqueued>(call).await;
+        }
+
+        let (reply, mut answer) = oneshot::channel();
+        let taken = Arc::new(AtomicBool::new(false));
+        {
+            let mut state = lock(&self.inner.state);
+            state.queue.push_back(Item { body, reply, taken: Arc::clone(&taken) });
+        }
+        loop {
+            if taken.load(Ordering::Acquire) {
+                return unwrap_answer(answer.await);
+            }
+            let notified = self.inner.slot_free.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            // Schedule on THIS caller's runtime while still queued, so a caller on runtime B
+            // never depends on an idle runtime A to drive its batch.
+            if claim_schedule(&self.inner, &taken) {
+                let mut guard = ScheduleGuard { inner: Arc::clone(&self.inner), active: true };
                 tokio::task::yield_now().await;
                 guard.disarm();
-                start(inner);
-            });
+                start(&self.inner);
+            }
+            if taken.load(Ordering::Acquire) {
+                return unwrap_answer(answer.await);
+            }
+            tokio::select! {
+                biased;
+                res = &mut answer => return unwrap_answer(res),
+                () = notified => {}
+            }
         }
-        answer.await.unwrap_or_else(|_| {
-            Err(Error::Network { sent: true, request: "POST /v1/jobs".into(), source: "the enqueue task stopped before answering".into() })
-        })
+    }
+}
+
+fn unwrap_answer(res: Result<Result<Enqueued, Error>, oneshot::error::RecvError>) -> Result<Enqueued, Error> {
+    res.unwrap_or_else(|_| {
+        Err(Error::Network { sent: true, request: "POST /v1/jobs".into(), source: "the enqueue task stopped before answering".into() })
+    })
+}
+
+/// Releases the slot taken by a direct caller even if its future is dropped mid-request.
+struct CallerSlotGuard {
+    inner: Arc<Inner>,
+}
+
+impl Drop for CallerSlotGuard {
+    fn drop(&mut self) {
+        let wake = {
+            let mut state = lock(&self.inner.state);
+            state.requests = state.requests.saturating_sub(1);
+            !state.queue.is_empty()
+        };
+        if wake {
+            self.inner.slot_free.notify_waiters();
+        }
     }
 }
 
@@ -100,12 +152,15 @@ impl Drop for ScheduleGuard {
         if !self.active {
             return;
         }
-        let orphaned = {
+        let wake = {
             let mut state = lock(&self.inner.state);
             state.scheduled = false;
-            if state.requests == 0 { std::mem::take(&mut state.queue) } else { VecDeque::new() }
+            state.queue.retain(|item| !item.reply.is_closed());
+            !state.queue.is_empty()
         };
-        fail_unsent(orphaned);
+        if wake {
+            self.inner.slot_free.notify_waiters();
+        }
     }
 }
 
@@ -125,12 +180,15 @@ impl Drop for RequestGuard {
         if !self.active {
             return;
         }
-        let orphaned = {
+        let wake = {
             let mut state = lock(&self.inner.state);
             state.requests = state.requests.saturating_sub(1);
-            if state.requests == 0 && !state.scheduled { std::mem::take(&mut state.queue) } else { VecDeque::new() }
+            state.queue.retain(|item| !item.reply.is_closed());
+            !state.queue.is_empty()
         };
-        fail_unsent(orphaned);
+        if wake {
+            self.inner.slot_free.notify_waiters();
+        }
     }
 }
 
@@ -157,17 +215,17 @@ impl Drop for BatchGuard {
     }
 }
 
-fn fail_unsent(items: VecDeque<Item>) {
-    for item in items {
-        let _ = item.reply.send(Err(Error::Network {
-            sent: false,
-            request: "POST /v1/jobs".into(),
-            source: "the enqueue task stopped before sending".into(),
-        }));
+fn claim_schedule(inner: &Inner, taken: &AtomicBool) -> bool {
+    let mut state = lock(&inner.state);
+    if !taken.load(Ordering::Acquire) && !state.queue.is_empty() && !state.scheduled && state.requests < MAX_REQUESTS {
+        state.scheduled = true;
+        true
+    } else {
+        false
     }
 }
 
-fn start(inner: Arc<Inner>) {
+fn start(inner: &Arc<Inner>) {
     let mut to_send = Vec::new();
     {
         let mut state = lock(&inner.state);
@@ -182,18 +240,22 @@ fn start(inner: Arc<Inner>) {
         }
     }
     for batch in to_send {
-        let inner = Arc::clone(&inner);
+        let inner = Arc::clone(inner);
         let mut guard = RequestGuard { inner: Arc::clone(&inner), active: true };
         let mut pending_batch = BatchGuard { items: batch, sent: false };
         tokio::spawn(async move {
             let batch = pending_batch.take();
             send_batch(&inner, batch, false).await;
             guard.disarm();
-            {
+            let wake = {
                 let mut state = lock(&inner.state);
                 state.requests = state.requests.saturating_sub(1);
+                !state.queue.is_empty()
+            };
+            if wake {
+                // Wake waiting callers so their own runtime drives the next batch.
+                inner.slot_free.notify_waiters();
             }
-            start(inner);
         });
     }
 }
@@ -209,6 +271,7 @@ fn take(queue: &mut VecDeque<Item>) -> Vec<Item> {
         if let Some(item) = queue.pop_front()
             && !item.reply.is_closed()
         {
+            item.taken.store(true, Ordering::Release);
             bytes = bytes.saturating_add(next);
             batch.push(item);
         }

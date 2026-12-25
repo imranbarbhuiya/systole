@@ -17,6 +17,11 @@ const POOL_IDLE: Duration = Duration::from_secs(30);
 pub(crate) struct Transport {
     http: reqwest::Client,
     base: String,
+    url_jobs: Url,
+    url_jobs_batch: Url,
+    url_complete: Url,
+    url_claim: Url,
+    url_next: Url,
     token: Option<HeaderValue>,
     timeout: Duration,
     retries: u32,
@@ -98,7 +103,13 @@ impl Transport {
             .build()
             .map_err(|error| Error::InvalidInput(format!("the HTTP client can't start: {error}")))?;
         let base = format!("{}{}", parsed.origin().ascii_serialization(), parsed.path().trim_end_matches('/'));
-        Ok(Arc::new(Transport { http, base, token, timeout, retries }))
+        let make_url = |suffix: &str| Url::parse(&format!("{base}{suffix}")).map_err(|error| bad(&format!("is not a URL: {error}")));
+        let url_jobs = make_url("/v1/jobs")?;
+        let url_jobs_batch = make_url("/v1/jobs/batch")?;
+        let url_complete = make_url("/v1/complete")?;
+        let url_claim = make_url("/v1/claim")?;
+        let url_next = make_url("/v1/next")?;
+        Ok(Arc::new(Transport { http, base, url_jobs, url_jobs_batch, url_complete, url_claim, url_next, token, timeout, retries }))
     }
 
     pub(crate) fn base(&self) -> &str {
@@ -174,7 +185,15 @@ impl Transport {
     }
 
     async fn request(&self, call: &Call, accept: &'static str, timeout: Option<Duration>) -> Result<Response, Error> {
-        let mut request = self.http.request(call.method.clone(), format!("{}{}", self.base, call.path)).header(ACCEPT, accept);
+        let mut request = match call.path.as_str() {
+            "/v1/jobs" => self.http.request(call.method.clone(), self.url_jobs.clone()),
+            "/v1/jobs/batch" => self.http.request(call.method.clone(), self.url_jobs_batch.clone()),
+            "/v1/complete" => self.http.request(call.method.clone(), self.url_complete.clone()),
+            "/v1/claim" => self.http.request(call.method.clone(), self.url_claim.clone()),
+            "/v1/next" => self.http.request(call.method.clone(), self.url_next.clone()),
+            _ => self.http.request(call.method.clone(), format!("{}{}", self.base, call.path)),
+        }
+        .header(ACCEPT, HeaderValue::from_static(accept));
         if let Some(token) = &self.token {
             request = request.header(AUTHORIZATION, token.clone());
         }
@@ -182,7 +201,7 @@ impl Transport {
             request = request.timeout(timeout);
         }
         if let Some(body) = call.body.clone() {
-            request = request.header(CONTENT_TYPE, "application/json").body(body);
+            request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json")).body(body);
         }
         request.send().await.map_err(|error| no_answer(call, error))
     }

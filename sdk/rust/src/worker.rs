@@ -366,6 +366,7 @@ impl WorkerBuilder {
             stop_grace,
             on_error,
             wake: Notify::new(),
+            lease_wake: Arc::new(Notify::new()),
             live: Mutex::default(),
         };
         Ok(Worker { shared: Arc::new(shared), settings })
@@ -393,8 +394,10 @@ struct Shared {
     on_error: OnError,
     /// There may be work to claim.
     wake: Notify,
+    /// Shared lease timer wakeup when any run schedules an earlier tick.
+    lease_wake: Arc<Notify>,
     /// By lease, because a job can come back while its lost run still winds down.
-    live: Mutex<HashMap<String, Arc<Run>>>,
+    live: Mutex<HashMap<Arc<str>, Arc<Run>>>,
 }
 
 impl Worker {
@@ -486,6 +489,7 @@ impl Worker {
         let mut reported_wait = false;
         let mut retry_wait_at: Option<Instant> = None;
         let mut next_poll = Instant::now();
+        let mut next_lease_tick: Option<Instant> = None;
         let mut failures = 0;
         let mut retry_at = None;
         let mut shutdown = std::pin::pin!(shutdown);
@@ -541,18 +545,29 @@ impl Worker {
                     }
                     phase = Phase::Finishing { until: Instant::now() + settings.shutdown_timeout };
                 }
-                Some(RefillDelivery { jobs, asked_at, limit }) = refill_rx.recv() => {
-                    let count = jobs.len();
-                    if working && count >= limit {
-                        refill_state.may_have_work.store(true, Ordering::Release);
-                    }
-                    for job in jobs {
-                        let (run, payload) = Run::new(Arc::clone(&shared.transport), job, settings.lease, asked_at);
-                        let payload = working.then_some(payload);
-                        runs.spawn(Arc::clone(&shared).look_after(run, payload, completer.clone()));
-                    }
-                    if count > 0 {
-                        refill_state.pending_jobs.fetch_sub(count, Ordering::AcqRel);
+                Some(delivery) = refill_rx.recv() => {
+                    match delivery {
+                        RefillDelivery::Jobs { jobs, asked_at, limit } => {
+                            let count = jobs.len();
+                            if working && count >= limit {
+                                refill_state.may_have_work.store(true, Ordering::Release);
+                            }
+                            for job in jobs {
+                                let (run, payload) = Run::new(Arc::clone(&shared.transport), job, settings.lease, asked_at, Arc::clone(&shared.lease_wake));
+                                let live = LiveRun::register(Arc::clone(&shared), run);
+                                if let Some(tick) = live.run.next_tick() {
+                                    next_lease_tick = Some(next_lease_tick.map_or(tick, |cur| cur.min(tick)));
+                                }
+                                let payload = working.then_some(payload);
+                                runs.spawn(Arc::clone(&shared).look_after(live, payload, completer.clone()));
+                            }
+                            if count > 0 {
+                                refill_state.pending_jobs.fetch_sub(count, Ordering::AcqRel);
+                            }
+                        }
+                        RefillDelivery::Bad(error) => {
+                            shared.report(None, WorkerErrorKind::Server(error));
+                        }
                     }
                 }
                 claimed = async { claim_started = true; until_ready(&mut claiming).await } => {
@@ -577,9 +592,13 @@ impl Worker {
                                 refill_state.may_have_work.store(true, Ordering::Release);
                             }
                             for job in jobs {
-                                let (run, payload) = Run::new(Arc::clone(&shared.transport), job, settings.lease, asked_at);
+                                let (run, payload) = Run::new(Arc::clone(&shared.transport), job, settings.lease, asked_at, Arc::clone(&shared.lease_wake));
+                                let live = LiveRun::register(Arc::clone(&shared), run);
+                                if let Some(tick) = live.run.next_tick() {
+                                    next_lease_tick = Some(next_lease_tick.map_or(tick, |cur| cur.min(tick)));
+                                }
                                 let payload = working.then_some(payload);
-                                runs.spawn(Arc::clone(&shared).look_after(run, payload, completer.clone()));
+                                runs.spawn(Arc::clone(&shared).look_after(live, payload, completer.clone()));
                             }
                         }
                         Err(error) => {
@@ -611,7 +630,17 @@ impl Worker {
                         }
                     }
                 }
-                Some(_) = runs.join_next() => {}
+                Some(_) = runs.join_next() => {
+                    if runs.is_empty() {
+                        next_lease_tick = None;
+                    }
+                }
+                () = at(next_lease_tick), if next_lease_tick.is_some() => {
+                    next_lease_tick = tick_leases(&shared);
+                }
+                () = shared.lease_wake.notified() => {
+                    next_lease_tick = tick_leases(&shared);
+                }
                 () = shared.wake.notified(), if working => refill_state.may_have_work.store(true, Ordering::Release),
                 () = sleep_until(poll_or_retry), if working && free > 0 && claiming.is_none() && !may_have_work => {
                     if !idle || retry_wait_at.is_none_or(|at| Instant::now() < at) {
@@ -686,10 +715,27 @@ async fn at(time: Option<Instant>) {
     }
 }
 
+fn tick_leases(shared: &Shared) -> Option<Instant> {
+    let now = Instant::now();
+    let live: Vec<Arc<Run>> = lock(&shared.live).values().cloned().collect();
+    let mut soonest: Option<Instant> = None;
+    for run in live {
+        if let Some(tick) = run.on_timer(now) {
+            soonest = Some(soonest.map_or(tick, |cur| cur.min(tick)));
+        }
+    }
+    soonest
+}
+
 async fn follow_events(shared: Arc<Shared>, queues: Vec<String>) {
     let on_hint = |hint| match hint {
         Hint::Look => shared.wake.notify_one(),
-        Hint::Cancelled(id) => lock(&shared.live).values().filter(|run| run.info.id == id).for_each(|run| run.check()),
+        Hint::Cancelled(id) => {
+            let matching: Vec<Arc<Run>> = lock(&shared.live).values().filter(|run| run.info.id == id).cloned().collect();
+            for run in matching {
+                run.check();
+            }
+        }
     };
     listen(&shared.transport, &queues, on_hint, |error| shared.report(None, WorkerErrorKind::Server(error))).await;
 }
@@ -707,10 +753,8 @@ enum Ending {
 
 impl Shared {
     /// Runs one job from its claim to its last request. Without a payload it only gives the job back.
-    async fn look_after(self: Arc<Self>, run: Arc<Run>, payload: Option<Json>, completer: Completer) {
-        lock(&self.live).insert(run.lease.clone(), Arc::clone(&run));
-        let _over = Over { shared: &self, run: &run };
-        let _heart = AbortOnDrop(tokio::spawn(Arc::clone(&run).keep_alive()));
+    async fn look_after(self: Arc<Self>, live: LiveRun, payload: Option<Json>, completer: Completer) {
+        let run = &live.run;
         let outcome = match payload {
             Some(payload) => {
                 // The answer to the claim may have taken longer than the lease.
@@ -718,7 +762,7 @@ impl Shared {
                 let ending = match run.stop_reason() {
                     None => {
                         run.span.start(&self.tracer, &run.info, &self.worker);
-                        self.handle(&run, payload).await
+                        self.handle(run, payload).await
                     }
                     Some(_) => Ending::NotStarted,
                 };
@@ -727,27 +771,27 @@ impl Shared {
                 run.handler_is_over();
                 match run.settle().await {
                     // The work is done, or may be, so the server decides whether it still counts.
-                    Some(_) if (done || unsure) && run.may_still_count() => self.finish(&run, ending, &completer).await,
+                    Some(_) if (done || unsure) && run.may_still_count() => self.finish(run, ending, &completer).await,
                     Some(reason) => {
                         // The one thing worth hearing about a job that is gone. Other errors mostly repeat why it is.
                         if let (true, Ending::Returned(Err(error))) = (unsure, ending) {
-                            self.report(Some(&run), WorkerErrorKind::Failed(error));
+                            self.report(Some(run), WorkerErrorKind::Failed(error));
                         }
                         Err(Error::Stopped(reason))
                     }
-                    None => self.finish(&run, ending, &completer).await,
+                    None => self.finish(run, ending, &completer).await,
                 }
             }
             None => run.put_back().await.map(|()| Outcome::Released),
         };
         run.span.end(outcome.as_ref().map_or_else(|_| run.outcome(), |outcome| *outcome));
         if let Some(error) = run.take_unanswered() {
-            return self.report(Some(&run), WorkerErrorKind::Server(error));
+            return self.report(Some(run), WorkerErrorKind::Server(error));
         }
         match outcome {
             Ok(_) | Err(Error::Stopped(StopReason::Parked | StopReason::Cancelled | StopReason::Shutdown)) => {}
-            Err(Error::Stopped(_)) => self.report(Some(&run), WorkerErrorKind::LeaseLost),
-            Err(error) => self.report(Some(&run), WorkerErrorKind::Server(error)),
+            Err(Error::Stopped(_)) => self.report(Some(run), WorkerErrorKind::LeaseLost),
+            Err(error) => self.report(Some(run), WorkerErrorKind::Server(error)),
         }
     }
 
@@ -852,13 +896,21 @@ fn ending(returned: Result<JobResult<Json>, JoinError>) -> Ending {
     }
 }
 
-/// Takes a job off the books however its run ends.
-struct Over<'a> {
-    shared: &'a Shared,
-    run: &'a Arc<Run>,
+/// Registers a job in `shared.live` synchronously before spawning `look_after` and takes it off
+/// the books however its run ends, even if dropped before first poll.
+struct LiveRun {
+    shared: Arc<Shared>,
+    run: Arc<Run>,
 }
 
-impl Drop for Over<'_> {
+impl LiveRun {
+    fn register(shared: Arc<Shared>, run: Arc<Run>) -> Self {
+        lock(&shared.live).insert(Arc::clone(&run.lease), Arc::clone(&run));
+        LiveRun { shared, run }
+    }
+}
+
+impl Drop for LiveRun {
     fn drop(&mut self) {
         self.run.span.end(Outcome::LeaseLost);
         self.run.close();

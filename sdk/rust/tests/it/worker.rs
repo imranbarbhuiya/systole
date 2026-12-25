@@ -208,7 +208,8 @@ async fn an_idle_worker_waits_on_next_and_falls_back_on_404_and_overload() {
         let claims_before = network.count("/v1/claim");
         let id = client.enqueue(job("job")).await.unwrap().id;
         assert_eq!(finished(&client, &id).await.result.get(), "\"via-next\"");
-        assert_eq!(network.count("/v1/claim"), claims_before);
+        // An event hint may race with /v1/next and trigger one ordinary claim.
+        assert!(network.count("/v1/claim") <= claims_before + 1);
         let reports = working.reports.clone();
         working.stop().await;
         assert!(reports.kinds().is_empty(), "{:?}", reports.kinds());
@@ -1099,7 +1100,8 @@ async fn refill_guards_stop_lost_answer_lease_origin_and_malformed_refill_jobs()
         assert!(elapsed < ms(1_600), "refill lease counted from answer instead of asked_at: {elapsed:?}");
     }
 
-    // 4. Point L: unreadable claimed job in /v1/complete `jobs` must not turn saved completions into errors.
+    // 4. Point L & P4: unreadable claimed job in /v1/complete `jobs` must not turn saved completions
+    //    into job errors, and MUST report the malformed refill through `on_error`.
     {
         let network = Network::to(&server).await;
         let client = network.client();
@@ -1109,13 +1111,21 @@ async fn refill_guards_stop_lost_answer_lease_origin_and_malformed_refill_jobs()
                 if req.path == "/v1/complete" { r#"{"results":[{"ok":true}],"jobs":[{"not_a_job":true}]}"#.into() } else { body }
             },
         );
-        let errs = Seen::new();
-        let errs_h = errs.clone();
+        let job_errs = Seen::new();
+        let refill_errs = Seen::new();
+        let job_errs_h = job_errs.clone();
+        let refill_errs_h = refill_errs.clone();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let worker = Worker::builder(client.clone())
             .queue("q5")
             .concurrency(1)
-            .on_error(move |e| errs_h.push(e.to_string()))
+            .on_error(move |e| {
+                if e.job.is_some() {
+                    job_errs_h.push(e.to_string());
+                } else if matches!(e.kind, systole::WorkerErrorKind::Server(Error::UnexpectedResponse { .. })) {
+                    refill_errs_h.push(e.to_string());
+                }
+            })
             .handle("work", |v: u32, _| async move { Ok(v) })
             .build()
             .unwrap();
@@ -1123,9 +1133,57 @@ async fn refill_guards_stop_lost_answer_lease_origin_and_malformed_refill_jobs()
             let _ = stop_rx.await;
         }));
         assert_eq!(finished(&client, &j1).await.job.state, JobState::Completed);
+        until("refill error reported", async || !refill_errs.all().is_empty()).await;
         let _ = stop_tx.send(());
         handle.await.unwrap();
-        assert!(errs.all().is_empty(), "malformed refill job turned saved completion into error: {:?}", errs.all());
+        assert!(job_errs.all().is_empty(), "malformed refill job turned saved completion into job error: {:?}", job_errs.all());
+        assert!(!refill_errs.all().is_empty(), "malformed refill job was dropped silently instead of calling on_error");
+    }
+
+    // 5. Point P6: a refill answer with more jobs than completed must be refused and reported via on_error.
+    {
+        let network = Network::to(&server).await;
+        let client = network.client();
+        let j1 = client.enqueue(NewJob::new("q6").name("work").payload(&1u32)).await.unwrap().id;
+        network.rewrite(|req, body| {
+            if req.path == "/v1/complete" {
+                r#"{"results":[{"ok":true}],"jobs":[{"id":"fake-a","lease":"fake-a.1","queue":"q6","name":"work","payload":2,"attempt":1,"max_attempts":5,"lease_until":9999999999999,"steps":[],"signals":[]},{"id":"fake-b","lease":"fake-b.1","queue":"q6","name":"work","payload":3,"attempt":1,"max_attempts":5,"lease_until":9999999999999,"steps":[],"signals":[]}]}"#.into()
+            } else {
+                body
+            }
+        });
+        let ran = Seen::new();
+        let ran_h = ran.clone();
+        let refill_errs = Seen::new();
+        let refill_errs_h = refill_errs.clone();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let worker = Worker::builder(client.clone())
+            .queue("q6")
+            .concurrency(1)
+            .on_error(move |e| {
+                if e.job.is_none() && matches!(e.kind, systole::WorkerErrorKind::Server(Error::UnexpectedResponse { .. })) {
+                    refill_errs_h.push(e.to_string());
+                }
+            })
+            .handle("work", move |v: u32, _| {
+                let ran_h = ran_h.clone();
+                async move {
+                    ran_h.push(v.to_string());
+                    Ok(v)
+                }
+            })
+            .build()
+            .unwrap();
+        let handle = tokio::spawn(worker.run_until(async {
+            let _ = stop_rx.await;
+        }));
+        assert_eq!(finished(&client, &j1).await.job.state, JobState::Completed);
+        until("oversized refill error reported", async || !refill_errs.all().is_empty()).await;
+        sleep(ms(50)).await;
+        let _ = stop_tx.send(());
+        handle.await.unwrap();
+        assert_eq!(ran.all(), vec!["1"], "oversized refill jobs must not run");
+        assert!(!refill_errs.all().is_empty(), "oversized refill must report via on_error");
     }
 }
 

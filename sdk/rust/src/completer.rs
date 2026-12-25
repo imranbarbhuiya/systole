@@ -47,10 +47,9 @@ pub(crate) struct RefillConfig {
     pub(crate) tx: mpsc::UnboundedSender<RefillDelivery>,
 }
 
-pub(crate) struct RefillDelivery {
-    pub(crate) jobs: Vec<Claimed>,
-    pub(crate) asked_at: Instant,
-    pub(crate) limit: usize,
+pub(crate) enum RefillDelivery {
+    Jobs { jobs: Vec<Claimed>, asked_at: Instant, limit: usize },
+    Bad(Error),
 }
 
 /// Sends results in batches without ever waiting to fill one: whatever finishes while a request is
@@ -213,23 +212,31 @@ async fn send_all(transport: Arc<Transport>, timeout: Duration, mut items: mpsc:
                 if claimed_refill {
                     // Hand off refill jobs before waking completing tasks so slots pass directly
                     // to the replacements and the ordinary claim loop cannot over-claim.
-                    if let Some(jobs) = jobs {
-                        if all_ok && jobs.len() <= count {
-                            let n = jobs.len();
-                            if n == count {
-                                refill.state.may_have_work.store(true, Ordering::Release);
-                            }
-                            if n > 0 {
-                                refill.state.pending_jobs.fetch_add(n, Ordering::AcqRel);
-                                if refill.tx.send(RefillDelivery { jobs, asked_at, limit: count }).is_err() {
-                                    refill.state.pending_jobs.fetch_sub(n, Ordering::AcqRel);
+                    match jobs {
+                        Some(Ok(jobs)) => {
+                            if all_ok && jobs.len() <= count {
+                                let n = jobs.len();
+                                if n == count {
+                                    refill.state.may_have_work.store(true, Ordering::Release);
                                 }
+                                if n > 0 {
+                                    refill.state.pending_jobs.fetch_add(n, Ordering::AcqRel);
+                                    if refill.tx.send(RefillDelivery::Jobs { jobs, asked_at, limit: count }).is_err() {
+                                        refill.state.pending_jobs.fetch_sub(n, Ordering::AcqRel);
+                                    }
+                                }
+                            } else {
+                                refill.state.may_have_work.store(true, Ordering::Release);
+                                let _ = refill.tx.send(RefillDelivery::Bad(odd("the refill claim does not match the completed jobs")));
                             }
-                        } else {
+                        }
+                        Some(Err(err)) => {
+                            refill.state.may_have_work.store(true, Ordering::Release);
+                            let _ = refill.tx.send(RefillDelivery::Bad(err));
+                        }
+                        None => {
                             refill.state.may_have_work.store(true, Ordering::Release);
                         }
-                    } else {
-                        refill.state.may_have_work.store(true, Ordering::Release);
                     }
                     refill.state.refilling.store(false, Ordering::Release);
                 }
@@ -270,15 +277,24 @@ async fn send(
     timeout: Duration,
     batch: &[Item],
     refill: Option<&RefillConfig>,
-) -> Result<(Vec<Outcome>, Option<Vec<Claimed>>), Error> {
+) -> Result<(Vec<Outcome>, Option<Result<Vec<Claimed>, Error>>), Error> {
     let jobs = batch.iter().map(|item| Completion { id: &item.run.info.id, lease: &item.run.lease, result: &item.result }).collect();
     let claim = refill.map(|cfg| ClaimBody { queues: &cfg.queues, limit: batch.len(), worker: &cfg.worker, lease_ms: cfg.lease_ms });
     let answer: Answer = transport.once(&Call::post(PATH).body(&Batch { jobs, claim })?, timeout).await?;
     if answer.results.len() != batch.len() {
         return Err(odd("the number of results is wrong"));
     }
-    // Parse refill jobs separately so an unreadable claimed job never turns saved completions into errors.
-    let jobs = answer.jobs.and_then(|raw| serde_json::from_str::<Option<Vec<Claimed>>>(raw.get()).ok().flatten());
+    // Parse refill jobs separately so an unreadable claimed job never turns saved completions into errors,
+    // while still reporting the bad refill answer via `on_error`.
+    let jobs = answer.jobs.and_then(|raw| match serde_json::from_str::<Option<Vec<Claimed>>>(raw.get()) {
+        Ok(Some(jobs)) => Some(Ok(jobs)),
+        Ok(None) => None,
+        Err(error) => Some(Err(Error::UnexpectedResponse {
+            status: 200,
+            message: format!("the refill answer is not what a Systole server sends: {error}"),
+            request: request(),
+        })),
+    });
     Ok((answer.results, jobs))
 }
 

@@ -2,13 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, RwLockReadGuard, oneshot, watch};
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep};
 
 use crate::error::{Code, Error, JobError, Outcome, StopReason, check_name, segment};
 use crate::model::{AwaitedJob, Claimed, JobState, Json, OnLost, State as Moved};
@@ -336,7 +336,7 @@ impl Context {
 /// One claim of one job: its lease, its heartbeats and what its handler may do.
 pub(crate) struct Run {
     pub(crate) info: JobInfo,
-    pub(crate) lease: String,
+    pub(crate) lease: Arc<str>,
     pub(crate) span: Attempt,
     transport: Arc<Transport>,
     lease_for: Duration,
@@ -347,9 +347,13 @@ pub(crate) struct Run {
     received_at: Instant,
     state: Mutex<State>,
     lease_ends: Mutex<Instant>,
+    /// Next time the worker's shared lease timer should wake for this run.
+    next_tick: Mutex<Option<Instant>>,
+    /// Shared notifier waking the worker's lease timer when `next_tick` moves earlier.
+    lease_wake: Arc<Notify>,
     /// Requests that need the job hold it to read. Parking and finishing hold it to write, so that
-    /// they come after everything else.
-    gate: Arc<RwLock<()>>,
+    /// they come after everything else. Allocated lazily on first use.
+    gate: OnceLock<Arc<RwLock<()>>>,
     /// The handler has returned, and its outcome is on the way.
     settled: AtomicBool,
     /// The job's last request is out. A refused heartbeat may then only mean that it got through.
@@ -368,11 +372,14 @@ pub(crate) struct Run {
     awaits_signal: AtomicBool,
     /// The handler has heard of a shutdown.
     told: AtomicBool,
-    check_now: Notify,
     /// Tells of every heartbeat that the server confirmed.
     confirmed: Notify,
-    /// Held during each heartbeat of `keep_alive`.
+    /// Held during each background heartbeat task.
     beating: AsyncMutex<()>,
+    /// Whether a background heartbeat task is currently in flight for this run.
+    beating_task: AtomicBool,
+    /// A cancellation check arrived while a heartbeat was already in flight.
+    recheck: AtomicBool,
     /// No more heartbeats.
     quiet: AtomicBool,
 }
@@ -432,7 +439,13 @@ struct WaitBody<'a> {
 }
 
 impl Run {
-    pub(crate) fn new(transport: Arc<Transport>, claimed: Claimed, lease_for: Duration, asked_at: Instant) -> (Arc<Self>, Json) {
+    pub(crate) fn new(
+        transport: Arc<Transport>,
+        claimed: Claimed,
+        lease_for: Duration,
+        asked_at: Instant,
+        lease_wake: Arc<Notify>,
+    ) -> (Arc<Self>, Json) {
         let Claimed {
             id,
             lease,
@@ -454,9 +467,11 @@ impl Run {
             signals: signals.into_iter().map(|signal| (signal.name, signal.payload)).collect(),
             ..State::default()
         };
+        let lease_ends = asked_at + lease_for;
+        let first_beat = lease_ends - lease_for * 2 / 3;
         let run = Run {
             info: JobInfo { id, queue, name, group, attempt, max_attempts, after, on_lost, traceparent },
-            lease,
+            lease: lease.into(),
             span: Attempt::default(),
             transport,
             lease_for,
@@ -465,8 +480,10 @@ impl Run {
             received_at: Instant::now(),
             state: Mutex::new(state),
             // Counted from before the request, so that we never think we hold a lease that has ended.
-            lease_ends: Mutex::new(asked_at + lease_for),
-            gate: Arc::default(),
+            lease_ends: Mutex::new(lease_ends),
+            next_tick: Mutex::new(Some(first_beat)),
+            lease_wake,
+            gate: OnceLock::new(),
             settled: AtomicBool::new(false),
             last_request: AtomicBool::new(false),
             refused: Mutex::new(None),
@@ -476,19 +493,24 @@ impl Run {
             handler_over: watch::Sender::new(false),
             awaits_signal: AtomicBool::new(false),
             told: AtomicBool::new(false),
-            check_now: Notify::new(),
             confirmed: Notify::new(),
             beating: AsyncMutex::new(()),
+            beating_task: AtomicBool::new(false),
+            recheck: AtomicBool::new(false),
             quiet: AtomicBool::new(false),
         };
         (Arc::new(run), payload)
+    }
+
+    fn gate(&self) -> &Arc<RwLock<()>> {
+        self.gate.get_or_init(|| Arc::new(RwLock::new(())))
     }
 
     // For the handler
 
     /// Waits for a sleep that is about to park the job, then refuses to go on if the job is not ours.
     async fn go_on(&self) -> Result<RwLockReadGuard<'_, ()>, Error> {
-        let gate = self.gate.read().await;
+        let gate = self.gate().read().await;
         match self.closed() {
             None => Ok(gate),
             Some(reason) => {
@@ -500,7 +522,7 @@ impl Run {
 
     /// Why handlers may not use the job any more. Only certain while holding the gate.
     fn closed(&self) -> Option<StopReason> {
-        self.gone().or_else(|| self.settled.load(Ordering::Acquire).then_some(StopReason::Finished))
+        self.gone().or_else(|| self.settled.load(Ordering::SeqCst).then_some(StopReason::Finished))
     }
 
     fn expired(&self) -> bool {
@@ -521,13 +543,17 @@ impl Run {
     /// Notices that the lease has run out, also when a blocked thread kept `keep_alive` from it. For a
     /// job that outlives its lease, waits until the server confirms it. Work that already runs may go
     /// on, but a person may have given the job to another worker, so nothing new starts before that.
-    pub(crate) async fn confirm_lease(&self) {
+    pub(crate) async fn confirm_lease(self: &Arc<Self>) {
         loop {
             let confirmed = self.confirmed.notified();
             if !self.expired() {
                 return;
             }
             self.check_lease();
+            if self.gone().is_some() {
+                return;
+            }
+            self.spawn_heartbeat();
             tokio::select! {
                 _ = first(&self.stop) => return,
                 () = confirmed => {}
@@ -601,11 +627,12 @@ impl Run {
     async fn save_result(self: &Arc<Self>, key: &str, result: Json) -> Result<Json, Error> {
         let (run, owned) = (Arc::clone(self), key.to_owned());
         // Taken before anything else can run, so that the job neither parks nor finishes before the save.
-        let gate = Arc::clone(&self.gate).try_read_owned();
+        let gate_arc = Arc::clone(self.gate());
+        let gate = Arc::clone(&gate_arc).try_read_owned();
         let saving = async move {
             let _gate = match gate {
                 Ok(gate) => gate,
-                Err(_) => Arc::clone(&run.gate).read_owned().await,
+                Err(_) => gate_arc.read_owned().await,
             };
             match run.closed() {
                 None => run.save(&owned, &result).await,
@@ -658,7 +685,7 @@ impl Run {
         let signal = signal.map(str::to_owned);
         // Once the request is out, dropping this future must not hide that the job is parked.
         let parking = async move {
-            let _gate = run.gate.write().await;
+            let _gate = run.gate().write().await;
             if let Some(reason) = run.closed() {
                 return Err(Error::Stopped(reason));
             }
@@ -749,8 +776,10 @@ impl Run {
     /// Lets requests of the handler's tasks finish, then closes the job to them. From here on,
     /// losing the lease is news only to the last request. Returns why the job is gone, if it is.
     pub(crate) async fn settle(&self) -> Option<StopReason> {
-        let _gate = self.gate.write().await;
-        self.settled.store(true, Ordering::Release);
+        self.settled.store(true, Ordering::SeqCst);
+        if let Some(gate) = self.gate.get() {
+            let _gate = gate.write().await;
+        }
         self.last_request.store(true, Ordering::Release);
         self.gone()
     }
@@ -761,9 +790,96 @@ impl Run {
         self.end(StopReason::Finished);
     }
 
+    /// Next instant the worker's shared lease timer needs to inspect this run.
+    pub(crate) fn next_tick(&self) -> Option<Instant> {
+        *lock(&self.next_tick)
+    }
+
+    /// Drives lease expiry and heartbeat scheduling from the worker's single shared lease timer.
+    pub(crate) fn on_timer(self: &Arc<Self>, now: Instant) -> Option<Instant> {
+        if self.gone().is_some() {
+            *lock(&self.next_tick) = None;
+            return None;
+        }
+        if now >= *lock(&self.lease_ends) && self.needs_lease() {
+            self.end(StopReason::LeaseLost);
+            return None;
+        }
+        let due = *lock(&self.next_tick);
+        if let Some(at) = due
+            && now >= at
+        {
+            if self.quiet.load(Ordering::Acquire) {
+                self.schedule(None);
+            } else {
+                self.spawn_heartbeat();
+            }
+        }
+        *lock(&self.next_tick)
+    }
+
+    fn schedule(&self, beat_delay: Option<Duration>) {
+        if self.gone().is_some() {
+            *lock(&self.next_tick) = None;
+            return;
+        }
+        let quiet = self.quiet.load(Ordering::Acquire);
+        let ends = *lock(&self.lease_ends);
+        let beat_at = if quiet { None } else { beat_delay.map(|d| Instant::now() + d) };
+        let end_at = if self.outlives_lease { None } else { Some(ends) };
+        let at = match (beat_at, end_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        *lock(&self.next_tick) = at;
+        if at.is_some() {
+            self.lease_wake.notify_one();
+        }
+    }
+
+    fn spawn_heartbeat(self: &Arc<Self>) {
+        if self.gone().is_some() || self.quiet.load(Ordering::Acquire) {
+            return;
+        }
+        // Keep lease expiry armed while a heartbeat is in flight.
+        self.schedule(None);
+        if self.beating_task.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let run = Arc::clone(self);
+        tokio::spawn(async move {
+            struct BeatReset(Arc<Run>);
+            impl Drop for BeatReset {
+                fn drop(&mut self) {
+                    self.0.beating_task.store(false, Ordering::Release);
+                }
+            }
+            let _reset = BeatReset(Arc::clone(&run));
+            let _beating = run.beating.lock().await;
+            let mut wait;
+            loop {
+                run.recheck.store(false, Ordering::Release);
+                if run.gone().is_some() || run.quiet.load(Ordering::Acquire) {
+                    return;
+                }
+                wait = if run.heartbeat(None).await.is_ok() { run.lease_for / 3 } else { run.lease_for / 10 };
+                if !run.recheck.swap(false, Ordering::AcqRel) {
+                    break;
+                }
+            }
+            drop(_beating);
+            drop(_reset);
+            if run.gone().is_none() && !run.quiet.load(Ordering::Acquire) {
+                run.schedule(Some(wait));
+            }
+        });
+    }
+
     /// Asks the server soon whether the job is still ours.
-    pub(crate) fn check(&self) {
-        self.check_now.notify_one();
+    pub(crate) fn check(self: &Arc<Self>) {
+        self.recheck.store(true, Ordering::Release);
+        self.spawn_heartbeat();
     }
 
     /// Gives the job back without using up its attempt, which only a wait does.
@@ -809,7 +925,7 @@ impl Run {
     /// since [`settle`](Run::settle).
     async fn be_quiet(&self) {
         self.quiet.store(true, Ordering::Release);
-        self.check_now.notify_one(); // From now on, `keep_alive` only waits for the end of the lease.
+        self.schedule(None);
         drop(self.beating.lock().await);
     }
 
@@ -892,36 +1008,6 @@ impl Run {
         Error::Stopped(self.gone().unwrap_or(StopReason::LeaseLost))
     }
 
-    /// Keeps the lease until the run is over.
-    pub(crate) async fn keep_alive(self: Arc<Self>) {
-        // Counted from when the claim was sent, so that a slow answer to it leads to a heartbeat at once.
-        let mut next = *lock(&self.lease_ends) - self.lease_for * 2 / 3;
-        loop {
-            let ends = *lock(&self.lease_ends);
-            let quiet = self.quiet.load(Ordering::Acquire);
-            let wake = match (quiet, self.outlives_lease) {
-                (true, _) => ends,
-                (false, true) => next,
-                (false, false) => ends.min(next),
-            };
-            tokio::select! {
-                _ = self.until_gone() => return,
-                () = self.check_now.notified() => {}
-                () = sleep_until(wake), if !(quiet && self.outlives_lease) => {}
-            }
-            self.check_lease();
-            if self.gone().is_some() {
-                return;
-            }
-            let _beating = self.beating.lock().await;
-            if self.quiet.load(Ordering::Acquire) {
-                continue;
-            }
-            let wait = if self.heartbeat(None).await.is_ok() { self.lease_for / 3 } else { self.lease_for / 10 };
-            next = Instant::now() + wait;
-        }
-    }
-
     async fn heartbeat(&self, progress: Option<u8>) -> Result<(), Error> {
         #[derive(Serialize)]
         struct Body<'a> {
@@ -949,6 +1035,9 @@ impl Run {
                 let mut ends = lock(&self.lease_ends);
                 *ends = (*ends).max(asked_at + self.lease_for);
                 drop(ends);
+                if self.beating_task.load(Ordering::Acquire) {
+                    self.schedule(None);
+                }
                 self.confirmed.notify_waiters();
             }
             Err(error) => {
@@ -969,6 +1058,7 @@ impl Run {
     }
 
     fn end(&self, reason: StopReason) {
+        *lock(&self.next_tick) = None;
         let ended = self.gone.send_if_modified(|gone| {
             let first = gone.is_none();
             gone.get_or_insert(reason);

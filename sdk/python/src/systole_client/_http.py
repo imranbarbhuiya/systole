@@ -55,6 +55,8 @@ class Transport:
         self.token = os.getenv("SYSTOLE_TOKEN") if token is None else token
         if self.token:
             check_controls(self.token, "Bearer token")
+            if not self.token.isascii():
+                raise ValueError("Bearer token must contain only ASCII characters")
         self.timeout = timeout
         self.retries = retries
         self._session: aiohttp.ClientSession | None = None
@@ -96,6 +98,7 @@ class Transport:
         repeatable: bool = False,
         retries: int | None = None,
         timeout: float | None = None,
+        priority: bool = False,
     ) -> dict[str, JSON]:
         attempts = self.retries if retries is None else retries
         wait = timeout or self.timeout
@@ -103,7 +106,7 @@ class Transport:
         if self._pool is not None:
             for n in range(attempts + 1):
                 try:
-                    status, raw = await self._pool.request(method, path, body, wait)
+                    status, raw = await self._pool.request(method, path, body, wait, priority=priority)
                     return _answer(status, raw)
                 except (OSError, TimeoutError) as exc:
                     if not repeatable or n == attempts:
@@ -152,15 +155,20 @@ class Transport:
         if self._pool is not None:
             try:
                 status, meta, chunks = await self._pool.open_stream(path, self.timeout, 45.0)
-                if status != 200:
-                    _answer(status, meta)
-                    raise unexpected("an event stream")
-                ctype = meta.split(b";", 1)[0].strip().lower()
-                if ctype != b"text/event-stream":
-                    raise unexpected("an event stream")
-                yield "open", {}
-                async for item in parse_events(chunks):
-                    yield item
+                try:
+                    if status != 200:
+                        _answer(status, meta)
+                        raise unexpected("an event stream")
+                    ctype = meta.split(b";", 1)[0].strip().lower()
+                    if ctype != b"text/event-stream":
+                        raise unexpected("an event stream")
+                    yield "open", {}
+                    async for item in parse_events(chunks):
+                        yield item
+                finally:
+                    aclose = getattr(chunks, "aclose", None)
+                    if aclose is not None:
+                        await aclose()
                 return
             except (OSError, TimeoutError) as exc:
                 raise SystoleError("network", f"GET {path}: {str(exc) or 'no answer'}") from exc

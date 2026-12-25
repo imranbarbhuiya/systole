@@ -302,7 +302,7 @@ class Run:
 
     def check(self) -> None:
         if not self.ended and not self.quieting and (not self._beat or self._beat.done()):
-            self.next_tick = float("inf")
+            self._schedule(None)
             self._beat = self.loop.create_task(self._heartbeat())
 
     async def _heartbeat(self, progress: int | None = None) -> None:
@@ -317,7 +317,7 @@ class Run:
         asked = self.loop.time()
         delay = self.lease_ms / 3000
         try:
-            answer = await self._send("POST", self.path + "heartbeat", wire.encode(body), timeout=delay)
+            answer = await self._send("POST", self.path + "heartbeat", wire.encode(body), timeout=delay, priority=True)
             if wire.read(answer, "cancelled", bool):
                 self.close(JobCancelledError("The job was cancelled"))
             elif not self.ended and (self.goes_on or not self.expired):

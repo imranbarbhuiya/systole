@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import logging
 import os
+import random
 import signal
 import threading
 import traceback
@@ -31,8 +32,6 @@ from .errors import (
     asks_to_hold,
 )
 from .models import Claim, JobInfo
-
-_RELEASED_REASON = LeaseLostError("The worker released the job")
 
 Handler = Callable[[Any, Context], object]
 AsyncHandler = Callable[[Any, AsyncContext], Awaitable[object]]
@@ -356,10 +355,10 @@ class AsyncWorker:
             free = self._concurrency - self.running
             idle = not self._work and not self._runs and self._poll >= min(3.0, self._lease_ms / 4000)
             wait = idle and loop.time() >= retry_wait_at
-            if not free or (not self._work and not wait):
+            if free <= 0 or (not self._work and not wait):
                 self._wake.clear()
                 deadline: float | None = None
-                if free:
+                if free > 0:
                     poll_at = self._last_claim + self._poll
                     deadline = min(poll_at, retry_wait_at) if idle else poll_at
                 try:
@@ -388,7 +387,7 @@ class AsyncWorker:
                     wait_failures = 0
                     reported_wait = False
                 elif wait_failures == 2:
-                    retry_wait_at = loop.time() + 55.0 + backoff(0, 10.0, 10.0)
+                    retry_wait_at = loop.time() + random.uniform(55.0, 65.0)
                     wait_failures = 0
                 if jobs:
                     self._start_jobs(jobs, asked)
@@ -398,7 +397,7 @@ class AsyncWorker:
                 if wait and self._stopping.is_set():
                     return
                 if wait and (error.status == 404 or error.code == "overloaded"):
-                    retry_wait_at = float("inf") if error.status == 404 else loop.time() + 60.0
+                    retry_wait_at = float("inf") if error.status == 404 else loop.time() + random.uniform(55.0, 65.0)
                     wait_failures = 0
                     continue
                 if not failures and not (wait and reported_wait):
@@ -475,7 +474,7 @@ class AsyncWorker:
             if run.span is not None:
                 cancelled = isinstance(run.ended, JobCancelledError)
                 run.span.end(run.outcome or ("cancelled" if cancelled else "lease_lost"), run.failure)
-            run.close(_RELEASED_REASON)
+            run.close(LeaseLostError("The worker released the job"))
             del self._runs[run]
             if not self._runs:
                 self._clear_lease_timer()

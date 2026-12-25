@@ -814,7 +814,7 @@ class Fake(unittest.IsolatedAsyncioTestCase):
 
 class Units(unittest.IsolatedAsyncioTestCase):
     def test_token_controls(self) -> None:
-        for token in ("test\n", "test\t", "test\x7f", "test\x85"):
+        for token in ("test\n", "test\t", "test\x7f", "test\x85", "tokén", "tok🚀"):
             with self.subTest(token=token), self.assertRaisesRegex(ValueError, "token"):
                 AsyncClient(token=token)
         with patch.dict(os.environ, SYSTOLE_TOKEN="test\r"), self.assertRaises(ValueError):
@@ -978,3 +978,648 @@ class Units(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(next_attempts, 1)
         finally:
             await srv.close()
+
+    async def test_raw_pool_limits_strict_headers_and_sse_chunked_error(self) -> None:
+        mode = ""
+
+        async def handle_tcp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                if mode == "dup-cl-diff":
+                    writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\nContent-Length: 12\r\n\r\n{"ok":true} ')
+                elif mode == "bad-cl":
+                    writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 11x\r\nConnection: close\r\n\r\n{"ok":true}')
+                elif mode == "big-head":
+                    writer.write(b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * (70 * 1024) + b"\r\n\r\n")
+                elif mode == "big-cl":
+                    writer.write(f"HTTP/1.1 200 OK\r\nContent-Length: {21 * 1024 * 1024}\r\n\r\n{{}}".encode())
+                elif mode == "big-chunked":
+                    writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    frame = f"{1024 * 1024:x}\r\n".encode() + b"a" * (1024 * 1024) + b"\r\n"
+                    for _ in range(21):
+                        writer.write(frame)
+                        await writer.drain()
+                elif mode == "sse-chunked-error":
+                    body = b'{"error":{"code":"unauthorized","message":"bad tok"}}'
+                    writer.write(
+                        f"HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\n\r\n{len(body):x}\r\n".encode()
+                        + body
+                        + b"\r\n0\r\n\r\n"
+                    )
+                    await writer.drain()
+                    # Keep socket open to prove chunked SSE error resolves without waiting for EOF.
+                    await asyncio.sleep(2.0)
+                elif mode == "big-stream-chunk":
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        b"10001\r\n"
+                        + b"x" * 1024
+                    )
+                await writer.drain()
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            finally:
+                writer.close()
+
+        srv = await asyncio.start_server(handle_tcp, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            async with AsyncClient(f"http://127.0.0.1:{port}", token="test", retries=0, timeout=1.0) as client:
+                for bad_mode in ("dup-cl-diff", "bad-cl", "big-head", "big-cl", "big-chunked"):
+                    mode = bad_mode
+                    with self.subTest(mode=bad_mode), self.assertRaises(SystoleError) as err:
+                        await client.run_schedule("s")
+                    self.assertEqual(err.exception.code, "network")
+
+                mode = "sse-chunked-error"
+                with self.assertRaises(SystoleError) as err:
+                    async for _ in client._http.events(["q"]):
+                        pass
+                self.assertEqual(err.exception.code, "unauthorized")
+                self.assertIn("bad tok", str(err.exception))
+
+                mode = "big-stream-chunk"
+                with self.assertRaises(SystoleError) as err:
+                    async for _ in client._http.events(["q"]):
+                        pass
+                self.assertEqual(err.exception.code, "network")
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    async def test_merged_enqueue_splits_forbidden(self) -> None:
+        async def route(req: web.Request) -> web.StreamResponse:
+            body = await req.json()
+            if req.path == "/v1/jobs/batch":
+                if any(j["queue"] == "b" for j in body["jobs"]):
+                    return refused("forbidden", 403)
+                return web.json_response(
+                    {"jobs": [{"id": f"id-{j['payload']}", "duplicate": False} for j in body["jobs"]]}, status=201
+                )
+            if body["queue"] == "b":
+                return refused("forbidden", 403)
+            return web.json_response({"id": f"id-{body['payload']}", "duplicate": False}, status=201)
+
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", route)
+        srv = TestServer(app)
+        await srv.start_server()
+        try:
+            async with AsyncClient(str(srv.make_url("/")), token="test", retries=0) as client:
+                a1, b, a2 = await asyncio.gather(
+                    client.enqueue("a", payload="1"),
+                    client.enqueue("b", payload="2"),
+                    client.enqueue("a", payload="3"),
+                    return_exceptions=True,
+                )
+                self.assertEqual(a1, Enqueued("id-1", False))
+                self.assertIsInstance(b, SystoleError)
+                assert isinstance(b, SystoleError)
+                self.assertEqual(b.code, "forbidden")
+                self.assertEqual(a2, Enqueued("id-3", False))
+        finally:
+            await srv.close()
+
+    async def test_silent_heartbeat_expires_on_time_not_late(self) -> None:
+        # Point C: lease expiry must fire at lease end (~1.0 s), not 10% late (~1.1 s) when heartbeats hang.
+        lost_at: list[float] = []
+        started_at: list[float] = []
+        done = asyncio.Event()
+        hang = asyncio.Event()
+        served = 0
+
+        async def route(req: web.Request) -> web.StreamResponse:
+            nonlocal served
+            if req.path.startswith("/v1/events"):
+                resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await resp.prepare(req)
+                await resp.write(b": hi\n\n")
+                await done.wait()
+                return resp
+            if req.path == "/v1/next":
+                return refused("not_found", 404)
+            if req.path == "/v1/claim":
+                served += 1
+                return web.json_response({"jobs": [claim(1)] if served == 1 else []})
+            if req.path.endswith("/heartbeat"):
+                await hang.wait()
+                return web.json_response({"cancelled": False})
+            return web.json_response({"ok": True})
+
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", route)
+        srv = TestServer(app)
+        await srv.start_server()
+        try:
+            async with AsyncClient(str(srv.make_url("/")), token="test", retries=0) as client:
+                worker = AsyncWorker(client, ["test"], concurrency=1, lease_ms=1000)
+
+                @worker.handler("test")
+                async def handle(value: int, ctx: AsyncContext) -> int:
+                    started_at.append(asyncio.get_running_loop().time())
+                    try:
+                        await ctx.wait_cancelled()
+                    finally:
+                        lost_at.append(asyncio.get_running_loop().time())
+                        done.set()
+                    return value
+
+                async with worker:
+                    await asyncio.wait_for(done.wait(), 3.0)
+                    hang.set()
+                elapsed = lost_at[0] - started_at[0]
+                self.assertLess(elapsed, 1.07, f"expected lease expiry near 1.0 s, took {elapsed:.3f} s")
+        finally:
+            hang.set()
+            await srv.close()
+
+    async def test_pool_malformed_numbers_1xx_extra_bytes_prefix_and_wrong_ctype_close(self) -> None:
+        # Points D, E (extra bytes), K (wrong content type socket close, percent-encoded prefix).
+        mode = ""
+        connections = 0
+        seen_paths: list[bytes] = []
+        wrong_ctype_closed = asyncio.Event()
+
+        async def handle_tcp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal connections
+            connections += 1
+            try:
+                while True:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    first_line = head.split(b"\r\n", 1)[0]
+                    parts = first_line.split(b" ")
+                    if len(parts) >= 2:
+                        seen_paths.append(parts[1])
+                    if mode == "huge-cl":
+                        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: " + b"9" * 5000 + b"\r\n\r\n{}")
+                        await writer.drain()
+                        break
+                    elif mode == "bad-chunk-body":
+                        writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n")
+                        await writer.drain()
+                        break
+                    elif mode == "underscore-chunk-body":
+                        writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1_0\r\n0123456789abcdef\r\n0\r\n\r\n")
+                        await writer.drain()
+                        break
+                    elif mode == "bad-chunk-sse":
+                        writer.write(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                            b"+5\r\n: hi\n\r\n"
+                        )
+                        await writer.drain()
+                        break
+                    elif mode == "many-100":
+                        body = b'{"queues":[]}'
+                        writer.write(
+                            b"HTTP/1.1 100 Continue\r\n\r\n" * 2000
+                            + f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                            + body
+                        )
+                        await writer.drain()
+                    elif mode == "extra-bytes":
+                        body = b'{"queues":[]}'
+                        writer.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body + b"GARBAGE")
+                        await writer.drain()
+                    elif mode == "ok":
+                        body = b'{"queues":[]}'
+                        writer.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                        await writer.drain()
+                    elif mode == "wrong-ctype-sse":
+                        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nnot sse")
+                        await writer.drain()
+                        # Wait until client closes the socket!
+                        rest = await reader.read(16)
+                        if not rest:
+                            wrong_ctype_closed.set()
+                        break
+            except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+                if mode == "wrong-ctype-sse":
+                    wrong_ctype_closed.set()
+            finally:
+                writer.close()
+
+        srv = await asyncio.start_server(handle_tcp, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            async with AsyncClient(f"http://127.0.0.1:{port}", token="test", retries=0, timeout=1.0) as client:
+                for bad in ("huge-cl", "bad-chunk-body", "underscore-chunk-body"):
+                    mode = bad
+                    with self.subTest(mode=bad), self.assertRaises(SystoleError) as err:
+                        await client.list_queues()
+                    self.assertEqual(err.exception.code, "network")
+
+                mode = "bad-chunk-sse"
+                with self.assertRaises(SystoleError) as err:
+                    async for _ in client._http.events(["q"]):
+                        pass
+                self.assertEqual(err.exception.code, "network")
+
+                mode = "many-100"
+                self.assertEqual(await client.list_queues(), [])
+
+                # Extra bytes after Content-Length must taint the socket so the next call opens a fresh one.
+                mode = "extra-bytes"
+                self.assertEqual(await client.list_queues(), [])
+                conns_after_extra = connections
+                mode = "ok"
+                self.assertEqual(await client.list_queues(), [])
+                self.assertEqual(connections, conns_after_extra + 1, "socket with extra bytes was reused")
+
+                # 200 with wrong Content-Type must close the stream socket immediately even while caller holds iterator.
+                mode = "wrong-ctype-sse"
+                assert client._http._pool is not None
+                st, ct, held_chunks = await client._http._pool.open_stream("/v1/events", 1.0, 1.0)
+                self.assertEqual((st, ct), (200, b"text/plain"))
+                await asyncio.wait_for(wrong_ctype_closed.wait(), 1.0)
+                self.assertIsNotNone(held_chunks)
+                wrong_ctype_closed.clear()
+                with self.assertRaises(SystoleError) as err:
+                    async for _ in client._http.events(["q"]):
+                        pass
+                self.assertEqual(err.exception.code, "unexpected_response")
+                await asyncio.wait_for(wrong_ctype_closed.wait(), 1.0)
+
+            # Percent-encoded URL prefix with space and non-ASCII.
+            mode = "ok"
+            seen_paths.clear()
+            async with AsyncClient(f"http://127.0.0.1:{port}/my app/café", token="test", retries=0, timeout=1.0) as pref:
+                self.assertEqual(await pref.list_queues(), [])
+            self.assertEqual(seen_paths[-1], b"/my%20app/caf%C3%A9/v1/queues")
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    async def test_pool_connection_cap_and_heartbeat_priority(self) -> None:
+        # Point H: cap normal connections at 100, and heartbeats must not starve behind 100 slow requests.
+        active = 0
+        peak = 0
+        all_100 = asyncio.Event()
+        release = asyncio.Event()
+
+        async def handle_tcp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal active, peak
+            try:
+                while True:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    line = head.split(b"\r\n", 1)[0]
+                    if b"/heartbeat" in line:
+                        # Drain small body if Content-Length present
+                        for h in head.split(b"\r\n")[1:]:
+                            if h.lower().startswith(b"content-length:"):
+                                n = int(h.split(b":", 1)[1].strip())
+                                if n:
+                                    await reader.readexactly(n)
+                        body = b'{"cancelled":false}'
+                        writer.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                        await writer.drain()
+                        continue
+                    active += 1
+                    peak = max(peak, active)
+                    if active == 100:
+                        all_100.set()
+                    await release.wait()
+                    active -= 1
+                    body = b'{"queues":[]}'
+                    writer.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+                pass
+            finally:
+                writer.close()
+
+        srv = await asyncio.start_server(handle_tcp, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            async with AsyncClient(f"http://127.0.0.1:{port}", token="test", retries=0, timeout=5.0) as client:
+                slow = [asyncio.create_task(client.list_queues()) for _ in range(115)]
+                await asyncio.wait_for(all_100.wait(), 3.0)
+                await asyncio.sleep(0.05)
+                self.assertLessEqual(peak, 100, f"peak concurrent connections exceeded 100: {peak}")
+                # While all 100 slots are occupied, a priority heartbeat must succeed immediately.
+                hb = await asyncio.wait_for(
+                    client._http.request("POST", "/v1/jobs/1/heartbeat", b'{"lease":"1.1"}', retries=0, priority=True),
+                    1.0,
+                )
+                self.assertEqual(hb, {"cancelled": False})
+                release.set()
+                results = await asyncio.gather(*slow)
+                self.assertEqual(len(results), 115)
+                self.assertLessEqual(peak, 100)
+        finally:
+            release.set()
+            srv.close()
+            await srv.wait_closed()
+
+    def test_pool_second_event_loop_drops_stale_sockets(self) -> None:
+        # Point G: reusing AsyncClient on a second event loop must not write to a socket of the closed loop.
+        import socket as std_socket
+        import threading
+
+        calls = 0
+        stop = threading.Event()
+        lsock = std_socket.socket(std_socket.AF_INET, std_socket.SOCK_STREAM)
+        lsock.setsockopt(std_socket.SOL_SOCKET, std_socket.SO_REUSEADDR, 1)
+        lsock.bind(("127.0.0.1", 0))
+        port = lsock.getsockname()[1]
+        lsock.listen(8)
+        lsock.settimeout(0.1)
+
+        def handle_conn(conn: std_socket.socket) -> None:
+            nonlocal calls
+            with conn:
+                conn.settimeout(0.2)
+                while not stop.is_set():
+                    try:
+                        data = conn.recv(4096)
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    calls += 1
+                    body = b'{"id":"1","duplicate":false}' if b"/v1/jobs" in data else b'{"queues":[]}'
+                    status = b"201 Created" if b"/v1/jobs" in data else b"200 OK"
+                    conn.sendall(b"HTTP/1.1 " + status + f"\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+
+        def serve() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _ = lsock.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=handle_conn, args=(conn,), daemon=True).start()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            client = AsyncClient(f"http://127.0.0.1:{port}", token="test", retries=1, timeout=1.0)
+            asyncio.run(client.list_queues())
+            self.assertEqual(calls, 1)
+            # Second event loop: must drop the free socket from the closed loop and succeed on the first try.
+            res = asyncio.run(client.enqueue("q", payload=1))
+            self.assertEqual(res, Enqueued("1", False))
+            self.assertEqual(calls, 2)
+        finally:
+            stop.set()
+            thread.join(timeout=2)
+            lsock.close()
+
+    async def test_worker_refill_guards_stop_wait_lease_origin_and_distinct_release_errors(self) -> None:
+        # Points E (Python mutations) + I (distinct LeaseLostError per run).
+        # 1. Refill not requested while stopping; refill not requested after lost answer; oversized refill rejected.
+        complete_bodies: list[dict[str, object]] = []
+        errors: list[BaseException] = []
+        done1 = asyncio.Event()
+        drop_first_complete = True
+        oversized_mode = False
+        ran: list[int] = []
+
+        async def route1(req: web.Request) -> web.StreamResponse:
+            nonlocal drop_first_complete
+            if req.path.startswith("/v1/events"):
+                resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await resp.prepare(req)
+                await resp.write(b": hi\n\n")
+                await done1.wait()
+                return resp
+            if req.path == "/v1/next":
+                return refused("not_found", 404)
+            body = await req.json()
+            if req.path == "/v1/claim":
+                return web.json_response({"jobs": [claim(1)] if not ran else []})
+            if req.path == "/v1/complete":
+                complete_bodies.append(body)
+                if drop_first_complete:
+                    drop_first_complete = False
+                    assert req.transport is not None
+                    req.transport.close()
+                    return web.Response()
+                if oversized_mode:
+                    # 2 refill jobs for 1 completed job must be rejected!
+                    return web.json_response({"results": [{"ok": True}], "jobs": [claim(2), claim(3)]})
+                return web.json_response({"results": [{"ok": True} for _ in body["jobs"]]})
+            return web.json_response({"ok": True})
+
+        app1 = web.Application()
+        app1.router.add_route("*", "/{path:.*}", route1)
+        srv1 = TestServer(app1)
+        await srv1.start_server()
+        try:
+            # 1a. Lost answer to complete+refill must NOT send `claim` on the retry.
+            async with AsyncClient(str(srv1.make_url("/")), token="test", retries=0) as client:
+                worker = AsyncWorker(client, ["test"], concurrency=1, on_error=lambda e, _: errors.append(e))
+
+                @worker.handler("test")
+                async def h1(v: int, ctx: AsyncContext) -> int:
+                    ran.append(v)
+                    return v
+
+                async with worker:
+                    await asyncio.sleep(0.35)
+                done1.set()
+            self.assertGreaterEqual(len(complete_bodies), 2)
+            self.assertIn("claim", complete_bodies[0])
+            self.assertNotIn("claim", complete_bodies[1], "retry after lost answer must not ask for refill")
+
+            # 1b. Oversized refill (2 jobs for 1 completion) must be rejected and not run.
+            complete_bodies.clear()
+            errors.clear()
+            ran.clear()
+            done1.clear()
+            oversized_mode = True
+            async with AsyncClient(str(srv1.make_url("/")), token="test", retries=0) as client:
+                worker = AsyncWorker(client, ["test"], concurrency=1, on_error=lambda e, _: errors.append(e))
+
+                @worker.handler("test")
+                async def h2(v: int, ctx: AsyncContext) -> int:
+                    ran.append(v)
+                    return v
+
+                async with worker:
+                    await asyncio.sleep(0.25)
+                done1.set()
+            self.assertEqual(ran, [1], "oversized refill jobs must not run")
+        finally:
+            done1.set()
+            await srv1.close()
+
+        # 2. Refill while stopping must NOT include `claim`; stop(timeout=0) must wait for open `/v1/next`
+        #    and release its late job; and lease deadline must count from `asked`, not answer.
+        next_entered = asyncio.Event()
+        next_release = asyncio.Event()
+        released_ids: list[str] = []
+        stopping_completes: list[dict[str, object]] = []
+        handler_started = asyncio.Event()
+        handler_finish = asyncio.Event()
+        done2 = asyncio.Event()
+        phase = "stopping-refill"
+        ran2: list[int] = []
+        lease_lost_elapsed: list[float] = []
+
+        async def route2(req: web.Request) -> web.StreamResponse:
+            if req.path.startswith("/v1/events"):
+                resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await resp.prepare(req)
+                await resp.write(b": hi\n\n")
+                await done2.wait()
+                return resp
+            if req.path == "/v1/next":
+                if phase == "open-wait":
+                    next_entered.set()
+                    await next_release.wait()
+                    return web.json_response({"jobs": [claim(99)]})
+                return refused("not_found", 404)
+            if req.path == "/v1/claim":
+                if phase == "stopping-refill" and not ran2:
+                    return web.json_response({"jobs": [claim(10)]})
+                if phase == "lease-origin" and not ran2:
+                    await asyncio.sleep(0.55)
+                    return web.json_response({"jobs": [claim(20)]})
+                return web.json_response({"jobs": []})
+            if req.path == "/v1/complete":
+                body = await req.json()
+                stopping_completes.append(body)
+                return web.json_response({"results": [{"ok": True} for _ in body["jobs"]]})
+            if req.path.endswith("/wait"):
+                released_ids.append(req.path)
+                return web.json_response({"state": "waiting"})
+            if req.path.endswith("/heartbeat"):
+                await done2.wait()
+                return web.json_response({"cancelled": False})
+            return web.json_response({"ok": True})
+
+        app2 = web.Application()
+        app2.router.add_route("*", "/{path:.*}", route2)
+        srv2 = TestServer(app2)
+        await srv2.start_server()
+        try:
+            # 2a. Stopping while handler finishes -> /v1/complete has no `claim`.
+            async with AsyncClient(str(srv2.make_url("/")), token="test", retries=0) as client:
+                worker = AsyncWorker(client, ["test"], concurrency=1)
+
+                @worker.handler("test")
+                async def hs(v: int, ctx: AsyncContext) -> int:
+                    ran2.append(v)
+                    handler_started.set()
+                    await handler_finish.wait()
+                    return v
+
+                await worker.start()
+                await asyncio.wait_for(handler_started.wait(), 2.0)
+                stop_task = asyncio.create_task(worker.stop(timeout=2.0))
+                await asyncio.sleep(0.05)
+                handler_finish.set()
+                await asyncio.wait_for(stop_task, 2.0)
+            self.assertEqual(len(stopping_completes), 1)
+            self.assertNotIn("claim", stopping_completes[0], "must not ask for refill while stopping")
+
+            # 2b. stop(timeout=0) waits for an open `/v1/next` and releases late jobs without running them.
+            phase = "open-wait"
+            ran2.clear()
+            released_ids.clear()
+            async with AsyncClient(str(srv2.make_url("/")), token="test", retries=0) as client:
+                worker = AsyncWorker(client, ["test"], concurrency=1)
+
+                @worker.handler("test")
+                async def hw(v: int, ctx: AsyncContext) -> int:
+                    ran2.append(v)
+                    return v
+
+                await worker.start()
+                await asyncio.wait_for(next_entered.wait(), 2.0)
+                t0 = asyncio.get_running_loop().time()
+
+                async def release_soon() -> None:
+                    await asyncio.sleep(1.25)
+                    next_release.set()
+
+                rel = asyncio.create_task(release_soon())
+                await asyncio.wait_for(worker.stop(timeout=0), 3.0)
+                elapsed = asyncio.get_running_loop().time() - t0
+                await rel
+            self.assertGreaterEqual(elapsed, 1.2, "stop(timeout=0) did not wait for open /v1/next")
+            self.assertEqual(ran2, [], "late job from /v1/next ran after stop")
+            self.assertEqual(released_ids, ["/v1/jobs/99/wait"])
+
+            # 2c. Lease deadline counts from `asked`, not from when the answer arrived.
+            phase = "lease-origin"
+            ran2.clear()
+            lease_done = asyncio.Event()
+            async with AsyncClient(str(srv2.make_url("/")), token="test", retries=0) as client:
+                worker = AsyncWorker(client, ["test"], concurrency=1, lease_ms=1000)
+
+                @worker.handler("test")
+                async def hl(v: int, ctx: AsyncContext) -> int:
+                    ran2.append(v)
+                    t_start = asyncio.get_running_loop().time()
+                    try:
+                        await ctx.wait_cancelled()
+                    finally:
+                        lease_lost_elapsed.append(asyncio.get_running_loop().time() - t_start)
+                        lease_done.set()
+                    return v
+
+                async with worker:
+                    await asyncio.wait_for(lease_done.wait(), 3.0)
+            self.assertLess(lease_lost_elapsed[0], 0.65, f"lease counted from answer instead of asked: {lease_lost_elapsed[0]:.3f} s")
+
+            # 2d. Point I: distinct LeaseLostError instances per released run from AsyncWorker (no shared traceback).
+            phase = "distinct-release"
+            ended_errors: list[BaseException | None] = []
+            released_done = asyncio.Event()
+            claimed_count = 0
+
+            async def route_release(req: web.Request) -> web.StreamResponse:
+                nonlocal claimed_count
+                if req.path.startswith("/v1/events"):
+                    resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                    await resp.prepare(req)
+                    await resp.write(b": hi\n\n")
+                    await released_done.wait()
+                    return resp
+                if req.path == "/v1/next":
+                    return refused("not_found", 404)
+                if req.path == "/v1/claim":
+                    if claimed_count < 2:
+                        claimed_count += 1
+                        return web.json_response({"jobs": [claim(100 + claimed_count)]})
+                    return web.json_response({"jobs": []})
+                if req.path == "/v1/complete":
+                    body = await req.json()
+                    return web.json_response({"results": [{"ok": True} for _ in body["jobs"]]})
+                return web.json_response({"ok": True})
+
+            app_rel = web.Application()
+            app_rel.router.add_route("*", "/{path:.*}", route_release)
+            srv_rel = TestServer(app_rel)
+            await srv_rel.start_server()
+            try:
+                runs_seen: list[object] = []
+                async with AsyncClient(str(srv_rel.make_url("/")), token="test", retries=0) as client:
+                    worker = AsyncWorker(client, ["test"], concurrency=1)
+
+                    @worker.handler("test")
+                    async def hr(v: int, ctx: AsyncContext) -> int:
+                        runs_seen.append(ctx._run)
+                        if len(runs_seen) == 2:
+                            released_done.set()
+                        return v
+
+                    async with worker:
+                        await asyncio.wait_for(released_done.wait(), 2.0)
+                        await asyncio.sleep(0.05)
+                ended_errors = [getattr(r, "ended", None) for r in runs_seen]
+                self.assertEqual(len(ended_errors), 2)
+                self.assertIsInstance(ended_errors[0], LeaseLostError)
+                self.assertIsInstance(ended_errors[1], LeaseLostError)
+                self.assertIsNot(ended_errors[0], ended_errors[1], "released runs must not share one LeaseLostError instance")
+            finally:
+                released_done.set()
+                await srv_rel.close()
+        finally:
+            done2.set()
+            await srv2.close()

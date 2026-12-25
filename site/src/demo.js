@@ -7,12 +7,12 @@ const past = new Map(), second = () => Math.floor((Date.now() + options.clock) /
 Object.assign(options, { trouble: 0.25, everyQueue: true, clock: -125_000 });
 seed(600);
 const watch = { jobs: true, only: null, write(text) {
-  const state = text.match(/"state":"(completed|failed)"/)?.[1];
-  if (state) past.get(second())[state === "completed" ? 0 : 1]++;
+  const said = text.match(/^data: (.*"state":"(?:completed|failed)".*)$/m);
+  if (said) past.get(second()).push(JSON.parse(said[1]));
 } };
 streams.add(watch);
 for (; options.clock < 0; options.clock += 250) {
-  if (!past.has(second())) past.set(second(), [0, 0]);
+  if (!past.has(second())) past.set(second(), []);
   tick();
 }
 streams.delete(watch);
@@ -33,9 +33,9 @@ function events(signal) {
     cancel: stop,
   }));
 }
-// `ring` and `slot` belong to the page's own script. It fills them from the events it hears.
+// `ring`, `slot` and `tally` belong to the page's own script. It fills its charts with them from the events it hears.
 function remember() {
-  for (const [t, [ok, bad]] of past) { const i = slot(t); ring.ok[i] = ok; ring.bad[i] = bad; ring.up[i] = 1; }
+  for (const [t, jobs] of past) { for (const j of jobs) tally(t, j.queue, j.state); ring.up[slot(t)] = 1; }
   past.clear();
 }
 

@@ -93,6 +93,13 @@ pre{margin:0;background:var(--box);color:#f7ebe7;padding:18px 20px;overflow-x:au
 .dia .zz{display:none;font:22px var(--head);fill:var(--mute)}.dia[data-mood=sleep] .zz{display:block}
 .held{display:grid;grid-template-columns:minmax(0,1fr);gap:28px 48px;align-items:center;margin-top:34px}@media(min-width:820px){.held{grid-template-columns:auto minmax(0,1fr)}}
 .held .dia{width:210px;height:217px}
+/* The Dia that asks about the payment. The animations end in the pose that is drawn without them. */
+.dread .bd *{fill:#b5152e}.dread .sh{stroke:#ef6a7d}.dread .cut *{fill:#2a0309;stroke:var(--ink);stroke-width:4}.dread .dr{fill:#7d0a1c}
+.dread .vn,.dread .scar{fill:none;stroke:#6d0717;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}.dread .scar{stroke:#2a0309}
+.dia.dread .pit{fill:#1a0206;stroke:none}.dia.dread .wh{fill:#fff1d6;stroke:none}.dread .th{fill:#fff1d6}.dread .tg-e{fill:#d8455c}
+.dread .mo,.dread .coin{display:none}.dread[data-mood=wait] .wait,.dread[data-mood=yes] :is(.yes,.grin),.dread[data-mood=no] :is(.no,.grit){display:block}
+.dia.dread .no circle{fill:#ff3348}.dia.dread .no .em circle{fill:#ff334855}.dread .pu{transform:translate(var(--lx,0),var(--ly,0));transition:transform .12s ease-out}
+.dread .coin circle{fill:#f5b83d;stroke:var(--ink);stroke-width:3}.dread .coin path{fill:none;stroke:#6b4300;stroke-width:2.5;stroke-linecap:round}
 .card{border:1px solid var(--g2);background-color:var(--pa);padding:20px 22px;max-width:660px}
 .card .row{display:flex;flex-wrap:wrap;gap:4px 22px;color:var(--mute);font-size:14.5px}.card .row b{font-weight:400;color:var(--ink)}
 .card .q{margin-top:10px;font-size:18px}.card .btns{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
@@ -141,5 +148,19 @@ dialog{border:1px solid var(--g2);background:var(--pa);color:var(--ink);padding:
 #flat{position:fixed;inset:0;z-index:20;pointer-events:none;display:grid;align-content:center}#flat svg{width:100%;height:220px}#flat path{fill:none;stroke:var(--redt);stroke-width:3;vector-effect:non-scaling-stroke;stroke-linejoin:round}
 .wd{display:inline-block;will-change:transform}
 @media(prefers-reduced-motion:no-preference){.dia[data-mood=sleep] .bd,.dia[data-mood=sleep] .sh{animation:br 3.6s ease-in-out infinite;transform-origin:50% 100%}@keyframes br{50%{transform:scale(1.02,.975)}}.dia .zz text{animation:zz 3.6s ease-in-out infinite}.dia .zz text+text{animation-delay:.5s}@keyframes zz{50%{transform:translateY(-6px)}}}
+@media(prefers-reduced-motion:no-preference){.dread :is(.bt,.mv){transform-origin:84px 170px}.dread :is(.lid,.dr,.maw,.grin,.grit,.coin,.em circle){transform-box:fill-box;transform-origin:50% 50%}
+.dread .bt{animation:lub 2.2s ease-in-out infinite}@keyframes lub{0%,34%,to{transform:none}8%{transform:scale(1.045,.965)}15%{transform:none}22%{transform:scale(1.03,.98)}}
+.dread .lid{animation:lid 5.3s infinite}@keyframes lid{0%,61%,65%,68%,to{transform:none}63%,66.5%{transform:scaleY(.06)}}
+.dread .dr{transform-origin:50% 0;animation:dr 4.4s ease-in infinite}@keyframes dr{0%{transform:scaleY(.3)}70%{transform:scaleY(1.9)}78%,to{transform:scaleY(.3)}}
+/* Yes: it looks up, opens wide, bites the coin and grins. */
+.dread[data-mood=yes] .mv{animation:bite 1.5s both}@keyframes bite{0%{transform:none}12%{transform:scale(1.05,.93)}30%{transform:translateY(-12px) scale(.95,1.08)}36%{transform:translateY(-12px) scale(.95,1.08)}42%{transform:scale(1.13,.84)}52%{transform:translateY(-5px) scale(.97,1.05)}62%{transform:scale(1.05,.95)}70%,to{transform:none}}
+.dread[data-mood=yes] :is(.maw,.coin){display:block}.dread[data-mood=yes] .coin{animation:coin .6s ease-in both}@keyframes coin{0%{transform:translateY(-190px) rotate(-200deg)}96%{opacity:1}to{transform:translateY(2px);opacity:0}}
+.dread[data-mood=yes] .maw{animation:shut 1.5s both}@keyframes shut{0%{transform:scale(.4,.1);opacity:1}18%,36%{transform:scale(1.08);opacity:1}41%{transform:scale(1.1,.2);opacity:1}41.1%,to{opacity:0}}
+.dread[data-mood=yes] .grin{animation:grin 1.5s both}@keyframes grin{0%,41%{opacity:0;transform:scale(.7,.3)}41.1%{opacity:1;transform:scale(.7,.3)}50%{transform:scale(1.12,1.1)}58%{transform:scale(1.04,.8)}66%{transform:scale(1.06,1.05)}76%,to{opacity:1;transform:none}}
+/* No: it flinches, roars, and grits its teeth to go again. */
+.dread[data-mood=no] .mv{animation:roar 1.5s both}@keyframes roar{0%{transform:none}10%{transform:scale(1.08,.86)}18%{transform:scale(1.12,1.12) rotate(-3deg)}24%{transform:scale(1.15) rotate(3deg)}30%{transform:scale(1.16) rotate(-3deg)}36%{transform:scale(1.16) rotate(3deg)}42%{transform:scale(1.15) rotate(-2.5deg)}48%{transform:scale(1.14) rotate(2.5deg)}54%{transform:scale(1.12) rotate(-2deg)}60%{transform:scale(1.08) rotate(1deg)}70%{transform:scale(1.04,.93)}80%,to{transform:none}}
+.dread[data-mood=no] .maw{display:block;animation:maw 1.5s both}@keyframes maw{0%,9%{opacity:0;transform:scale(.5,.1)}10%{opacity:1;transform:scale(.5,.1)}20%,54%{opacity:1;transform:scale(1.22,1.12)}64%{opacity:1;transform:scale(1,.25)}64.1%,to{opacity:0}}
+.dread[data-mood=no] .grit{animation:grit 1.5s both}@keyframes grit{0%,64%{opacity:0;transform:scaleY(.4)}64.1%{opacity:1;transform:scaleY(.4)}74%{transform:scale(1.1)}82%,to{opacity:1;transform:none}}
+.dread[data-mood=no] .bt{animation:lub .62s ease-in-out 1.5s 10}.dread[data-mood=no] .em circle{animation:em .62s ease-in-out 12}@keyframes em{50%{transform:scale(1.5)}}}
 @media(forced-colors:active){.bars i,.st,.kill{forced-color-adjust:none}}
 @media print{.strip,.night,.sw,#toast{display:none}}

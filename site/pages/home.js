@@ -1,6 +1,6 @@
 import * as site from "../site.js";
 import { bars } from "../lib/bench.js";
-import { dia } from "../lib/dia.js";
+import { dread } from "../lib/dia.js";
 import { command, source, workers } from "../lib/parts.js";
 import { strips } from "../lib/strips.js";
 import { path, trace } from "../lib/trace.js";
@@ -47,7 +47,7 @@ export default ({ bench: b, run }) => {
 <section class="s w"><h2>A worker is a few lines</h2><p class="in">This one sends a welcome mail, sleeps for a day and sends some tips. Restart it whenever you like. While it sleeps, the job takes no worker.</p>${workers()}</section>
 
 <section class="s w"><h2>Did the customer pay?</h2><p class="in">A worker died in the middle of a payment. Most queues run the job again. Tell Systole to hold it, and it asks.</p>
-<div class="held">${dia("worry", "Dia, a small worried heart")}
+<div class="held">${dread("Dia, a heart sewn back together. It is watching you.")}
 <div class="card" id="held"><div class="row"><span>job <b>1042</b></span><span>queue <b>payments</b></span><span>state <b class="state">held</b></span></div>
 <p class="q">The worker is gone. Did the payment for order 42 go through?</p>
 <div class="btns"><button type="button" class="btn" data-paid="1">Yes, it did</button><button type="button" class="btn" data-paid="">No, it didn't</button></div>

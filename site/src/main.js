@@ -279,10 +279,26 @@ if (store.get("systole-rest") && have.size === 9) rest(true);
 const card = $("held");
 if (card) {
   const face = card.parentElement.querySelector(".dia"), out = card.querySelector(".out"), state = card.querySelector(".state"), buttons = card.querySelector(".btns");
+  const names = { yes: "Dia bites a coin and grins with far too many teeth.", no: "Dia roars, then grits its teeth to go again." };
+  const mood = (name) => {
+    face.dataset.mood = "";
+    face.getBoundingClientRect(); // so a second press plays it again
+    face.dataset.mood = name;
+    face.setAttribute("aria-label", names[name]);
+  };
+  // Its eyes follow the pointer, and the button that has the focus.
+  const look = (x, y) => {
+    const r = face.getBoundingClientRect(), dx = x - r.left - r.width / 2, dy = y - r.top - r.height / 2, far = Math.hypot(dx, dy) || 1, by = Math.min(1, far / 160);
+    face.style.setProperty("--lx", `${((dx / far) * by * 6).toFixed(1)}px`);
+    face.style.setProperty("--ly", `${((dy / far) * by * 6).toFixed(1)}px`);
+  };
+  card.closest("section").addEventListener("pointermove", (e) => look(e.clientX, e.clientY));
+  buttons.addEventListener("focusin", (e) => { const r = e.target.getBoundingClientRect(); look(r.left + r.width / 2, r.top + r.height / 2); });
   buttons.addEventListener("click", (e) => {
     const yes = e.target.dataset.paid;
     if (yes === undefined) return;
-    face.dataset.mood = "happy";
+    mood(yes ? "yes" : "no");
+    sound?.heart();
     state.textContent = yes ? "completed" : "ready";
     out.innerHTML = yes ? "Good. <code>systole settle 1042</code> marks it completed, and nobody is charged again." : "Then <code>systole retry 1042</code> runs it again, with all its attempts.";
     found("held");

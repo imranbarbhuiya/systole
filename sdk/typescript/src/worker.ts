@@ -73,6 +73,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   /** Whether a claim may find something. */
   #mayHaveWork = true;
   #lastClaim = 0;
+  #pending: { jobs: Claimed[]; askedAt: number } | undefined;
   #wake: () => void = () => {};
 
   constructor(client: Systole<Jobs>, options: WorkerOptions<Jobs>) {
@@ -87,7 +88,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     this.#transport = getTransport(client);
     this.#tracing = getTracing(client);
     this.#api = new LeaseApi(this.#transport, this.#leaseMs);
-    this.#completer = new Completer(this.#api, Math.min(this.#leaseMs / 2, 10_000));
+    this.#completer = new Completer(this.#api, Math.min(this.#leaseMs / 2, 10_000), (n) => this.#refill(n));
   }
 
   /** How many jobs are running here now. */
@@ -139,7 +140,8 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
 
   async #idle(): Promise<void> {
     await this.#claiming;
-    await Promise.all(this.#runs.values());
+    // A claim sent with the last completions may still arrive. Wait for its put-backs too.
+    while (this.#runs.size > 0) await Promise.all(this.#runs.values());
   }
 
   #look(): void {
@@ -158,12 +160,29 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     }
   }
 
+  /** When all slots finish together, ask for their replacements in the same commit.
+   * The claim loop has no free slots until this request returns. */
+  #refill(count: number) {
+    if (count !== this.#concurrency || count > MAX_CLAIM || !this.#mayHaveWork || this.#stopping.signal.aborted) return;
+    this.#mayHaveWork = false;
+    const askedAt = monotonic();
+    this.#lastClaim = askedAt;
+    return {
+      queues: this.#options.queues,
+      worker: this.name,
+      receive: (jobs: Claimed[] | undefined) => {
+        if (!jobs || jobs.length === count) this.#mayHaveWork = true;
+        if (jobs?.length) this.#pending = { jobs, askedAt };
+      },
+    };
+  }
+
   async #claimLoop(): Promise<void> {
     const stopping = this.#stopping.signal;
     let failures = 0;
     while (!stopping.aborted) {
       const free = this.#concurrency - this.#runs.size;
-      if (free <= 0 || !this.#mayHaveWork) {
+      if (free <= 0 || this.#pending || !this.#mayHaveWork) {
         await this.#sleepUntilWoken(free > 0);
         continue;
       }
@@ -203,6 +222,11 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
         run.span?.end(run.outcome ?? (run.leaseSignal.reason instanceof JobCancelledError ? "cancelled" : "lease_lost"), run.failure);
         run.close();
         this.#runs.delete(run);
+        if (this.#pending && this.#runs.size === 0) {
+          const { jobs, askedAt } = this.#pending;
+          this.#pending = undefined;
+          for (const next of jobs) this.#begin(next, askedAt);
+        }
         this.#wake();
       });
     this.#runs.set(run, done);

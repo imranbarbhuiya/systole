@@ -129,3 +129,40 @@ test "a failed commit withholds every reply and closes admission" {
         assert (try submit(ch, .Main, .Cancel(5))) is .Err(.CommitUnknown)
     }
 }
+
+priv layer Draining: Hints {
+    fn draining() -> bool { true }
+    fn offer(move _changes: systole.core.Changes) {}
+}
+
+test "shutdown saves a completion without claiming the next job" {
+    provide { std.sys.Host, sql.sqlite.Memory, SystemZones, Draining } {
+        durable()?
+        systole.core.migrate()?
+        let door = open_door("main")?
+        defer close_door(move door)
+        let counts = std.sync.Mutex.new(stats()?)
+        defer { let _ = counts.into_inner() }
+        let wake = std.sync.Channel.new<bool>(1)
+        defer wake.release()
+        let ring = std.sync.Channel.new<bool>(1)
+        defer ring.release()
+        let ch = std.sync.Channel.new<Request>(2)
+        defer { ch.close_drain { move x => reject(move x) } }
+        let a = std.sync.Channel.new<systole.core.Reply>(1)
+        defer a.release()
+        let g = systole.core.Group.new(123)
+        let _ = g.apply(.Enqueue([systole.core.NewJob { queue: "q" }, systole.core.NewJob { queue: "q" }]))?
+        let .Claimed(jobs) = g.apply(.Claim { queues: ["q"], limit: 1, worker: "w", lease_ms: 1_000 })? else { fail sql.Error.Usage }
+        let _ = g.finish()?
+        let op = systole.core.Op.Refill {
+            items: [systole.core.Completion { lease: jobs[0].lease, result: .Some("42") }],
+            queues: ["q"], limit: 1, worker: "w", lease_ms: 1_000,
+        }
+        let request = Request { by: .Main, op, answer: .Waiter(a.sink()) }
+        let _ = commit_group(counts, wake, ring, ch, door, move request, 124)?
+        assert a.try_recv() is .Ok(.Completed(results)) && results == [.None]
+        assert systole.core.find_job(1)? is .Some(done) && done.job.result == .Some("42")
+        assert systole.core.find_job(2)? is .Some(next) && next.job.state is .Ready
+    }
+}

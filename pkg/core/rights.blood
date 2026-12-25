@@ -162,7 +162,7 @@ priv fn permit(s: Scope, op: Op) fails { Refusal } {
             }
             need_on(s, .Enqueue, then.queue)?
         },
-        .Claim { queues, .. } => { for q in queues { need_on(s, .Work, q)? } },
+        .Claim { queues, .. } | .Refill { queues, .. } => { for q in queues { need_on(s, .Work, q)? } },
         .Complete { .. } | .Fail { .. } | .Heartbeat { .. } | .SaveStep { .. } | .Wait { .. } => need(s, .Work)?,
         .SendSignal { .. } | .Cancel { .. } | .Retry { .. } | .Run { .. } | .Settle { .. } | .Redact { .. } => need(s, .Manage)?,
         .CancelKey { queue, .. } | .RunKey { queue, .. } => need_on(s, .Manage, queue)?,

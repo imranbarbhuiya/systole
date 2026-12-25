@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { test } from "node:test";
 import { Systole, SystoleError, defineJobs, payload, type Json, type StandardSchema } from "../src/index.ts";
 import { Network, connect, newQueue, token, url } from "./harness.ts";
@@ -250,3 +252,46 @@ export function types(value: Json): Json {
   void (() => client.schedules.put("s", { cron: "@daily", everyMs: 1000, job: { queue: "q", name: "resize", payload: { width: 1 } } }));
   return value;
 }
+
+test("a global fetch installed after creating the client handles subsequent calls", async () => {
+  const client = new Systole({ url, token, retries: 0 });
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => Response.json({ id: "stub", duplicate: false });
+    assert.equal((await client.enqueue({ queue: newQueue() })).id, "stub");
+  } finally {
+    globalThis.fetch = original;
+  }
+  assert.notEqual((await client.enqueue({ queue: newQueue() })).id, "stub");
+});
+
+test("plain HTTP reads a split UTF-8 response, rejects redirects and aborts incomplete replies", async (t) => {
+  const requests: string[] = [];
+  const server = createServer((request, response) => {
+    requests.push(request.url!);
+    assert.equal(request.headers.authorization, "Bearer secret");
+    assert.equal(request.headers["user-agent"], "systole");
+    request.resume();
+    if (request.url === "/v1/jobs" && requests.length === 1) {
+      const bytes = Buffer.from('{"duplicate":false,"id":"☀"}');
+      response.write(bytes.subarray(0, -3));
+      response.end(bytes.subarray(-3));
+    } else if (request.url === "/v1/jobs") {
+      response.writeHead(307, { Location: "/elsewhere" }).end();
+    } else {
+      response.writeHead(200).write("{");
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const url = "http://127.0.0.1:" + address.port;
+  const client = new Systole({ url, token: "secret", retries: 0 });
+  assert.equal((await client.enqueue({ queue: "reply" })).id, "☀");
+  await assert.rejects(client.enqueue({ queue: "redirect" }), code("network"));
+  const short = new Systole({ url, token: "secret", timeoutMs: 200, retries: 0 });
+  await assert.rejects(short.jobs.get("1"), code("network"));
+  assert.deepEqual(requests, ["/v1/jobs", "/v1/jobs", "/v1/jobs/1"]);
+});

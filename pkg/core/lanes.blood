@@ -150,6 +150,7 @@ priv fn count_move(mut g: Group, lane: u64, from: Option<i64>, to: Option<i64>) 
 priv fn store_lanes(mut g: Group) needs { sql.Db } fails { sql.Error } {
     for l in g.lanes {
         let wake = rate_wake(l, g.now_ms)
+        g.earlier = sooner(g.earlier, wake)
         let due = l.wake_at is .Some(at) && at <= g.now_ms
         if (l.nudged || due) && lane_room(l, g.now_ms) > 0 && claimable(l)? { g.changes.ready.push(l.name.clone()) }
         if !l.changed && wake == l.wake_at { continue }

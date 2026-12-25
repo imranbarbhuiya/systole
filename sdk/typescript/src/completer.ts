@@ -1,11 +1,18 @@
-import { isBadRequest, SystoleError, worthRepeating } from "./errors.ts";
+import { hasCode, isBadRequest, SystoleError, worthRepeating } from "./errors.ts";
 import { byteLength } from "./json.ts";
 import type { Completion, LeaseApi } from "./lease-api.ts";
 import { backoff, delay, soon } from "./time.ts";
+import type { Claimed } from "./wire.ts";
 
 const MAX_ITEMS = 1_000;
 /** Half of what the server takes. */
 const MAX_BYTES = 8 * 1024 * 1024;
+
+interface Refill {
+  queues: readonly string[];
+  worker: string;
+  receive: (jobs: Claimed[] | undefined) => void;
+}
 
 interface Item extends Completion {
   bytes: number;
@@ -22,12 +29,15 @@ interface Item extends Completion {
  */
 export class Completer {
   readonly #api: LeaseApi;
+  readonly #refill: (count: number) => Refill | undefined;
+  #supported = true;
   readonly #timeoutMs: number;
   #queue: Item[] = [];
   #sending = false;
   #failures = 0;
 
-  constructor(api: LeaseApi, timeoutMs: number) {
+  constructor(api: LeaseApi, timeoutMs: number, refill: (count: number) => Refill | undefined) {
+    this.#refill = refill;
     this.#api = api;
     this.#timeoutMs = timeoutMs;
   }
@@ -58,9 +68,27 @@ export class Completer {
     this.#sending = false;
   }
 
+  async #sendOnce(batch: Item[]) {
+    const next = this.#supported && !batch.some((item) => item.unsure) && this.#refill(batch.length);
+    if (next) {
+      try {
+        const { results, refill } = await this.#api.complete(batch, this.#timeoutMs, { queues: next.queues, worker: next.worker });
+        next.receive(refill);
+        return results;
+      } catch (error) {
+        next.receive(undefined);
+        // Older servers refuse unknown fields. The token may also have lost a queue,
+        // or the extra field may put this request over a proxy's limit.
+        if (!isBadRequest(error) && !hasCode(error, "forbidden")) throw error;
+        if (hasCode(error, "invalid")) this.#supported = false;
+      }
+    }
+    return (await this.#api.complete(batch, this.#timeoutMs)).results;
+  }
+
   async #deliver(batch: Item[]): Promise<void> {
     try {
-      const results = await this.#api.complete(batch, this.#timeoutMs);
+      const results = await this.#sendOnce(batch);
       this.#failures = 0;
       batch.forEach((item, i) => {
         const refusal = results[i];

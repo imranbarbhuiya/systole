@@ -108,7 +108,12 @@ priv fn private_steps() -> Vec<Step> {
             .Fail { lease: first, error: "x", retry: .Never },
             .Complete { items: [Completion { lease: Lease { id: 2, claim_no: 1 }, result: .Some("2") }, Completion { lease: Lease { id: 4, claim_no: 1 }, result: .Some("4") }] },
         ] },
-        Step { at: CUT + 2, ops: [.Redact { id: 1 }, .Cancel { id: 3 }] },
+        Step { at: CUT + 2, ops: [
+            .Redact { id: 1 }, .Enqueue([NewJob { queue: "p" }]),
+            .Refill { items: [Completion { lease: Lease { id: 3, claim_no: 1 } }], queues: ["p"], limit: 1, worker: "w", lease_ms: 1_000 },
+            .Cancel { id: 5 },
+            .Enqueue { jobs: [NewJob { queue: "ready", payload: "$i" } for i in 0..INSERT_ROWS] },
+        ] },
         Step { at: CUT + 3, ops: [.PatchQueue { name: "p", patch: QueuePatch { redact_after_ms: .Set(.Some(500)), keep_failed_ms: .Set(.Some(1_000)) } }] },
         // Redacts two jobs, then deletes one.
         Step { at: CUT + 800, tick: true },
@@ -146,7 +151,7 @@ priv fn commit_step(s: Step) needs { sql.Db, Zones } fails { sql.Error } {
             match g.apply(op.clone())? {
                 .Refused { .. } => fail .Usage,
                 .Completed { refusals } => { for r in refusals { if r is .Some(_) { fail .Usage } } },
-                .Claimed { jobs } => if jobs.is_empty() { fail .Usage },
+                .Claimed { jobs } | .Refilled { jobs, .. } => if jobs.is_empty() { fail .Usage },
                 .Alert { message } => if message is .None { fail .Usage },
                 _ => (),
             }

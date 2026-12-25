@@ -159,7 +159,10 @@ jobs:
         working-directory: sdk/typescript
       - id: old
         uses: ./.github/actions/old-servers
-      - run: node --test test/outcomes.test.ts
+      - name: Exercise the worker with Node HTTP and fetch
+        run: |
+          node --test --test-concurrency=2 test/worker.test.ts test/outcomes.test.ts
+          SYSTOLE_TEST_FETCH=1 node --test --test-concurrency=2 test/worker.test.ts test/outcomes.test.ts
         working-directory: sdk/typescript
         env:
           SYSTOLE_TEST_OLD_SERVERS: ${{ steps.old.outputs.paths }}

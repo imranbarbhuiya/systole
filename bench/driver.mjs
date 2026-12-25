@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { writeSync } from 'node:fs'
-import { systole } from './systole.mjs'
 
 const opts = JSON.parse(process.argv[2])
 const { tool, port, role, n, c, batch, rate, warm, pool, notify, token, recovery } = opts
@@ -99,7 +98,8 @@ async function postgres() {
   }
 }
 
-const driver = await (tool === 'systole' ? systole(opts, handle) :
+// Only the selected adapter belongs in this process's memory measurements.
+const driver = await (tool === 'systole' ? (await import('./systole.mjs')).systole(opts, handle) :
   tool.startsWith('bullmq') ? bull() : postgres())
 const rss = () => Math.round(process.memoryUsage.rss() / 1024)
 const idle = rss()

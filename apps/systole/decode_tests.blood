@@ -23,3 +23,15 @@ test "completion ids and leases are canonical and agree" {
     let v = document(r#"{"jobs":[{"id":9,"lease":"9.2"}]}"#)?
     assert (try batch(v,true)).is_err()
 }
+
+test "job fields can follow the payload, in any order, with escaped names" {
+    let v = new_job(document(r#"{"payload":{"nested":["ok",0]},"on_duplicate":"replace","unique_for_ms":23,"na\u006de":"job","unique_key":"key","que\u0075e":"q","run_at":9,"max_attempts":4,"on_lost":"hold"}"#)?)?
+    assert v.payload == r#"{"nested":["ok",0]}"#
+    assert v.name == "job" && v.queue == "q" && v.max_attempts == 4
+    assert v.replace && v.unique is .Some(u) && u.key == "key" && u.for_ms == .Some(23)
+    assert v.start is .At(9) && v.on_lost is .Hold
+    for s in [r#"{"queue":"q","que\u0075e":"x"}"#, r#"{"name":"a"}"#, r#"{"queue":"q","run_at":1,"delay_ms":0}"#,
+              r#"{"on_duplicate":"keep","queue":"q"}"#, r#"{"unique_for_ms":9,"queue":"q"}"#] {
+        assert (try new_job(document(s)?)).is_err()
+    }
+}

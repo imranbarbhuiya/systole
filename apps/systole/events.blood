@@ -1,6 +1,7 @@
 namespace systole.app
 
 priv service Hints {
+    fn draining() -> bool { false }
     fn offer(move changes: systole.core.Changes)
 }
 
@@ -35,6 +36,7 @@ priv fn compress(move changes: systole.core.Changes) -> Notice {
 }
 
 priv layer Outgoing(handle: Control, notices: std.sync.Channel<Notice>): Hints {
+    fn draining() -> bool { stopping(handle) }
     fn offer(move changes: systole.core.Changes) {
         if !changes.jobs.is_empty() || !changes.ready.is_empty() {
             let notice = compress(move changes)

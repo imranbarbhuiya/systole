@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as abortableSleep } from "node:timers/promises";
 import { JobCancelledError, JobError, LeaseLostError, Systole, Worker, WorkerStoppedError, defineJobs, payload, type Handler } from "../src/index.ts";
-import { Network, connect, finished, newQueue, sleep, token, until, url, work } from "./harness.ts";
+import { Network, connect, finished, newQueue, sleep, testFetch, token, until, url, work } from "./harness.ts";
 
 const fast = { kind: "fixed", baseMs: 1 } as const;
 
 test("runs jobs and saves their results", async (t) => {
   const jobs = defineJobs({ add: payload<{ a: number; b: number }>(), stamp: payload<{ at: Date }>() });
-  const client = new Systole({ url, token, jobs });
+  const client = new Systole({ url, token, jobs, fetch: testFetch });
   const queue = newQueue();
   const add = await client.enqueue({ queue, group: "math", name: "add", payload: { a: 1, b: 2 } });
   const stamp = await client.enqueue({ queue, name: "stamp", payload: { at: new Date(0) } });
@@ -428,4 +428,22 @@ test("stop puts back jobs that arrive in a late claim", async () => {
   await stopped;
   const job = await client.jobs.get(id);
   assert.deepEqual([ran, job?.attempt], [false, 0]);
+});
+
+test("a server that rejects claim in a completion is asked the old way from then on", async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const jobs = await client.enqueueMany(Array.from({ length: 5 }, () => ({ queue, name: "job" })));
+  let refused = 0;
+  network.fault = ({ path, body }) => {
+    if (path === "/v1/complete" && JSON.parse(body).claim) {
+      refused++;
+      return Response.json({ error: { code: "invalid", message: "Expected known fields only" } }, { status: 400 });
+    }
+  };
+  const { errors } = work(t, client, { queues: [queue], concurrency: 1, handlers: { job: () => "done" } });
+  for (const { id } of jobs) assert.equal((await finished(client, id)).result, "done");
+  assert.equal(refused, 1);
+  assert.deepEqual(errors, []);
 });

@@ -18,6 +18,9 @@ pub struct Group {
     priv work: Vec<Work>,
     /// Whether jobs that came due were already made claimable.
     priv promoted: bool,
+    /// Earliest new timer in a write group. The writer keeps its previous deadline too.
+    priv earlier: Option<i64> = .None,
+    priv scan_timers: bool = false,
     /// How many more links this transaction may settle.
     priv links_left: i64,
     priv telling: bool,
@@ -79,11 +82,23 @@ pub fn Group.apply_for(mut g: Group, by: Caller, move op: Op) -> Reply needs { s
 }
 
 priv fn apply_op(mut g: Group, move op: Op) -> Reply needs { sql.Db, Zones } fails { sql.Error, Refusal } {
+    // These ops can add only job or rate timers. Other writes use the full lookup.
+    if !(op is .Enqueue | .EnqueueThen | .Claim | .Complete | .Refill) { g.scan_timers = true }
     match op {
         .Enqueue { jobs } => .Enqueued { jobs: enqueue(mut g, jobs)? },
         .EnqueueThen { jobs, then, when } => enqueue_then(mut g, jobs, then, when)?,
-        .Claim { queues, limit, worker, lease_ms } => claim(mut g, queues, limit, worker, lease_ms)?,
+        .Claim { queues, limit, worker, lease_ms } => {
+            check_claim(g, queues, limit, worker, lease_ms)?
+            .Claimed(claim(mut g, queues, limit, worker, lease_ms)?)
+        },
         .Complete { items } => complete(mut g, items)?,
+        .Refill { items, queues, limit, worker, lease_ms } => {
+            check_claim(g, queues, limit, worker, lease_ms)?
+            let result = complete(mut g, items)?
+            let .Completed(refusals) = result else { fail sql.Error.Internal }
+            for why in refusals { if why.is_some() { return result } }
+            .Refilled { count: items.len(), jobs: claim(mut g, queues, limit, worker, lease_ms)? }
+        },
         .Fail { lease, error, retry } => fail_job(mut g, lease, error, retry)?,
         .Heartbeat { lease, lease_ms, progress } => heartbeat(mut g, lease, lease_ms, progress)?,
         .SaveStep { lease, key, result } => save_step(mut g, lease, key, result)?,
@@ -112,7 +127,18 @@ priv fn apply_op(mut g: Group, move op: Op) -> Reply needs { sql.Db, Zones } fai
 /// Writes what the group held back, such as queue counters, and returns its changes. Call it last,
 /// just before the commit.
 pub fn Group.finish(move g: Group) -> Changes needs { sql.Db } fails { sql.Error } {
+    flush_group(mut g)?
+    g.changes
+}
+
+priv fn flush_group(mut g: Group) needs { sql.Db } fails { sql.Error } {
     store_watches(mut g)?
     store_lanes(mut g)?
-    g.changes
+}
+
+/// Finish a write group between ticks. Only a tick can move the writer's deadline later.
+pub fn Group.finish_writes(move g: Group) -> (Changes, Option<i64>) needs { sql.Db } fails { sql.Error } {
+    flush_group(mut g)?
+    let wake: Option<i64> = if g.behind { .Some(g.now_ms) } else if g.scan_timers { next_wake()? } else { g.earlier }
+    (g.changes, wake)
 }

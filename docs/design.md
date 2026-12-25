@@ -105,6 +105,8 @@ A transaction settles at most 512 of these waits. An ending is written down befo
 
 ## Schema
 
+After validating an ordinary enqueue batch, the writer inserts runs of 16 ready jobs in one SQL statement when none has a group, unique key or dependency. It checks that the database returned one increasing id per input, updates the usual counters and emits the same events in order. Short runs, scheduled jobs, jobs requiring related rows and batches with `then` use individual inserts in the same transaction.
+
 Times are Unix milliseconds. Payloads, results and errors are text. No partial or expression indexes: `bsqlite` refuses them. The tables are in `pkg/core/schema.blood`; this is what their less obvious columns mean.
 
 `bsqlite` stops early on an index only when a query has one `ORDER BY` column, right after the columns it compares for equality, and a `LIMIT` of at most 256. Anything else reads every match first, so a claim would slow down as the table grows. The schema is built around that:
@@ -168,6 +170,8 @@ Core checks stored states, limits and times when it reads them. A value it can't
 
 ## Tick
 
+A tick looks up all timers. Between ticks a write can bring the next wake forward. Claims report the earliest new lease and the writer also considers the rate limit of each queue it touched. A job entering a scheduled or waiting state, or an operation other than enqueue, claim or completion, makes the writer look up all timers again. Ending or extending a lease may leave an earlier wake in place until the next tick.
+
 The writer also wakes for the nearest of: next due job, next expiring lease, next schedule, and 1 s. A tick, in its own transaction, handles at most 512 rows of each kind:
 
 1. Jobs that waited for others and are left over from earlier transactions become `ready`, or `failed`.
@@ -178,6 +182,8 @@ The writer also wakes for the nearest of: next due job, next expiring lease, nex
 6. Unique keys whose window has passed are deleted.
 
 ## HTTP API
+
+For plain HTTP JSON calls the TypeScript client uses Node’s built-in HTTP client when available. It requests uncompressed responses, refuses redirects and applies the same deadline through the last byte. It sends `User-Agent: systole`. HTTPS, events, other runtimes and calls with a custom `fetch` use `fetch`. Each call also checks whether the global `fetch` has changed since import and uses the replacement if so.
 
 JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. Codes: `invalid` 400, `unauthorized` 401, `forbidden` 403, `not_found` 404, `conflict` 409, `lease_lost` 409, `too_large` 413, `overloaded` 503, `commit_unknown` 503. Ids are strings. Unknown query parameters are invalid, including on writes. JSON strings must contain paired UTF-16 surrogate escapes or none, including in nested payloads and object keys.
 
@@ -197,7 +203,7 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `POST /v1/jobs/cancel`, `/v1/jobs/run` | `{"queue","unique_key"}`. The same for the job that has the key, `not_found` if none has |
 | `POST /v1/claim` | `{"queues":["mail"],"limit":10,"worker":"host-1","lease_ms":30000}`. Never waits |
 | `POST /v1/jobs/{id}/complete` | `{"lease","result"?}` |
-| `POST /v1/complete` | `{"jobs":[{"id","lease","result"?}]}`, up to 1,000, one result per job |
+| `POST /v1/complete` | `{"jobs":[{"id","lease","result"?}]}`, up to 1,000, one result per job. Optional `claim` takes the body of a claim |
 | `POST /v1/jobs/{id}/fail` | `{"lease","error","retry"?: bool,"retry_in_ms"?,"hold"?: bool}`. `hold` with one of the others is `invalid` |
 | `POST /v1/jobs/{id}/heartbeat` | `{"lease","lease_ms"?,"progress"?}`, answers `{"cancelled": bool}` |
 | `PUT /v1/jobs/{id}/steps/{key}` | `{"lease","result"}`. Saves a step once; a repeat returns the saved result |
@@ -272,6 +278,10 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 `oldest_ready_at` says since when the oldest job that could run has been able to: the later of its `run_at` and `created_at`. It is `null` without such a job, and ignores pauses and limits, so a job held back by a full group counts.
 
 `state` is `scheduled`, `ready`, `active`, `waiting`, `completed`, `failed`, `cancelled`, `held` or `blocked`. Filtering by `ready` includes scheduled jobs, `scheduled` gives only those.
+
+**Completing and claiming together.** During shutdown a batch completion saves its results and leaves out the claim, so the answer has only `results`. Otherwise, with `claim` in a batch completion, the server checks the requested queues, worker, limit and lease before writing any results. If every completion succeeds it claims in the same transaction, after releasing slots and waking dependent jobs. The answer has both `results` and `jobs`, possibly empty. If a completion fails, the others still count and the answer has only `results`. Both parts wait for the same flush. After a lost answer, repeat only the completions. Any jobs in the lost claim keep their leases as usual.
+
+The TypeScript worker asks for replacements when all its slots finish together and there may be more work. It never delays a result to fill a batch. It counts leases from before the request and returns late claims on shutdown. A server that rejects the extra field gets separate requests from then on.
 
 **Idle workers don't poll.** A worker opens one event stream and claims on `ready` or `refresh`, plus once every 15 s in case an event was lost. Cancellation hints trigger a lease check. The database is the truth.
 
@@ -434,5 +444,5 @@ systole mcp | version
 - Metrics: the model test also checks every group's counts and each queue's oldest ready job. Rolled-back groups count nothing.
 - Two workers, one job: only one current lease.
 - `node apps/systole/tests/outcomes.mjs ./systole`: held jobs, unique keys, `after` and `then` over HTTP, webhooks that are out while the server stops, and `kill -9` between the transactions of a wake-up.
-- Run `node apps/systole/tests/upgrade.mjs ./systole /path/to/old/systole` with the released binaries of 0.1.0 and 0.2.0. All seven job states they had, a lease and a schedule must survive, and the old server must refuse the upgraded file.
+- Run `node apps/systole/tests/upgrade.mjs ./systole /path/to/old/systole` with the released binaries of 0.1.0, 0.2.0 and 0.3.0. All seven original job states, a lease and a schedule must survive. The first two servers must refuse the upgraded file. Version 0.3.0 uses the same schema and must reopen it and see a newly saved result.
 - Run `node apps/systole/tests/groups-load.mjs ./systole 100000` to compare claims, completions, cap changes and group lookups with and without a full group's backlog, then with another 8,000 active groups each holding back a job.

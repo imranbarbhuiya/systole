@@ -1,11 +1,13 @@
 @font-face{font-family:Anton;src:url(/fonts/anton.woff2) format("woff2");font-display:swap}
 @font-face{font-family:Kinky;src:url(/fonts/openmono-kinky-400.woff2) format("woff2");font-display:swap}
 /* Metrics close to the real fonts, so the page doesn't jump when they arrive. */
-@font-face{font-family:AntonFallback;src:local("Arial Narrow Bold"),local("Arial Bold");size-adjust:78%;ascent-override:150%;descent-override:42%}
+@font-face{font-family:AntonFallback;src:local("Arial Bold"),local("Arial-BoldMT"),local("Liberation Sans Bold");size-adjust:84.9%;ascent-override:139%;descent-override:39%;line-gap-override:0%}
+@font-face{font-family:KinkyFallback;src:local("Menlo"),local("Menlo-Regular"),local("DejaVu Sans Mono");size-adjust:99.7%;ascent-override:96%;descent-override:22%;line-gap-override:0%}
+@font-face{font-family:KinkyFallback2;src:local("Consolas");size-adjust:109.1%;ascent-override:88%;descent-override:20%;line-gap-override:0%}
 :root{color-scheme:light dark;
 --pa:light-dark(#fffdfb,#0b0a0a);--ink:light-dark(#17110f,#f1ecea);--soft:light-dark(#3d302d,#cfc6c2);--mute:light-dark(#6b5a56,#a3978f);
 --red:light-dark(#c9142f,#d3213a);--on:#fffdfb;--redt:light-dark(#c9142f,#f4566a);--g1:light-dark(#f9dcd9,#1d1213);--g2:light-dark(#eeaaa6,#3d1b20);
---line:light-dark(#eaddd9,#2b2422);--box:light-dark(#17110f,#171312);--bar:light-dark(#8d7c77,#7d716c);--head:Anton,AntonFallback,Impact,sans-serif;--mono:Kinky,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+--line:light-dark(#eaddd9,#2b2422);--box:light-dark(#17110f,#171312);--bar:light-dark(#8d7c77,#7d716c);--head:Anton,AntonFallback,Impact,sans-serif;--mono:Kinky,KinkyFallback,KinkyFallback2,ui-monospace,monospace}
 :root[data-theme=day]{color-scheme:light}:root[data-theme=night]{color-scheme:dark}
 :root[data-rest]{--pa:light-dark(#fff3f5,#1b1220);--ink:light-dark(#53223a,#ffe9ef);--soft:light-dark(#6d3a51,#ecc9d6);--mute:light-dark(#86546a,#c79bae);--red:light-dark(#c23a66,#b83b64);--redt:light-dark(#b5305b,#ff94b4);--g1:light-dark(#ffe0e8,#291a2e);--g2:light-dark(#ffc0d0,#452a47);--line:light-dark(#ffd5e0,#3b2640);--box:light-dark(#53223a,#2a1b30)}
 *,::before,::after{box-sizing:border-box}
@@ -36,6 +38,9 @@ nav{display:flex;flex-wrap:wrap;gap:0 22px;font-size:15px}nav a{text-decoration:
 .early{margin-top:12px;color:var(--mute);font-size:14.5px}.early b{color:var(--redt);font-weight:400}
 .cmd{display:flex;gap:18px;align-items:baseline;justify-content:space-between;text-align:left;border:0;width:100%;background:var(--box);color:#fff6f3;padding:14px 16px;font-size:13px;line-height:1.7}
 .cmd code{white-space:pre-wrap;overflow-wrap:anywhere}.cmd i{font-style:normal;color:#c9bbb5;flex:none}.cmd:not(:disabled):hover i{color:#fff}
+
+/* Controls that need the script keep their place until it runs. */
+.sw,.kill,.card .btns{visibility:hidden}.js .sw,.js .kill,.js .card .btns{visibility:visible}
 
 /* The strip */
 .strip{position:relative;margin-top:clamp(26px,3.4vw,42px);height:271px;overflow:hidden;border-block:1px solid var(--g2)}

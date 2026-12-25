@@ -27,12 +27,12 @@ export default ({ bench: b, run }) => {
   const { marks } = run, end = run.ev.filter((e) => e[1] === "mail" && e[0] <= marks.up);
   const added = end.filter((e) => e[2] === "add").length, finished = end.filter((e) => e[2] === "done").length;
   return `
-<div class="w"><h1 class="big">Background jobs that survive <span class="st">kill -9</span></h1>
+<div class="w"><h1 class="big">Background jobs<br>that survive <span class="st">kill -9</span></h1>
 <div class="two"><p class="lead">Systole is a job server in one small program. Your jobs live in one SQLite file, and any language can use it over HTTP. No Redis, no Postgres.</p>
 <div>${command(site.install)}
 <p class="early"><b>Early.</b> Written in Blood, a language that is itself pre-alpha. Nobody runs it in production yet. <a href="/start">Linux and Docker</a></p></div></div></div>
 <div class="strip" role="img" aria-label="A heart monitor's paper strip, where each beat is a finished job. One job fails and beats again later. The server is killed and the line goes flat. After the restart the beats go on, and no confirmed job is missing.">${stillStrip(run)}<canvas id="strip"></canvas></div>
-<div class="w bar"><button type="button" class="kill" hidden>kill -9 the server</button>
+<div class="w bar"><button type="button" class="kill">kill -9 the server</button>
 <dl><div><dt>confirmed</dt><dd id="s-added">${added}</dd></div><div><dt>done</dt><dd id="s-done">${finished}</dd></div><div><dt>waiting</dt><dd id="s-wait">${added - finished}</dd></div><div><dt>lost</dt><dd id="s-lost">0</dd></div></dl>
 <span class="src">One queue, replayed from <a href="${site.repo}/blob/main/site/data/run.json">a recorded run</a> of Systole ${marks.version}. Each beat is a job.</span></div>
 
@@ -50,7 +50,7 @@ export default ({ bench: b, run }) => {
 <div class="held">${dia("worry", "Dia, a small worried heart")}
 <div class="card" id="held"><div class="row"><span>job <b>1042</b></span><span>queue <b>payments</b></span><span>state <b class="state">held</b></span></div>
 <p class="q">The worker is gone. Did the payment for order 42 go through?</p>
-<div class="btns" hidden><button type="button" class="btn" data-paid="1">Yes, it did</button><button type="button" class="btn" data-paid="">No, it didn't</button></div>
+<div class="btns"><button type="button" class="btn" data-paid="1">Yes, it did</button><button type="button" class="btn" data-paid="">No, it didn't</button></div>
 <p class="out" role="status">If it did, <code>systole settle 1042</code> marks the job completed. If not, <code>systole retry 1042</code> runs it again.</p></div></div></section>
 
 <section class="s w"><h2>Three promises</h2><div class="prom">

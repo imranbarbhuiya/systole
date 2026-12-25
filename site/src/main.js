@@ -175,18 +175,16 @@ function killServer() {
   tape.cut(marks.kill - 350);
   if (still.matches) { tape.step(5200); draw(true); }
 }
-for (const b of document.querySelectorAll(".kill")) { b.hidden = false; b.addEventListener("click", killServer); }
+for (const b of document.querySelectorAll(".kill")) b.addEventListener("click", killServer);
 
 // ---- Day and night, sound, copy
 const isNight = () => (root.dataset.theme ? root.dataset.theme === "night" : matchMedia("(prefers-color-scheme: dark)").matches);
 const theme = $("theme"), paint = () => { theme.textContent = isNight() ? "Day" : "Night"; colours(); draw(true); };
-theme.hidden = false;
 theme.addEventListener("click", () => { root.dataset.theme = isNight() ? "day" : "night"; store.set("systole-theme", root.dataset.theme); paint(); });
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", paint);
 paint();
 
 const speaker = $("sound");
-speaker.hidden = false;
 speaker.addEventListener("click", async () => {
   if (sound) { sound.stop(); sound = null; } else { sound = (await import("./sound.js")).open(); }
   speaker.textContent = sound ? "Sound on" : "Sound off";
@@ -281,7 +279,6 @@ if (store.get("systole-rest") && have.size === 9) rest(true);
 const card = $("held");
 if (card) {
   const face = card.parentElement.querySelector(".dia"), out = card.querySelector(".out"), state = card.querySelector(".state"), buttons = card.querySelector(".btns");
-  buttons.hidden = false;
   buttons.addEventListener("click", (e) => {
     const yes = e.target.dataset.paid;
     if (yes === undefined) return;

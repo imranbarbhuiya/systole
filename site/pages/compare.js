@@ -16,8 +16,6 @@ ${line(b.pickup, "Pick up, median")}${line(b.memory, "Memory at peak")}${line(b.
 <section class="s"><h2>What it takes to run</h2><p class="in">The server together with its store: Redis or Postgres for most.</p><div class="charts">${bars(b.size, "Download, compressed")}${bars(b.memory, "Memory at the peak")}</div></section>
 <section class="s"><h2>Pick something else if</h2><ul class="pick">
 <li><b>you need failover.</b> Systole is one process on one machine. Postgres and Redis can run on several.</li>
-<li><b>your jobs must commit together with your Postgres data.</b> River, Graphile Worker and pg-boss do that directly.</li>
-<li><b>you run one worker and need speed.</b> beanstalkd finishes ${show(b.done1.rows.find((r) => r.id === "beanstalkd").value, 0)} jobs a second there, Systole ${show(b.done1.me.value, 0)}, and both flush every write.</li>
-<li><b>you want years of production use.</b> Sidekiq, BullMQ and Celery have it. Systole is new, and so is the language it is written in.</li></ul></section>
+<li><b>your jobs must commit together with your Postgres data.</b> River, Graphile Worker and pg-boss do that directly.</li></ul></section>
 <section class="s"><h2>Check it yourself</h2><p class="in">The benchmark is in the repository, with every setup's configuration. If one of them is unfair to a tool you know well, <a href="${site.repo}/issues">open an issue</a>. <a href="${site.repo}/blob/main/bench/README.md">How to run it</a>.</p></section></div>`;
 };

@@ -28,9 +28,11 @@ const styles = await Bun.build({ entrypoints: [join(here, "src/style.css")], min
 if (!styles.success) throw new AggregateError(styles.logs, "The styles didn't build");
 const css = (await styles.outputs[0].text()).trim();
 
+// Apps keep a link's picture for long, so a new one needs a new address.
+const card = createHash("sha256").update(readFileSync(join(here, "public/card.png"))).digest("hex").slice(0, 8);
 const paths = [];
 function page(path, title, body, more = {}) {
-  write(path === "/" ? "index.html" : `${path.slice(1)}.html`, layout({ path, title, body, css, script, theme, ...more }));
+  write(path === "/" ? "index.html" : `${path.slice(1)}.html`, layout({ path, title, body, css, script, theme, card, ...more }));
   if (!more.noindex) paths.push(path);
 }
 
@@ -38,8 +40,8 @@ const bench = readBench(root), run = JSON.parse(readFileSync(join(here, "data/ru
 page("/", site.title, home({ bench, run }));
 page("/start", "Start", start(), { description: "Download one program, add a job with curl, and run it from TypeScript, Python, Rust or any language." });
 page("/features", "What it does", features(), { description: "Retries, workflows that sleep, schedules, limits per customer, held payments, webhooks, alerts, backups, metrics and MCP, with the command for each." });
-page("/compare", "How it compares", compare({ bench }), { description: "Systole measured beside BullMQ, River, Graphile Worker, pg-boss, Faktory and beanstalkd: where it stands, where others win, and which run the numbers come from." });
-page("/credits", "Credits", credits());
+page("/compare", "How it compares", compare({ bench }), { description: "Systole measured beside BullMQ, River, Graphile Worker, pg-boss, Faktory and beanstalkd: the charts, the run the numbers come from, and what Systole doesn't do." });
+page("/credits", "Credits", credits(), { description: "Who made Systole and what it builds on: the language, the typefaces and the drawings. Also what this site counts." });
 page("/404", "Failed for good", missing(), { noindex: true });
 
 // The docs. A client's README counts once it is in sdk/.
@@ -54,7 +56,8 @@ const aside = (toc) => {
 const from = (file) => `<p class="mute fine"><a href="${site.repo}/blob/main/${file}">${file}</a> in the repository. This page is made from it.</p>`;
 for (const d of docs) {
   const text = clean(read(d.file)).replace(/^# .*/, `# ${clients.includes(d) ? `${d.name} client` : d.name}`), { html, toc } = render(text, d.file, pages);
-  page(`/docs/${d.slug}`, d.name, `<div class="w page docs">${aside(toc)}<div class="prose">${html}${from(d.file)}</div></div>`, { description: d.about });
+  const client = clients.includes(d);
+  page(`/docs/${d.slug}`, client ? `${d.name} client` : d.name, `<div class="w page docs">${aside(toc)}<div class="prose">${html}${from(d.file)}</div></div>`, { description: client ? `Systole's ${d.name} package for background jobs. ${d.about}` : d.about });
   write(`docs/${d.slug}.md`, text);
 }
 const row = (d) => `<a href="/docs/${d.slug}"><b>${d.name}</b><span>${d.about}</span></a>`;

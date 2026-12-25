@@ -50,6 +50,28 @@ test "changing group limits applies to existing leases and jobs within the same 
     }
 }
 
+test "only a queue with no eligible group is skipped for later waiting claims" {
+    provide { TestDb } {
+        migrate()?
+        let g = Group.new(Q0)
+        let ask = Op.Claim { queues: ["q"], limit: 1, worker: "", lease_ms: 1_000 }
+        let _ = g.apply(.PatchQueue { name: "q", patch: cap(1) })?
+        let _ = g.apply(.Enqueue([customer("A"), customer("A"), customer("A"), NewJob { queue: "other" }]))?
+        assert g.apply(ask.clone())? is .Claimed(xs) && xs.len() == 1
+        assert g.apply(ask.clone())? is .Claimed(xs) && xs.is_empty()
+        assert !g.may_deliver(["q"]) && g.may_deliver(["q","other"])
+        let _ = g.apply(.Cancel(1))?
+        assert g.may_deliver(["q"])
+        assert g.apply(ask.clone())? is .Claimed(xs) && xs.len() == 1
+        assert g.apply(ask.clone())? is .Claimed(xs) && xs.is_empty()
+        assert !g.may_deliver(["q"])
+        let _ = g.apply(.PatchQueue { name: "q", patch: cap(2) })?
+        assert g.may_deliver(["q"])
+        assert g.apply(move ask)? is .Claimed(xs) && xs.len() == 1
+        let _ = g.finish()?
+    }
+}
+
 test "group slots return on wait, failure, cancellation and expiry, and retry respects both caps" {
     provide { TestDb } {
         migrate()?

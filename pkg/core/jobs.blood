@@ -357,7 +357,10 @@ priv fn claim(mut g: Group, queues: Vec<str>, limit: i64, worker: str, lease_ms:
             let rows = if g.lanes[lane].counts[7] == 0 {
                 sql"SELECT ${sql.frag(READY_ROW)} FROM jobs WHERE queue = $q AND state = 0 ORDER BY rank LIMIT $want".query_as<ReadyRow>()?
             } else {
-                let .Some(c) = next_candidate(g.lanes[lane])? else { break }
+                let .Some(c) = next_candidate(g.lanes[lane])? else {
+                    g.lanes[lane].groups_full = true
+                    break
+                }
                 sql"SELECT ${sql.frag(READY_ROW)} FROM jobs WHERE id = ${c.id} AND queue = $q AND state IN (0, 7) AND rank = ${c.rank}".query_as<ReadyRow>()?
             }
             if rows.is_empty() { fail .Internal }
@@ -736,6 +739,7 @@ priv fn patch_queue(mut g: Group, name: str, patch: QueuePatch) -> Reply needs {
         let was = g.lanes[lane].max_active_per_group
         if was > 0 && (to == 0 || to > was) && g.lanes[lane].counts[7] > 0 { g.lanes[lane].nudged = true }
         g.lanes[lane].max_active_per_group = to
+        g.lanes[lane].groups_full = false
     }
     if patch.rate is .Set(to) && to != g.lanes[lane].rate {
         g.lanes[lane].rate = to

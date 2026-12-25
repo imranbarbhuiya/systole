@@ -17,6 +17,8 @@ priv struct Lane {
     priv wake_at: Option<i64>,
     /// Something happened that may have made the queue claimable.
     priv nudged: bool = false,
+    /// A claim found only groups at their limit in this transaction.
+    priv groups_full: bool = false,
     priv changed: bool = false,
 }
 
@@ -134,6 +136,7 @@ priv fn charge_rate(mut l: Lane, claims: i64, now_ms: i64) {
 /// Counts a job that moved between stored states. `.None` is outside the table.
 priv fn count_move(mut g: Group, lane: u64, from: Option<i64>, to: Option<i64>) {
     g.lanes[lane].changed = true
+    g.lanes[lane].groups_full = false
     if from is .Some(s) {
         if s == ACTIVE && g.lanes[lane].max_active > 0 && g.lanes[lane].counts[1] >= g.lanes[lane].max_active {
             g.lanes[lane].nudged = true

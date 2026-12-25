@@ -131,7 +131,7 @@ priv fn apply_op(mut g: Group, move op: Op) -> Reply needs { sql.Db, Zones } fai
 /// The claim itself still checks group caps and all the caller's rights.
 pub fn Group.may_deliver(g: Group, queues: Vec<str>) -> bool {
     for name in queues {
-        if g.lane_of.get_cloned(name) is .Some(i) && lane_room(g.lanes[i],g.now_ms) > 0 { return true }
+        if g.lane_of.get_cloned(name) is .Some(i) && !g.lanes[i].groups_full && lane_room(g.lanes[i],g.now_ms) > 0 { return true }
     }
     false
 }

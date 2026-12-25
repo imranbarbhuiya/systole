@@ -43,6 +43,7 @@ jobs:
           node-version: 24.24.0
       - name: Build clients
         run: |
+          (cd ../sdk/typescript && npm ci --ignore-scripts && npm run build)
           npm ci --ignore-scripts
           go build -mod=readonly -o driver .
           go test -mod=readonly -p 2 .

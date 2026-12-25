@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { Systole, SystoleError, Worker } from '../sdk/typescript/src/index.ts'
+import { Systole, SystoleError, Worker } from '../sdk/typescript/dist/index.js'
 
 const queue = 'bench'
 

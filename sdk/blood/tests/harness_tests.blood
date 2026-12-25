@@ -1,0 +1,315 @@
+/// A real server for each test, a network that fails on demand, and jobs that say what they did.
+namespace systole_tests
+
+const TOKEN: str = "test-token"
+
+/// Fails a test in a way that still stops its server, unlike an `assert`.
+@derive(Show)
+struct Wrong { what: str }
+
+fn check(ok: bool, what: str) fails { Wrong } { if !ok { fail Wrong { what: what.clone() } } }
+
+// ── The server ─────────────────────────────────────────────────────────────────────────────
+
+linear struct Server {
+    program: str
+    child: std.sys.IoChild
+    dir: std.r#test.TempDir
+    port: u16
+}
+
+fn start(program: str) -> Server needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Wrong } {
+    let dir = std.r#test.TempDir.with_prefix("systole-blood-")?
+    errdefer std.r#test.TempDir.close_quiet(move dir)
+    let port = free_port()?
+    let child = launch(program, dir.path(), port)?
+    errdefer kill_child(move child)
+    healthy(port)?
+    Server { program: program.clone(), child, dir, port }
+}
+
+fn server_program() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SYSTOLE_BIN") is .Some(path) { path.clone() } else { "./systole" }
+}
+
+/// Another program can take it before the server does, but then the health check fails.
+fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let any = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0)
+    let listener = std.sys.Net.listen(any, std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+fn launch(program: str, dir: str, port: u16) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let log = std.sys.Stream.File { path: "$dir/log", append: true }
+    let command = std.sys.Command {
+        program: "/usr/bin/env",
+        args: ["SYSTOLE_TOKEN=$TOKEN", program.clone(), "serve", "--addr", "127.0.0.1:$port", "--data", "$dir/systole.db"],
+        stdout: log.clone(), stderr: .MergeStdout, ..std.sys.command("/usr/bin/env")
+    }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: log, stderr: .MergeStdout, own_group: false, reset_sigpipe: true }
+    std.sys.spawn_io(command, options)?
+}
+
+fn healthy(port: u16) needs { std.sys.Net, std.sys.Clock } fails { Wrong } {
+    for _ in 0..500 {
+        let at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+        let connected = try std.sys.Net.connect(at, .None)
+        if move connected is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail Wrong { what: "the server does not start" }
+}
+
+/// `kill -9`: the server gets no chance to tidy up.
+fn kill_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), 9)
+    let _ = try std.sys.IoChild.wait(move child)
+}
+
+fn stop_server(move server: Server) needs { std.sys.Process, std.sys.Fs } {
+    let Server { child, dir, .. } = move server
+    kill_child(move child)
+    std.r#test.TempDir.close_quiet(move dir)
+}
+
+// ── The network ────────────────────────────────────────────────────────────────────────────
+
+/// What happens to the requests whose path ends in `path`, `times` times.
+struct Fault { path: str, times: u64, kind: FaultKind }
+
+enum FaultKind {
+    /// The server never gets it.
+    Lost
+    /// It takes effect, but the answer is lost.
+    Unanswered
+    /// Nothing comes back for as long as the client waits, and the server never gets it.
+    Silent
+    /// The answer waits this long.
+    Slow { ms: u64 }
+    /// The server never sees it, and this comes back.
+    Instead { status: u16, body: str }
+}
+
+/// What the test and its worker both know: the faults to come, the requests sent, and what the
+/// handlers and the log said.
+shareable service World {
+    fn add_fault(fault: Fault)
+    /// No more faults, and nothing noted.
+    fn reset()
+    fn next_fault(path: str) -> Option<FaultKind>
+    fn note(what: str)
+    fn notes() -> Vec<str>
+}
+
+layer World.Live: World {
+    let faults: std.sync.Mutex<Vec<Fault>> = std.sync.Mutex.new<Vec<Fault>>([])
+    let said: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn add_fault(fault: Fault) { faults.with { mut f => f.push(fault.clone()) } }
+    fn reset() {
+        faults.with { mut f => f.clear() }
+        said.with { mut s => s.clear() }
+    }
+    fn next_fault(path: str) -> Option<FaultKind> { faults.with { mut f => take_fault(mut f, path) } }
+    fn note(what: str) { said.with { mut s => s.push(what.clone()) } }
+    fn notes() -> Vec<str> { said.with { mut s => s.clone() } }
+}
+
+fn take_fault(mut faults: Vec<Fault>, path: str) -> Option<FaultKind> {
+    for i in 0..faults.len() {
+        if path.ends_with(faults[i].path) && faults[i].times > 0 {
+            faults[i].times -= 1
+            return .Some(faults[i].kind.clone())
+        }
+    }
+    .None
+}
+
+fn count_notes(what: str) -> u64 needs { World } {
+    let n: u64 = 0
+    for note in World.notes() { if note.starts_with(what) { n += 1 } }
+    n
+}
+
+/// Whether a note starts with `start` and has `part` in it.
+fn has_note(start: str, part: str) -> bool needs { World } {
+    for note in World.notes() { if note.starts_with(start) && note.contains(part) { return true } }
+    false
+}
+
+/// Notes every request as `POST /v1/claim {..}` and makes the network fail on demand.
+layer Faulty: systole.Client needs { systole.Client, World } {
+    fn send(req: systole.Request) -> systole.Reply fails { systole.Error } {
+        World.note("sent ${req.path} ${req.body ?? ""}")
+        let lost: systole.Error = .NoAnswer { sent: true, reason: "the test lost it", call: req.path.clone() }
+        match World.next_fault(req.path) {
+            .None => systole.Client.send(req)?,
+            .Some(.Lost) => fail lost,
+            .Some(.Unanswered) => {
+                let _ = systole.Client.send(req)?
+                fail lost
+            },
+            .Some(.Silent) => {
+                let _ = systole.Client.pause(if req.timeout_ms == 0 { 10_000 } else { req.timeout_ms })
+                fail lost
+            },
+            .Some(.Slow { ms }) => {
+                let reply = systole.Client.send(req)?
+                let _ = systole.Client.pause(ms)
+                reply
+            },
+            .Some(.Instead { status, body }) => systole.Reply { status, body: std.bytes.of_str(body) },
+        }
+    }
+    ..
+}
+
+/// Keeps what the worker reports.
+layer Reports: std.Log needs { World } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) { World.note("report $msg") }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = open.into_parts() }
+}
+
+/// Everything a test provides besides `http.Client.Reactor` and the real client.
+bundle Rig = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, World.Live, Reports, Work.Live, Work.Handlers }
+
+// ── The jobs ───────────────────────────────────────────────────────────────────────────────
+
+/// Every handler notes `start <name> <id>` first, and `end ..` when it gets there.
+@derive(systole.Jobs)
+shareable service Work {
+    fn echo(mut job: systole.Job, n: u64) -> u64
+    /// Works this long without listening to anybody, in small pieces.
+    fn busy(mut job: systole.Job, ms: u64) -> u64
+    /// Waits this long, and can be cut off.
+    fn nap(mut job: systole.Job, ms: u64) -> u64 fails { std.tasks.Cancelled }
+    /// Asks for a reason to stop every few milliseconds, up to 20 s.
+    fn listen(mut job: systole.Job) fails { systole.Error }
+    fn unsure(mut job: systole.Job) fails { systole.JobError }
+    fn order(mut job: systole.Job, order: str) -> Vec<str> fails { systole.Error, std.tasks.Cancelled }
+    fn awaits(mut job: systole.Job, ms: u64) -> str fails { systole.Error }
+}
+
+priv fn enter(job: systole.Job) needs { World } { World.note("start ${job.info.name} ${job.info.id}") }
+priv fn leave(job: systole.Job) needs { World } { World.note("end ${job.info.name} ${job.info.id}") }
+
+layer Work.Live: Work needs { World, systole.Client, std.tasks.Tasks } {
+    fn echo(mut job: systole.Job, n: u64) -> u64 { enter(job); leave(job); n }
+    fn busy(mut job: systole.Job, ms: u64) -> u64 {
+        enter(job)
+        let until = systole.Client.now() + ms * 1_000_000
+        while systole.Client.now() < until { let _ = systole.Client.pause(5) }
+        leave(job)
+        ms
+    }
+    fn nap(mut job: systole.Job, ms: u64) -> u64 fails { std.tasks.Cancelled } {
+        enter(job)
+        std.tasks.sleep(std.time.nanos(ms * 1_000_000))?
+        leave(job)
+        ms
+    }
+    fn listen(mut job: systole.Job) fails { systole.Error } {
+        enter(job)
+        for _ in 0..2_000 {
+            if job.stop_reason() is .Some(reason) {
+                World.note("told ${job.info.id} $reason")
+                fail systole.Error.Stopped(reason)
+            }
+            let _ = systole.Client.pause(10)
+        }
+    }
+    fn unsure(mut job: systole.Job) fails { systole.JobError } { enter(job); fail systole.JobError.outcome_unknown("maybe paid") }
+    fn order(mut job: systole.Job, order: str) -> Vec<str> fails { systole.Error, std.tasks.Cancelled } {
+        enter(job)
+        let receipt: str = job.step("charge") { World.note("charge"); "$order-paid" }?
+        let by: Option<str> = job.wait_for_signal<str>("approval", std.time.seconds(60))?
+        job.sleep("settle", std.time.millis(700))?
+        let shipped: str = job.step("ship") {
+            World.note("ship")
+            std.tasks.sleep(std.time.millis(1_500))? // The server dies in here.
+            "$order-shipped"
+        }?
+        leave(job)
+        [receipt, by ?? "nobody", shipped]
+    }
+    fn awaits(mut job: systole.Job, ms: u64) -> str fails { systole.Error } {
+        enter(job)
+        job.wait_for_signal<str>("never", std.time.nanos(ms * 1_000_000))? ?? "timed out"
+    }
+}
+
+// ── Waiting ────────────────────────────────────────────────────────────────────────────────
+
+fn job_of(id: str) -> systole.JobDetail needs { systole.Client } fails { Wrong } {
+    let found = systole.Client.job(id) catch { error => fail wrong(error) }
+    found ?? fail Wrong { what: "job $id is gone" }
+}
+
+/// A closure can fail with one type only, so the tests turn everything into this one.
+fn wrong(error: systole.Error) -> Wrong { Wrong { what: "$error" } }
+
+/// Waits until the job is in `state`, and gives up after 20 s.
+fn reaches(id: str, state: systole.JobState) -> systole.JobDetail needs { systole.Client } fails { Wrong } {
+    for _ in 0..1_000 {
+        let found = job_of(id)?
+        if found.job.state == state { return found }
+        let _ = systole.Client.pause(20)
+    }
+    fail Wrong { what: "job $id did not become ${state.name()}, it is ${job_of(id)?.job.state.name()}" }
+}
+
+/// Waits until something is noted `times` times.
+fn noted(what: str, times: u64) needs { World, systole.Client } fails { Wrong } {
+    for _ in 0..1_000 {
+        if count_notes(what) >= times { return }
+        let _ = systole.Client.pause(10)
+    }
+    fail Wrong { what: "\"$what\" was noted ${count_notes(what)} times, not $times: ${World.notes()}" }
+}
+
+fn config_of(server: Server) -> systole.Config { systole.Config { url: "http://127.0.0.1:${server.port}", token: .Some(TOKEN) } }
+
+/// What a test's body uses.
+bundle Parts = { World, systole.Client, systole.Handlers, std.Log, std.tasks.Tasks }
+
+/// Runs `body` while a worker works, and then stops the worker. A closure that is called in a `scope`
+/// can't fail, so this one says how it went.
+fn during(worker: systole.Worker, body: () -> Result<(), Wrong>) needs { Parts } fails { Wrong } {
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    let outcome = scope {
+        let working = fork { work_until(worker, stop) }
+        let outcome = body()
+        stop.notify_all()
+        std.tasks.Task.join_ok(move working)
+        outcome
+    }
+    if outcome is .Err(error) { fail error.clone() }
+}
+
+fn work_until(worker: systole.Worker, stop: std.sync.WaitFlag) needs { Parts } {
+    let ended = try worker.run_until(stop)
+    World.note(if ended is .Err(error) { "worker failed: $error" } else { "worker stopped" })
+}
+
+/// `blood test` doesn't show what an error says, so this prints it.
+fn explained(outcome: Result<(), Wrong>) needs { std.sys.Stdio } fails { Wrong } {
+    if outcome is .Err(error) {
+        std.sys.Stdio.eprintln(error.what)
+        fail error.clone()
+    }
+}
+
+/// Adds a job and returns its id.
+fn add(job: systole.NewJob) -> str needs { systole.Client } fails { Wrong } {
+    let added = systole.Client.enqueue(job) catch { error => fail wrong(error) }
+    added.id
+}
+
+/// The job's result as text.
+fn result_of(id: str) -> str needs { systole.Client } fails { Wrong } { reaches(id, .Completed)?.result.clone() }

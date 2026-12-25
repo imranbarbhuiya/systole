@@ -1,0 +1,99 @@
+namespace systole
+
+@derive(Eq, std.Json)
+priv struct Welcome { to: str }
+@derive(Eq, std.Json)
+priv struct Receipt { id: u64 }
+
+@derive(Show)
+priv enum MailError {
+    Down
+    Refused { code: u64 }
+    Said(str)
+}
+@derive(Show)
+priv struct Full { bytes: u64 }
+
+@derive(Jobs)
+shareable service Mail {
+    fn welcome(mut job: Job, to: Welcome) -> Receipt fails { Error, MailError, JobError, Full }
+    fn tidy(mut job: Job)
+    fn count(mut job: Job, move words: Vec<str>) -> u64 fails { MailError }
+}
+
+layer Mail.Fake: Mail {
+    fn welcome(mut job: Job, to: Welcome) -> Receipt fails { Error, MailError, JobError, Full } {
+        match to.to {
+            "down" => fail MailError.Down,
+            "refused" => fail MailError.Refused { code: 7 },
+            "said" => fail MailError.Said("no"),
+            "full" => fail Full { bytes: 9 },
+            "held" => fail JobError.outcome_unknown("maybe paid"),
+            "parked" => fail Error.Stopped(.Parked),
+            "mismatch" => fail Error.Mismatch { what: "x", reason: "y" },
+            _ => Receipt { id: job.info.attempt.to_u64() },
+        }
+    }
+    fn tidy(mut job: Job) {}
+    fn count(mut job: Job, move words: Vec<str>) -> u64 fails { MailError } { words.len() }
+}
+
+priv fn job_named(name: str, payload: str) -> Job needs { Client } {
+    let claimed = Claimed {
+        id: "1", lease: "l", queue: "q", name: name.clone(), payload: payload.clone(), attempt: 3, max_attempts: 5, lease_until: 0, steps: [], signals: [],
+    }
+    let board = std.sync.Shared.new_mutex(Board { concurrency: 1, grace: 0 })
+    let job = open_job(claimed, 1000, 0, 1, board)
+    std.sync.Shared.release_mutex(move board)
+    job
+}
+
+/// What the handler named `name` makes of `payload`.
+priv fn handled(name: str, payload: str) -> Result<str, JobError> needs { Client, Handlers } {
+    let job = job_named(name, payload)
+    let got = try Handlers.handle(mut job)
+    drop_job(move job)
+    got
+}
+
+priv fn failure(name: str, payload: str) -> JobError needs { Client, Handlers } {
+    match handled(name, payload) {
+        .Err(error) => error.clone(),
+        .Ok(_) => JobError { message: "it did not fail" },
+    }
+}
+
+test "a job goes to the function with its name, with its payload" {
+    provide { Client.Nowhere, Mail.Fake, Mail.Handlers } {
+        assert handled("welcome", "{\"to\":\"ada\",\"new\":1}") is .Ok(result) && result == "{\"id\":3}"
+        assert handled("count", "[\"a\",\"b\"]") is .Ok(result) && result == "2"
+        assert handled("tidy", "{\"any\":1}") is .Ok(result) && result == "null"
+    }
+}
+
+test "every failure of a handler becomes the right kind of failed attempt" {
+    provide { Client.Nowhere, Mail.Fake, Mail.Handlers } {
+        assert failure("welcome", "{\"to\":\"down\"}").message.contains("Down")
+        assert failure("welcome", "{\"to\":\"refused\"}").retry is .Backoff
+        assert failure("welcome", "{\"to\":\"said\"}").message.contains("no")
+        assert failure("welcome", "{\"to\":\"full\"}").message.contains("9")
+        assert failure("welcome", "{\"to\":\"held\"}") == JobError.outcome_unknown("maybe paid")
+        assert failure("welcome", "{\"to\":\"parked\"}").retry is .Stop(.Parked)
+        assert failure("welcome", "{\"to\":\"mismatch\"}").retry is .Never
+    }
+}
+
+test "a payload that does not fit fails for good, and an unknown name does not" {
+    provide { Client.Nowhere, Mail.Fake, Mail.Handlers } {
+        let bad = failure("welcome", "{\"to\":5}")
+        assert bad.retry is .Never && bad.message.contains("the payload does not fit")
+        let unknown = failure("wellcome", "{}")
+        assert unknown.retry is .Backoff && unknown.message == "this worker has no handler for \"wellcome\""
+    }
+}
+
+test "the deriver also makes the jobs" {
+    assert Mail.Job.welcome("mail", Welcome { to: "ada" }) == NewJob.new("mail", "welcome", Welcome { to: "ada" })
+    assert Mail.Job.tidy("mail") == NewJob { queue: "mail", name: "tidy" }
+    assert Mail.Job.count("mail", ["a"]).payload == "[\"a\"]"
+}

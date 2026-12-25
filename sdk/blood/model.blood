@@ -1,0 +1,458 @@
+/// What the server takes and answers. Fields this version doesn't know are ignored.
+///
+/// Times are Unix milliseconds. JSON that belongs to the app, such as a payload, is kept as text:
+/// read it with `payload_as` and its like, or with `std.json`.
+namespace systole
+
+// ── What the server takes ──────────────────────────────────────────────────────────────────
+
+/// A job to add. Only `queue` is required. A field left alone gets the server's default.
+@derive(Eq, std.Json)
+pub struct NewJob {
+    pub queue: str
+    /// Which handler runs it.
+    @std.Json(omit_empty: true) pub name: str = ""
+    /// JSON text. [[NewJob.new]] writes it.
+    @std.Json(omit_empty: true, raw: true) pub payload: str = ""
+    /// Higher runs first, from -1,000 to 1,000.
+    @std.Json(omit_empty: true) pub priority: Option<i32> = .None
+    @std.Json(omit_empty: true) pub delay_ms: Option<u64> = .None
+    /// Not together with `delay_ms`.
+    @std.Json(omit_empty: true) pub run_at: Option<i64> = .None
+    @std.Json(omit_empty: true) pub max_attempts: Option<u32> = .None
+    @std.Json(omit_empty: true) pub backoff: Option<Backoff> = .None
+    /// Blocks duplicates until its job finishes, or for `unique_for_ms`. It also makes it safe to send
+    /// the job again after a lost answer.
+    @std.Json(omit_empty: true) pub unique_key: Option<str> = .None
+    @std.Json(omit_empty: true) pub unique_for_ms: Option<u64> = .None
+    /// What a queue's `max_active_per_group` counts.
+    @std.Json(omit_empty: true) pub group: Option<str> = .None
+    /// Needs server 0.3.
+    @std.Json(omit_empty: true) pub on_duplicate: Option<OnDuplicate> = .None
+    /// Needs server 0.3.
+    @std.Json(omit_empty: true) pub on_lost: Option<OnLost> = .None
+    /// Waits for other jobs. Needs server 0.3.
+    @std.Json(omit_empty: true) pub after: Option<After> = .None
+    /// W3C trace context, handed on to the handler. Needs server 0.3.
+    @std.Json(omit_empty: true) pub traceparent: Option<str> = .None
+}
+
+/// A job for the handler `name`, with any payload that has `std.Json`. [[Null]] is no payload.
+pub fn NewJob.new<T: std.Json>(move queue: str, move name: str, payload: T) -> NewJob {
+    NewJob { queue, name, payload: std.json.encode(payload) }
+}
+
+pub fn NewJob.with_unique_key(move job: NewJob, move key: str) -> NewJob {
+    NewJob { unique_key: .Some(key), ..job }
+}
+
+pub fn NewJob.with_delay(move job: NewJob, delay: std.time.Duration) -> NewJob {
+    NewJob { delay_ms: .Some(whole_ms(delay)), ..job }
+}
+
+pub fn NewJob.with_group(move job: NewJob, move group: str) -> NewJob {
+    NewJob { group: .Some(group), ..job }
+}
+
+/// How long a failed job waits for its next attempt.
+@derive(Copy, Eq, std.Json)
+pub struct Backoff {
+    pub kind: BackoffKind
+    pub base_ms: u64
+    @std.Json(omit_empty: true) pub max_ms: Option<u64> = .None
+}
+
+/// The same wait before every attempt.
+pub fn Backoff.fixed(delay: std.time.Duration) -> Backoff {
+    Backoff { kind: .Fixed, base_ms: whole_ms(delay) }
+}
+
+/// Doubles from `base` up to `max`.
+pub fn Backoff.exponential(base: std.time.Duration, max: std.time.Duration) -> Backoff {
+    Backoff { kind: .Exponential, base_ms: whole_ms(base), max_ms: .Some(whole_ms(max)) }
+}
+
+@derive(Copy, Eq)
+pub enum BackoffKind { Fixed, Exponential, Unknown }
+
+/// What an `enqueue` does if a job with the same `unique_key` waits.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum OnDuplicate {
+    /// Leaves it alone.
+    Keep
+    /// Gives it the new values, if no worker has had it yet.
+    Replace
+}
+
+/// What happens to a job whose worker disappears.
+@derive(Copy, Eq)
+pub enum OnLost {
+    Retry
+    /// It is held until a person decides, instead of running again.
+    Hold
+    /// Only for reading what a newer server says.
+    Unknown
+}
+
+/// The jobs that a job waits for.
+@derive(Eq, std.Json)
+pub struct After {
+    pub jobs: Vec<str>
+    pub when: When = .Completed
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum When {
+    /// All of them have completed.
+    Completed
+    /// All of them have ended, however they did.
+    Finished
+}
+
+/// Which jobs [[Client.jobs]] returns. An empty one takes the newest of all.
+@derive(Eq)
+pub struct JobFilter {
+    pub queue: str = ""
+    /// Groups belong to a queue, so set that too.
+    pub group: str = ""
+    /// `.Ready` includes `.Scheduled`.
+    pub state: Option<JobState> = .None
+    pub name: str = ""
+    /// Only jobs older than this id. Pass the last id of a page to get the next one.
+    pub before: str = ""
+    /// Up to 200.
+    pub limit: Option<u32> = .None
+}
+
+/// Changes to a queue. What you leave out stays as it is, and `.Clear` turns a setting off.
+pub struct QueueSettings {
+    pub paused: Option<bool> = .None
+    /// `0` is no cap.
+    pub max_active: Option<u32> = .None
+    pub max_active_per_group: Option<u32> = .None
+    pub rate_limit: std.FieldPatch<RateLimit> = .Unchanged
+    /// The server sends the jobs to a URL itself.
+    pub push: std.FieldPatch<NewPush> = .Unchanged
+    /// The next three need server 0.3.
+    pub keep_done_ms: std.FieldPatch<u64> = .Unchanged
+    pub keep_failed_ms: std.FieldPatch<u64> = .Unchanged
+    pub redact_after_ms: std.FieldPatch<u64> = .Unchanged
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct RateLimit { pub limit: u32, pub per_ms: u64 }
+
+@derive(Eq, std.Json)
+pub struct NewPush { pub url: str, pub secret: str }
+
+/// A schedule to save. Set either `cron` or `every_ms`.
+@derive(Eq, std.Json)
+pub struct NewSchedule {
+    /// Five fields, or a preset such as `@daily`.
+    @std.Json(omit_empty: true) pub cron: str = ""
+    @std.Json(omit_empty: true) pub every_ms: Option<u64> = .None
+    /// An IANA name for the cron fields. `UTC` if left out.
+    @std.Json(omit_empty: true) pub timezone: str = ""
+    pub job: NewJob
+    @std.Json(omit_empty: true) pub paused: Option<bool> = .None
+}
+
+// ── What the server answers ────────────────────────────────────────────────────────────────
+
+/// Where a job is.
+@derive(Copy, Eq)
+pub enum JobState {
+    Scheduled
+    Ready
+    Active
+    Waiting
+    Completed
+    Failed
+    Cancelled
+    Held
+    Blocked
+    /// One that this version doesn't know.
+    Unknown
+}
+
+pub fn JobState.is_finished(state: JobState) -> bool { state is .Completed | .Failed | .Cancelled }
+
+pub fn JobState.name(state: JobState) -> str {
+    match state {
+        .Scheduled => "scheduled",
+        .Ready => "ready",
+        .Active => "active",
+        .Waiting => "waiting",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+        .Held => "held",
+        .Blocked => "blocked",
+        .Unknown => "unknown",
+    }
+}
+
+/// The answer to an `enqueue`.
+@derive(Eq, std.Json)
+pub struct Enqueued {
+    pub id: str
+    /// A job with this `unique_key` was there already, and `id` is that one.
+    pub duplicate: bool
+    /// That job got the new values.
+    pub replaced: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct EnqueuedThen {
+    pub jobs: Vec<Enqueued>
+    pub then: Enqueued
+}
+
+/// One job, without its payload and result.
+@derive(Eq, std.Json)
+pub struct JobRecord {
+    pub id: str
+    pub queue: str
+    pub name: str
+    pub state: JobState
+    pub priority: i32
+    pub run_at: i64
+    pub attempt: u32
+    pub max_attempts: u32
+    @std.Json(omit_empty: true) pub worker: Option<str> = .None
+    @std.Json(omit_empty: true) pub lease_until: Option<i64> = .None
+    pub backoff: Backoff
+    @std.Json(omit_empty: true) pub on_lost: Option<OnLost> = .None
+    @std.Json(omit_empty: true) pub unique_key: Option<str> = .None
+    @std.Json(omit_empty: true) pub group: Option<str> = .None
+    @std.Json(omit_empty: true) pub schedule: Option<str> = .None
+    @std.Json(omit_empty: true) pub traceparent: Option<str> = .None
+    pub redacted: bool = false
+    pub created_at: i64
+    @std.Json(omit_empty: true) pub started_at: Option<i64> = .None
+    @std.Json(omit_empty: true) pub finished_at: Option<i64> = .None
+    pub progress: u8
+    @std.Json(omit_empty: true) pub error: Option<str> = .None
+}
+
+/// Everything about one job. `payload` and `result` are JSON text.
+pub struct JobDetail {
+    pub job: JobRecord
+    pub payload: str
+    pub result: str
+    pub attempts: Vec<Attempt>
+    pub steps: Vec<Step>
+    pub signals: Vec<Signal>
+    pub after: Vec<AwaitedJob>
+}
+
+@derive(std.Json)
+priv struct DetailRest {
+    @std.Json(raw: true) payload: str
+    @std.Json(raw: true) result: str
+    attempts: Vec<Attempt>
+    steps: Vec<Step>
+    signals: Vec<Signal>
+    @std.Json(omit_empty: true) after: Option<Vec<AwaitedJob>> = .None
+}
+
+/// The payload as the type it was added with.
+pub fn JobDetail.payload_as<T: std.Json>(detail: JobDetail) -> T fails { Error } {
+    read_json<T>("the payload", detail.payload)?
+}
+
+/// What the handler returned. `null` until the job completes, and for good once it is redacted.
+pub fn JobDetail.result_as<T: std.Json>(detail: JobDetail) -> T fails { Error } {
+    read_json<T>("the result", detail.result)?
+}
+
+/// A failed attempt.
+@derive(Eq, std.Json)
+pub struct Attempt {
+    pub attempt: u32
+    pub worker: str
+    pub started_at: i64
+    pub ended_at: i64
+    pub error: str
+}
+
+/// A saved step. `result` is JSON text.
+@derive(Eq, std.Json)
+pub struct Step {
+    pub key: str
+    @std.Json(raw: true) pub result: str
+}
+
+/// A signal that arrived. `payload` is JSON text.
+@derive(Eq, std.Json)
+pub struct Signal {
+    pub name: str
+    @std.Json(raw: true) pub payload: str
+}
+
+/// One of the jobs that a job was added `after`.
+@derive(Eq, std.Json)
+pub struct AwaitedJob {
+    pub id: str
+    /// `.None` if it is deleted.
+    @std.Json(omit_empty: true) pub state: Option<JobState> = .None
+    pub waiting: bool
+}
+
+@derive(std.Json)
+pub struct Queue {
+    pub name: str
+    pub paused: bool
+    pub max_active: u32
+    pub max_active_per_group: u32 = 0
+    @std.Json(omit_empty: true) pub rate_limit: Option<RateLimit> = .None
+    @std.Json(omit_empty: true) pub push: Option<Push> = .None
+    @std.Json(omit_empty: true) pub keep_done_ms: Option<u64> = .None
+    @std.Json(omit_empty: true) pub keep_failed_ms: Option<u64> = .None
+    @std.Json(omit_empty: true) pub redact_after_ms: Option<u64> = .None
+    pub counts: Counts
+    @std.Json(omit_empty: true) pub oldest_ready_at: Option<i64> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct Push { pub url: str }
+
+@derive(Copy, Eq, std.Json)
+pub struct Counts {
+    pub ready: u64
+    pub active: u64
+    pub waiting: u64
+    pub completed: u64
+    pub failed: u64
+    pub cancelled: u64
+    pub held: u64 = 0
+    pub blocked: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Schedule {
+    pub name: str
+    @std.Json(omit_empty: true) pub cron: Option<str> = .None
+    @std.Json(omit_empty: true) pub every_ms: Option<u64> = .None
+    @std.Json(omit_empty: true) pub timezone: Option<str> = .None
+    /// JSON text: the job it adds.
+    @std.Json(raw: true) pub job: str
+    pub paused: bool
+    pub next_at: i64
+    @std.Json(omit_empty: true) pub last_at: Option<i64> = .None
+    @std.Json(omit_empty: true) pub last_job: Option<str> = .None
+}
+
+/// What a claim gives a worker.
+@derive(std.Json)
+priv struct Claimed {
+    id: str
+    lease: str
+    queue: str
+    name: str
+    @std.Json(raw: true) payload: str
+    @std.Json(omit_empty: true) group: Option<str> = .None
+    attempt: u32
+    max_attempts: u32
+    lease_until: i64
+    steps: Vec<Step>
+    signals: Vec<Signal>
+    @std.Json(omit_empty: true) after: Option<Vec<AwaitedJob>> = .None
+    @std.Json(omit_empty: true) on_lost: Option<OnLost> = .None
+    @std.Json(omit_empty: true) traceparent: Option<str> = .None
+}
+
+/// JSON's `null`, where there is no payload or no result. It reads from anything.
+@derive(Copy, Eq)
+pub struct Null {}
+
+impl std.Json for Null {
+    fn to_json(_x: Null, mut out: [u8], mut at: u64) {
+        let nothing: Option<bool> = .None
+        std.Json.to_json(nothing, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Null fails { std.json.Bad } { std.Json.from_json_at<Null>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Null fails { std.json.Bad } {
+        std.json.skip_value_at(bytes, mut at, depth)?
+        Null {}
+    }
+    fn absent() -> Null fails { std.json.Bad } { Null {} }
+}
+
+// ── Words ──────────────────────────────────────────────────────────────────────────────────
+
+// A word that a newer server adds must not make the whole answer unreadable, so these don't derive
+// their JSON: a derived enum refuses a name it doesn't know.
+
+priv fn read_word(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } { std.Json.from_json<str>(bytes, mut at)? }
+
+impl std.Json for JobState {
+    fn to_json(x: JobState, mut out: [u8], mut at: u64) { x.name().to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> JobState fails { std.json.Bad } {
+        match read_word(bytes, mut at)? {
+            "scheduled" => .Scheduled,
+            "ready" => .Ready,
+            "active" => .Active,
+            "waiting" => .Waiting,
+            "completed" => .Completed,
+            "failed" => .Failed,
+            "cancelled" => .Cancelled,
+            "held" => .Held,
+            "blocked" => .Blocked,
+            _ => .Unknown,
+        }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> JobState fails { std.json.Bad } { std.Json.from_json<JobState>(bytes, mut at)? }
+    fn absent() -> JobState fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a word", found: .Missing } }
+}
+
+impl std.Json for BackoffKind {
+    fn to_json(x: BackoffKind, mut out: [u8], mut at: u64) {
+        let word: str = match x {
+            .Fixed => "fixed",
+            .Exponential => "exponential",
+            .Unknown => "unknown",
+        }
+        word.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> BackoffKind fails { std.json.Bad } {
+        match read_word(bytes, mut at)? {
+            "fixed" => .Fixed,
+            "exponential" => .Exponential,
+            _ => .Unknown,
+        }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> BackoffKind fails { std.json.Bad } { std.Json.from_json<BackoffKind>(bytes, mut at)? }
+    fn absent() -> BackoffKind fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a word", found: .Missing } }
+}
+
+impl std.Json for OnLost {
+    fn to_json(x: OnLost, mut out: [u8], mut at: u64) {
+        let word: str = match x {
+            .Retry => "retry",
+            .Hold => "hold",
+            .Unknown => "unknown",
+        }
+        word.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> OnLost fails { std.json.Bad } {
+        match read_word(bytes, mut at)? {
+            "retry" => .Retry,
+            "hold" => .Hold,
+            _ => .Unknown,
+        }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> OnLost fails { std.json.Bad } { std.Json.from_json<OnLost>(bytes, mut at)? }
+    fn absent() -> OnLost fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a word", found: .Missing } }
+}
+
+priv fn read_json<T: std.Json>(what: str, text: str) -> T fails { Error } {
+    std.json.decode<T>(text) catch { bad => fail mismatch(what, bad) }
+}
+
+priv fn mismatch(what: str, bad: std.json.Bad) -> Error {
+    let place = if bad.field is .Some(field) { " in \"$field\"" } else { "" }
+    .Mismatch { what: what.clone(), reason: "expected ${bad.expected}$place at byte ${bad.at}" }
+}

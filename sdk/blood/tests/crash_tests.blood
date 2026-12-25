@@ -1,0 +1,101 @@
+namespace systole_tests
+
+/// Kills the server, and starts it again on the same port and file after `pause_ms`.
+fn crash(pid: u32, program: str, dir: str, port: u16, pause_ms: u64) -> std.sys.IoChild needs { systole.Client, std.sys.Process } fails { Wrong } {
+    let killed = try std.sys.Process.kill(pid.to_u64(), 9)
+    check(killed.is_ok(), "the server was already gone")?
+    let _ = systole.Client.pause(pause_ms)
+    let child = launch(program, dir, port) catch { error => fail Wrong { what: "$error" } }
+    errdefer kill_child(move child)
+    for _ in 0..500 {
+        if (try systole.Client.queues()).is_ok() { return child }
+        let _ = systole.Client.pause(20)
+    }
+    fail Wrong { what: "the server does not start again" }
+}
+
+/// Dies in the middle of each part of a workflow: while it waits, while it sleeps and in a step.
+fn a_workflow_goes_on(server: Server) needs { Parts, std.sys.Process } fails { Wrong } {
+    let id = add(systole.NewJob { backoff: .Some(systole.Backoff.fixed(std.time.millis(1))), ..Work.Job.order("q", "A-1") })?
+    let (pid, program, dir, port) = (server.child.pid(), server.program.clone(), server.dir.path(), server.port)
+    during(systole.Worker { queues: ["q"], poll_ms: 500 }) { try crash_the_order(id, pid, program, dir, port) }?
+    check(count_notes("charge") == 1 && count_notes("ship") == 1, "a step ran twice: ${World.notes()}")?
+}
+
+fn crash_the_order(id: str, pid: u32, program: str, dir: str, port: u16) needs { Parts, std.sys.Process } fails { Wrong } {
+    let _ = reaches(id, .Waiting)?
+    let second = crash(pid, program, dir, port, 0)?
+    defer kill_child(move second)
+    let _ = systole.Client.signal(id, "approval", "ada") catch { error => fail wrong(error) }
+    has_step(id, "$$sleep:settle")?
+    let third = crash(second.pid(), program, dir, port, 0)?
+    defer kill_child(move third)
+    // The step ends while the server is gone. Its result waits until the server is back.
+    noted("ship", 1)?
+    let fourth = crash(third.pid(), program, dir, port, 1_900)?
+    defer kill_child(move fourth)
+    let done = reaches(id, .Completed)?
+    check(done.result == "[\"A-1-paid\",\"ada\",\"A-1-shipped\"]", "the result is ${done.result}")?
+    check(done.job.attempt == 1 && done.attempts.is_empty(), "a crash of the server cost an attempt")?
+}
+
+fn has_step(id: str, key: str) needs { systole.Client } fails { Wrong } {
+    for _ in 0..1_000 {
+        for step in job_of(id)?.steps { if step.key == key { return } }
+        let _ = systole.Client.pause(10)
+    }
+    fail Wrong { what: "there is no step $key" }
+}
+
+/// Adds and completes jobs while the server dies twice. Nothing that it confirmed is lost.
+fn confirmed_jobs_run(server: Server) needs { Parts, std.sys.Process } fails { Wrong } {
+    let (pid, program, dir, port) = (server.child.pid(), server.program.clone(), server.dir.path(), server.port)
+    during(systole.Worker { queues: ["q"], concurrency: 4, lease_ms: 1_000, poll_ms: 300 }) { try add_through_crashes(pid, program, dir, port) }?
+}
+
+fn add_through_crashes(pid: u32, program: str, dir: str, port: u16) needs { Parts, std.sys.Process } fails { Wrong } {
+    let confirmed: Vec<str> = []
+    add_some(mut confirmed, 0)?
+    let second = crash(pid, program, dir, port, 0)?
+    defer kill_child(move second)
+    add_some(mut confirmed, 40)?
+    let third = crash(second.pid(), program, dir, port, 200)?
+    defer kill_child(move third)
+    add_some(mut confirmed, 80)?
+    for i in 0..confirmed.len() {
+        let done = reaches(confirmed[i], .Completed)?
+        check(done.result == "$i", "job $i has the result ${done.result}")?
+    }
+    let all = systole.Client.jobs(systole.JobFilter { queue: "q", limit: .Some(200) }) catch { error => fail wrong(error) }
+    check(all.len() == confirmed.len(), "${all.len()} jobs for ${confirmed.len()} that were confirmed")?
+}
+
+/// The key outlives the job, so a repeat can't add it twice.
+fn add_some(mut confirmed: Vec<str>, from: u64) needs { systole.Client } fails { Wrong } {
+    for n in from..from + 40 {
+        let job = systole.NewJob {
+            unique_key: .Some("k$n"), unique_for_ms: .Some(3_600_000), backoff: .Some(systole.Backoff.fixed(std.time.millis(1))), ..Work.Job.echo("q", n),
+        }
+        confirmed.push(add(job)?)
+    }
+}
+
+test "a workflow goes on after the server is killed in each part of it" {
+    provide { std.sys.Host } {
+        let server = start(server_program())?
+        defer stop_server(move server)
+        provide { Rig, http.Client.Reactor(systole.http_config()), systole.Client.Live(config_of(server)), Faulty } {
+            explained(try a_workflow_goes_on(server))?
+        }
+    }
+}
+
+test "every confirmed job runs across restarts" {
+    provide { std.sys.Host } {
+        let server = start(server_program())?
+        defer stop_server(move server)
+        provide { Rig, http.Client.Reactor(systole.http_config()), systole.Client.Live(config_of(server)), Faulty } {
+            explained(try confirmed_jobs_run(server))?
+        }
+    }
+}

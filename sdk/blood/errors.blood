@@ -1,0 +1,209 @@
+namespace systole
+
+/// What went wrong with a call.
+///
+/// [[Error.outcome_unknown]] tells whether a write may have happened all the same.
+@derive(Eq)
+pub enum Error {
+    /// The server refused the call. `code` says why, `message` is for people.
+    Refused { code: Code, status: u16, message: str, call: str }
+    /// No answer. `sent` is false if the call can't have reached the server.
+    NoAnswer { sent: bool, reason: str, call: str }
+    /// An answer that no Systole server gives, from a proxy for example.
+    BadAnswer { status: u16, reason: str, call: str }
+    /// The call or a setting is wrong, and nothing was sent.
+    Invalid { reason: str }
+    /// A payload, a saved result or a signal does not fit its type.
+    Mismatch { what: str, reason: str }
+    /// The job has to stop. Pass it on with `?`.
+    Stopped(StopReason)
+}
+
+/// The codes the server answers with.
+@derive(Eq)
+pub enum Code {
+    Invalid
+    Unauthorized
+    Forbidden
+    NotFound
+    Conflict
+    LeaseLost
+    TooLarge
+    Overloaded
+    CommitUnknown
+    /// A code this version doesn't know.
+    Other(str)
+}
+
+/// Why a handler has to stop.
+@derive(Copy, Eq)
+pub enum StopReason {
+    /// Somebody cancelled the job.
+    Cancelled
+    /// The lease ended before the job did, so another worker may have it.
+    LeaseLost
+    /// The worker is shutting down.
+    Shutdown
+    /// The job sleeps or waits for a signal. It starts again from the top later.
+    Parked
+}
+
+pub fn Code.name(code: Code) -> str {
+    match code {
+        .Invalid => "invalid",
+        .Unauthorized => "unauthorized",
+        .Forbidden => "forbidden",
+        .NotFound => "not_found",
+        .Conflict => "conflict",
+        .LeaseLost => "lease_lost",
+        .TooLarge => "too_large",
+        .Overloaded => "overloaded",
+        .CommitUnknown => "commit_unknown",
+        .Other(name) => name.clone(),
+    }
+}
+
+priv fn code_named(name: str) -> Code {
+    match name {
+        "invalid" => .Invalid,
+        "unauthorized" => .Unauthorized,
+        "forbidden" => .Forbidden,
+        "not_found" => .NotFound,
+        "conflict" => .Conflict,
+        "lease_lost" => .LeaseLost,
+        "too_large" => .TooLarge,
+        "overloaded" => .Overloaded,
+        "commit_unknown" => .CommitUnknown,
+        _ => .Other(name.clone()),
+    }
+}
+
+pub fn StopReason.text(reason: StopReason) -> str {
+    match reason {
+        .Cancelled => "the job was cancelled",
+        .LeaseLost => "the lease ended before the job did",
+        .Shutdown => "the worker is shutting down",
+        .Parked => "the job is parked",
+    }
+}
+
+/// The server's code, if it refused the call.
+pub fn Error.code(error: Error) -> Option<Code> {
+    if error is .Refused { code, .. } { .Some(code.clone()) } else { .None }
+}
+
+/// Whether a write may have happened although the call failed. Look before you try it again.
+pub fn Error.outcome_unknown(error: Error) -> bool {
+    match error {
+        // Only our server's own refusals are certain. A proxy may answer after the server did its work.
+        .Refused { code, status, .. } => code == Code.CommitUnknown || (status >= 500 && !is_overloaded(error)),
+        .NoAnswer { sent, .. } => sent,
+        .BadAnswer { status, .. } => status >= 500 || (status >= 200 && status < 300),
+        .Invalid { .. } | .Mismatch { .. } | .Stopped(_) => false,
+    }
+}
+
+/// The error in one line, without anything from the job's payload or the token.
+pub fn Error.text(error: Error) -> str {
+    match error {
+        .Refused { code, message, call, .. } => "$call: $message (${code.name()})",
+        .NoAnswer { sent, reason, call } => if sent { "$call: no answer: $reason" } else { "$call: not sent: $reason" },
+        .BadAnswer { status, reason, call } => "$call: $reason (HTTP $status)",
+        .Invalid { reason } => reason.clone(),
+        .Mismatch { what, reason } => "$what does not fit: $reason",
+        .Stopped(reason) => reason.text(),
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) { out.push(e.text()) }
+}
+
+impl std.Show for Code {
+    fn show(c: Code, mut out: str) { out.push(c.name()) }
+}
+
+impl std.Show for StopReason {
+    fn show(r: StopReason, mut out: str) { out.push(r.text()) }
+}
+
+priv fn is_overloaded(error: Error) -> bool {
+    error is .Refused { code: .Overloaded, status: 503, .. }
+}
+
+priv fn worth_repeating(error: Error, repeatable: bool) -> bool {
+    match error {
+        // Nothing reached the server, so even an enqueue can't happen twice.
+        .NoAnswer { sent, .. } => !sent || repeatable,
+        // The server did act on a 2xx. A repeat would get the same unusable answer.
+        .BadAnswer { status, .. } => repeatable && status >= 500,
+        // The server says `overloaded` before it writes anything.
+        .Refused { .. } => is_overloaded(error) || (repeatable && error.outcome_unknown()),
+        .Invalid { .. } | .Mismatch { .. } | .Stopped(_) => false,
+    }
+}
+
+/// `error` came after a try with an unknown outcome, which its certainty must not hide.
+priv fn after_unknown(move error: Error) -> Error {
+    if error.outcome_unknown() { return error }
+    let call = match error {
+        .Refused { call, .. } | .NoAnswer { call, .. } | .BadAnswer { call, .. } => call.clone(),
+        .Invalid { .. } | .Mismatch { .. } | .Stopped(_) => return error,
+    }
+    .NoAnswer { sent: true, reason: "an earlier try got no answer, and then: ${error.text()}", call }
+}
+
+/// The server no longer knows the lease.
+priv fn lease_gone(error: Error) -> bool {
+    error is .Refused { code: .LeaseLost | .NotFound, .. }
+}
+
+/// Sending the same thing again can only fail again.
+priv fn is_permanent(error: Error) -> bool {
+    error is .Invalid { .. } | .Mismatch { .. } | .BadAnswer { status: 413, .. } | .Refused { code: .Invalid | .TooLarge, .. }
+}
+
+/// Why an attempt failed. A handler can fail with it, with an [[Error]] or with any error of its own
+/// that has `std.Show`.
+///
+/// The job is tried again while it has attempts left, unless it is made by [[JobError.fatal]] or
+/// [[JobError.outcome_unknown]].
+@derive(Eq)
+pub struct JobError {
+    pub message: str
+    pub retry: Retry = .Backoff
+}
+
+/// What happens to a job after a failed attempt.
+@derive(Copy, Eq)
+pub enum Retry {
+    /// Again, after the delay that the job was added with.
+    Backoff
+    /// Again, after this long.
+    In { ms: u64 }
+    /// The job fails for good.
+    Never
+    /// The job is held until a person decides.
+    Hold
+    /// Not a failure: the job has to stop.
+    Stop(StopReason)
+}
+
+/// The job is tried again.
+pub fn JobError.retry(move message: str) -> JobError { JobError { message } }
+
+/// The job is tried again after `delay`.
+pub fn JobError.retry_in(move message: str, delay: std.time.Duration) -> JobError {
+    JobError { message, retry: .In { ms: whole_ms(delay) } }
+}
+
+/// The job fails for good, whatever attempts it has left.
+pub fn JobError.fatal(move message: str) -> JobError { JobError { message, retry: .Never } }
+
+/// The work may have been done or not, and a second try could do it twice. The job is held until
+/// somebody settles, retries or cancels it.
+pub fn JobError.outcome_unknown(move message: str) -> JobError { JobError { message, retry: .Hold } }
+
+impl std.Show for JobError {
+    fn show(e: JobError, mut out: str) { out.push(e.message) }
+}

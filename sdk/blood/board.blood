@@ -1,0 +1,328 @@
+/// What the worker knows about the jobs it has, and when to claim more. Everything here is given the
+/// time, so tests can decide it. All times are nanoseconds of a clock that never goes back.
+namespace systole
+
+const MS: u64 = 1_000_000
+/// The most jobs one claim may ask for.
+const MAX_CLAIM: u64 = 100
+/// How long after its scope was cancelled a handler counts as stuck.
+const STUCK_AFTER: u64 = 2_000_000_000
+/// The server doesn't look at its queues for this long while it holds a waiting claim. A worker that
+/// polls more often would lose by waiting there.
+const LONGEST_WAIT_MS: u64 = 3_000
+
+/// A job that this worker has, as its threads share it.
+priv struct Entry {
+    serial: u64
+    id: str
+    lease: str
+    lease_ns: u64
+    /// Holding the job is better than running it twice, so it isn't given up when the lease may have
+    /// ended, only when the server says so.
+    keeps: bool
+    /// Counted from when the claim or the heartbeat was sent, so that we never think we hold a lease
+    /// that has ended.
+    lease_ends: u64
+    next_beat: u64
+    beating: bool = false
+    /// No more heartbeats.
+    quiet: bool = false
+    /// A request is out that ends the lease if it works, so a refused heartbeat says nothing.
+    last_request: bool = false
+    /// What a refused heartbeat said.
+    refused: Option<StopReason> = .None
+    /// The job is no longer ours.
+    gone: Option<StopReason> = .None
+    /// What the handler gets to know. The shutdown shows up only here.
+    stop: Option<StopReason> = .None
+    /// The handler knows about the shutdown, so what it fails with comes from that.
+    told: bool = false
+    /// When the handler's scope is cancelled.
+    cut_at: Option<u64> = .None
+    cut: bool = false
+    stuck_at: Option<u64> = .None
+    /// Which lane runs its handler now.
+    lane: Option<u64> = .None
+}
+
+priv struct Board {
+    entries: Vec<Entry> = []
+    concurrency: u64
+    grace: u64
+    next_serial: u64 = 1
+    may_have_work: bool = true
+    /// A completion that also claims is out.
+    refilling: bool = false
+    can_refill: bool = true
+    stopping: bool = false
+}
+
+/// A heartbeat to send.
+@derive(Eq)
+priv struct Beat { serial: u64, id: str, lease: str, lease_ns: u64, timeout_ms: u64 }
+
+@derive(Copy, Eq)
+priv struct Cut { lane: u64, serial: u64 }
+
+/// What is due now.
+priv struct Due {
+    beats: Vec<Beat>
+    /// Handlers whose scope is to be cancelled.
+    cuts: Vec<Cut>
+    /// The ids of handlers that go on although they were told to stop.
+    stuck: Vec<str>
+    /// When something is due next.
+    at: Option<u64>
+}
+
+priv fn find_job(b: Board, serial: u64) -> Option<u64> {
+    for i in 0..b.entries.len() {
+        if b.entries[i].serial == serial { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes in a claimed job. `asked_at` is when the claim was sent.
+priv fn take_job(mut b: Board, id: str, lease: str, lease_ns: u64, keeps: bool, asked_at: u64) -> u64 {
+    let serial = b.next_serial
+    b.next_serial = serial.wrapping_add(1)
+    b.entries.push(Entry {
+        serial, id: id.clone(), lease: lease.clone(), lease_ns, keeps, lease_ends: asked_at.saturating_add(lease_ns),
+        next_beat: asked_at.saturating_add(lease_ns / 3),
+    })
+    serial
+}
+
+/// The handler starts, unless there is a reason not to.
+priv fn handler_starts(mut b: Board, serial: u64, lane: u64) -> bool {
+    let .Some(i) = find_job(b, serial) else { return false }
+    if b.stopping || b.entries[i].stop.is_some() { return false }
+    b.entries[i].lane = .Some(lane)
+    true
+}
+
+/// The handler is over, and what the worker does next is the last of this job.
+priv fn handler_ends(mut b: Board, serial: u64) {
+    let .Some(i) = find_job(b, serial) else { return }
+    b.entries[i].lane = .None
+    b.entries[i].stuck_at = .None
+    b.entries[i].last_request = true
+}
+
+priv fn forget_job(mut b: Board, serial: u64) { b.entries.retain { e => e.serial != serial } }
+
+priv fn free_slots(b: Board) -> u64 { b.concurrency.saturating_sub(b.entries.len()) }
+
+/// The job is no longer ours. The first reason stays.
+priv fn end_job(mut e: Entry, reason: StopReason, now: u64, grace: u64) {
+    if e.gone.is_some() { return }
+    e.gone = .Some(reason)
+    e.stop = .Some(reason)
+    cut_soon(mut e, now, grace)
+}
+
+priv fn cut_soon(mut e: Entry, now: u64, grace: u64) {
+    if e.cut_at.is_none() { e.cut_at = .Some(now.saturating_add(grace)) }
+}
+
+priv fn check_lease(mut e: Entry, now: u64, grace: u64) {
+    if !e.keeps && now >= e.lease_ends { end_job(mut e, .LeaseLost, now, grace) }
+}
+
+/// What the timer does now. It never waits for the server, so a lease that ends is told on time.
+priv fn tick(mut b: Board, now: u64) -> Due {
+    let due = Due { beats: [], cuts: [], stuck: [], at: .None }
+    for i in 0..b.entries.len() {
+        check_lease(mut b.entries[i], now, b.grace)
+        if beats_at(b.entries[i]) is .Some(at) && now >= at {
+            b.entries[i].beating = true
+            due.beats.push(beat_of(b.entries[i], now))
+        }
+        if b.entries[i].cut_at is .Some(at) && now >= at && b.entries[i].lane is .Some(lane) && !b.entries[i].cut {
+            due.cuts.push(Cut { lane, serial: b.entries[i].serial })
+            b.entries[i].cut = true
+            b.entries[i].told = b.entries[i].told || b.entries[i].gone.is_none()
+            b.entries[i].stuck_at = .Some(now.saturating_add(STUCK_AFTER))
+        }
+        if b.entries[i].stuck_at is .Some(at) && now >= at {
+            due.stuck.push(b.entries[i].id.clone())
+            b.entries[i].stuck_at = .None
+        }
+        due.at = earlier(due.at, wakes_at(b.entries[i]))
+    }
+    due
+}
+
+priv fn beats_at(e: Entry) -> Option<u64> {
+    if e.gone.is_some() || e.quiet || e.beating { .None } else { .Some(e.next_beat) }
+}
+
+priv fn wakes_at(e: Entry) -> Option<u64> {
+    let at = beats_at(e)
+    if !e.keeps && e.gone.is_none() { at = earlier(at, .Some(e.lease_ends)) }
+    if e.lane.is_some() && !e.cut { at = earlier(at, e.cut_at) }
+    earlier(at, e.stuck_at)
+}
+
+priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }),
+        (.Some(x), .None) => .Some(x),
+        (.None, _) => b,
+    }
+}
+
+priv fn beat_of(e: Entry, now: u64) -> Beat {
+    let left = if e.keeps { e.lease_ns } else { e.lease_ends.saturating_sub(now) }
+    let third = e.lease_ns / 3
+    let limit = if left < third { left } else { third }
+    let ms = limit / MS
+    Beat { serial: e.serial, id: e.id.clone(), lease: e.lease.clone(), lease_ns: e.lease_ns, timeout_ms: if ms == 0 { 1 } else if ms > 10_000 { 10_000 } else { ms } }
+}
+
+/// The server answered a heartbeat that was sent at `asked_at`.
+priv fn beat_confirmed(mut b: Board, serial: u64, asked_at: u64, now: u64, cancelled: bool) {
+    let .Some(i) = find_job(b, serial) else { return }
+    if cancelled { return beat_refused(mut b, serial, .Cancelled, now) }
+    let ends = asked_at.saturating_add(b.entries[i].lease_ns)
+    if ends > b.entries[i].lease_ends { b.entries[i].lease_ends = ends }
+}
+
+/// The server says that the job is no longer ours.
+priv fn beat_refused(mut b: Board, serial: u64, reason: StopReason, now: u64) {
+    let .Some(i) = find_job(b, serial) else { return }
+    if b.entries[i].refused.is_none() { b.entries[i].refused = .Some(reason) }
+    if !b.entries[i].last_request { end_job(mut b.entries[i], reason, now, b.grace) }
+}
+
+/// A heartbeat of the timer is over. After a failed one the next is sooner.
+priv fn beat_over(mut b: Board, serial: u64, now: u64, answered: bool) {
+    let .Some(i) = find_job(b, serial) else { return }
+    b.entries[i].beating = false
+    b.entries[i].next_beat = now.saturating_add(b.entries[i].lease_ns / if answered { 3 } else { 10 })
+}
+
+/// Sends the next heartbeat of this job at once, to hear whether it was cancelled.
+priv fn beat_soon(mut b: Board, id: str) {
+    for i in 0..b.entries.len() {
+        if b.entries[i].id == id { b.entries[i].next_beat = 0 }
+    }
+}
+
+/// Tells every handler that the worker is shutting down.
+priv fn interrupt_all(mut b: Board, now: u64) {
+    for i in 0..b.entries.len() {
+        if b.entries[i].stop.is_none() { b.entries[i].stop = .Some(.Shutdown) }
+        cut_soon(mut b.entries[i], now, b.grace)
+    }
+}
+
+/// Stops waiting for a server that doesn't answer. Jobs whose handler still runs are not affected.
+priv fn give_up(mut b: Board, now: u64) {
+    for i in 0..b.entries.len() {
+        if b.entries[i].last_request { end_job(mut b.entries[i], .LeaseLost, now, b.grace) }
+    }
+}
+
+// ── Claims ─────────────────────────────────────────────────────────────────────────────────
+
+/// Whether the completion of `count` jobs may ask for as many new ones.
+priv fn begin_refill(mut b: Board, count: u64, unsure: bool) -> bool {
+    if !b.can_refill || b.stopping || b.refilling || unsure || count > MAX_CLAIM || !b.may_have_work { return false }
+    b.may_have_work = false
+    b.refilling = true
+    true
+}
+
+priv fn end_refill(mut b: Board, may_have_work: bool) {
+    b.refilling = false
+    b.may_have_work = b.may_have_work || may_have_work
+}
+
+/// When to claim, and how.
+priv struct Claims {
+    poll: u64
+    /// Whether an idle worker may wait at the server for its next job.
+    can_wait: bool
+    next_poll: u64 = 0
+    failures: u64 = 0
+    retry_at: u64 = 0
+    wait_supported: bool = true
+    wait_again_at: u64 = 0
+    wait_failures: u64 = 0
+    wait_reported: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Move {
+    /// `wait` asks `/v1/next`, which answers when there is a job or after a few seconds.
+    Claim { limit: u64, wait: bool }
+    /// Until then, or until something changes.
+    Rest { until: Option<u64> }
+    Stop
+}
+
+priv fn new_claims(poll_ms: u64, lease_ms: u64) -> Claims {
+    let quarter = lease_ms / 4
+    let longest = if quarter < LONGEST_WAIT_MS { quarter } else { LONGEST_WAIT_MS }
+    Claims { poll: ms_to_ns(poll_ms), can_wait: poll_ms >= longest }
+}
+
+priv fn next_move(mut c: Claims, mut b: Board, now: u64) -> Move {
+    if b.stopping { return .Stop }
+    let free = free_slots(b)
+    if free == 0 { return .Rest { until: .None } }
+    if now < c.retry_at { return .Rest { until: .Some(c.retry_at) } }
+    let limit = if free < MAX_CLAIM { free } else { MAX_CLAIM }
+    // One open wait per worker, and none while a job runs: its completion claims too.
+    let idle = c.can_wait && c.wait_supported && b.entries.is_empty() && !b.refilling
+    let wait = idle && !b.may_have_work && now >= c.wait_again_at
+    if wait || b.may_have_work || now >= c.next_poll {
+        if !wait { b.may_have_work = false }
+        c.next_poll = now.saturating_add(c.poll)
+        return .Claim { limit, wait }
+    }
+    .Rest { until: if idle { earlier(.Some(c.next_poll), .Some(c.wait_again_at)) } else { .Some(c.next_poll) } }
+}
+
+priv fn claim_answered(mut c: Claims, mut b: Board, now: u64, wait: bool, got: u64, limit: u64, random: u64) {
+    c.failures = 0
+    if wait {
+        c.wait_failures = 0
+        c.wait_reported = false
+    } else if c.wait_failures >= 2 {
+        // Two waits failed and ordinary claims work: something in between cuts long requests.
+        pause_waits(mut c, now, random)
+    }
+    if got >= limit { b.may_have_work = true }
+}
+
+/// Whether to report the error: once per outage.
+priv fn claim_failed(mut c: Claims, mut b: Board, now: u64, wait: bool, error: Error, random: u64) -> bool {
+    if b.stopping && wait { return false }
+    if wait && error is .Refused { code: .NotFound, .. } {
+        c.wait_supported = false // A server before 0.4.
+        c.wait_failures = 0
+        return false
+    }
+    if wait && is_overloaded(error) {
+        pause_waits(mut c, now, random)
+        return false
+    }
+    let report = c.failures == 0 && !(wait && c.wait_reported)
+    if wait {
+        c.wait_reported = true
+        c.wait_failures += 1
+    } else {
+        c.wait_failures = 0
+    }
+    b.may_have_work = true
+    c.retry_at = now.saturating_add(ms_to_ns(backoff(c.failures, 250, 15_000, random)))
+    c.failures += 1
+    report
+}
+
+priv fn pause_waits(mut c: Claims, now: u64, random: u64) {
+    c.wait_again_at = now.saturating_add(ms_to_ns(55_000 + random % 10_001))
+    c.wait_failures = 0
+}

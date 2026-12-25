@@ -1,0 +1,251 @@
+/// Handlers: a service with one function per job name, checked by the compiler.
+namespace systole
+
+/// Runs jobs by name. `@derive(systole.Jobs)` writes it for a service of yours.
+pub shareable service Handlers {
+    /// The names it has a handler for.
+    fn names() -> Vec<str>
+    /// Runs the handler for `job` and returns its result as JSON.
+    fn handle(mut job: Job) -> str fails { JobError }
+}
+
+/// Turns a service into handlers. Each function handles the jobs with its own name:
+///
+/// ```blood
+/// @derive(systole.Jobs)
+/// pub shareable service Mail {
+///     fn welcome(mut job: systole.Job, to: Welcome) -> Receipt fails { systole.Error, SmtpError }
+/// }
+/// ```
+///
+/// The first parameter is always `mut job: systole.Job`. A second one is the payload, and it and the
+/// result need `std.Json`. A function can return nothing. It can fail with [[Error]], with
+/// [[JobError]] and with any error that has `std.Show`.
+///
+/// It writes two things. `layer Mail.Handlers: systole.Handlers` is what a [[Worker]] needs. And
+/// `Mail.Job.welcome("mail", payload)` makes a [[NewJob]] for each function, so the compiler checks
+/// the name and the payload where a job is added too.
+@deriver(
+    derive_jobs,
+    outputs: ["layer {T}.Handlers", "fn {T}.Job.{op}"],
+    uses: [
+        Handlers, Job, NewJob, Error, JobError, systole.internal.payload, systole.internal.result, systole.internal.from_error,
+        systole.internal.from_other, systole.internal.no_handler, systole.internal.new_job,
+        systole.internal.bare_job,
+    ],
+)
+pub trait Jobs {}
+
+// Called by the code that the deriver writes, in the package of the user.
+
+/// The job's payload.
+pub fn systole.internal.payload<T: std.Json>(job: Job) -> T fails { JobError } {
+    // The same payload would fail every time.
+    read_json<T>("the payload", job.payload) catch { error => fail JobError.fatal(error.text()) }
+}
+
+/// What the handler returned, as JSON.
+pub fn systole.internal.result<T: std.Json>(value: T) -> str { std.json.encode<T>(value) }
+
+pub fn systole.internal.from_error(error: Error) -> JobError {
+    let retry: Retry = match error {
+        .Stopped(reason) => .Stop(reason),
+        .Mismatch { .. } => .Never,
+        _ => .Backoff,
+    }
+    JobError { message: error.text(), retry }
+}
+
+pub fn systole.internal.from_other<E: std.Show>(error: E) -> JobError { JobError { message: "$error" } }
+
+pub fn systole.internal.no_handler(name: str) -> JobError {
+    JobError { message: "this worker has no handler for \"${printable(name)}\"" }
+}
+
+pub fn systole.internal.new_job<T: std.Json>(queue: str, name: str, payload: T) -> NewJob {
+    NewJob.new(queue.clone(), name.clone(), payload)
+}
+
+pub fn systole.internal.bare_job(queue: str, name: str) -> NewJob { NewJob { queue: queue.clone(), name: name.clone() } }
+
+// ── The deriver ────────────────────────────────────────────────────────────────────────────
+
+/// Runs in the compiler.
+@budget(max_steps: 4_000_000)
+pub fn derive_jobs(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { build_jobs(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv struct JobUses {
+    job: std.meta.Def
+    error: std.meta.Def
+    job_error: std.meta.Def
+    payload: std.meta.Def
+    result: std.meta.Def
+    from_error: std.meta.Def
+    from_other: std.meta.Def
+}
+
+priv fn build_jobs(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "only a service can derive systole.Jobs: write its handlers as functions of a `shareable service`" }
+    }
+    let uses = JobUses {
+        job: std.meta.declared_use(s, "systole.Job")?,
+        error: std.meta.declared_use(s, "systole.Error")?,
+        job_error: std.meta.declared_use(s, "systole.JobError")?,
+        payload: std.meta.declared_use(s, "systole.internal.payload")?,
+        result: std.meta.declared_use(s, "systole.internal.result")?,
+        from_error: std.meta.declared_use(s, "systole.internal.from_error")?,
+        from_other: std.meta.declared_use(s, "systole.internal.from_other")?,
+    }
+    let b = std.meta.builder(s)
+    let arms: Vec<std.meta.MatchArm> = []
+    let names: Vec<std.meta.Expr> = []
+    let items: Vec<std.meta.Item> = []
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let new_job = std.meta.declared_use(s, "systole.internal.new_job")?
+    let new_job_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "systole.NewJob")?)
+    let bare_job = std.meta.declared_use(s, "systole.internal.bare_job")?
+    for op in ops {
+        check_handler(s, uses, op.sig)?
+        let name = op.sig.name
+        names.push(quote { $name })
+        let body = handler_call(mut b, s, uses, op.sig)?
+        let pat = std.meta.str_pat(mut b, name)
+        arms.push(std.meta.arm(mut b, pat, body))
+        let params: Vec<std.meta.ParamSig> = [std.meta.ParamSig { name: "queue", ty: str_ty, convention: .Read, attrs: [], refined: .None }]
+        let queue = std.meta.param(mut b, 0)
+        let made = if op.sig.params.len() == 2 {
+            let ty = op.sig.params[1].ty
+            params.push(std.meta.ParamSig { name: "payload", ty, convention: .Read, attrs: [], refined: .None })
+            let payload = std.meta.param(mut b, 1)
+            quote { $new_job::<$(ty)>($queue, $name, $payload) }
+        } else {
+            quote { $bare_job($queue, $name) }
+        }
+        items.push(std.meta.Item.Fn {
+            name: "${info.name}.Job.$name", params, return_type: new_job_ty, needs: [], overflow: .Default, body: made,
+        })
+    }
+    let job = std.meta.local(mut b, "job")
+    let no_handler = std.meta.declared_use(s, "systole.internal.no_handler")?
+    let other = std.meta.wild_pat(mut b)
+    let missing = quote { fail $no_handler($job.info.name) }
+    arms.push(std.meta.arm(mut b, other, missing))
+    let scrut = quote { $job.info.name }
+    let body = std.meta.match_expr(mut b, scrut, arms)
+    let list: std.meta.Expr = quote { [..$names] }
+    let target_ty = std.meta.named_ty(mut b, s.target)
+    items.push(std.meta.Item.Layer {
+        name: "${info.name}.Handlers", params: [], needs: [target_ty],
+        ops: [
+            std.meta.ImplFn { name: "names", overflow: .Default, body: list },
+            std.meta.ImplFn { name: "handle", overflow: .Default, body },
+        ],
+        target: .Some(std.meta.declared_use(s, "systole.Handlers")?),
+    })
+    std.meta.items(b, items)
+}
+
+/// Says in the user's words what is wrong with a handler.
+priv fn check_handler(s: std.meta.Schema, uses: JobUses, sig: std.meta.FnSig) fails { std.meta.Refused } {
+    let shape = "the handler `${sig.name}` must look like `fn ${sig.name}(mut job: systole.Job, payload: P) -> R`"
+    let takes_job = sig.params.len() > 0 && std.meta.is_inout(sig.params[0].convention)
+        && (std.meta.ty_node(s, sig.params[0].ty) is std.meta.TyNode.Named { def, .. } && def.id == uses.job.id)
+    if !takes_job || sig.params.len() > 2 {
+        fail std.meta.Refused { field: sig.name.clone(), reason: "$shape, and the payload may be left out" }
+    }
+    if sig.params.len() == 2 && std.meta.is_inout(sig.params[1].convention) {
+        fail std.meta.Refused { field: sig.name.clone(), reason: "$shape: its payload can't be `mut`" }
+    }
+}
+
+/// Calls one handler, and turns whatever it fails with into a `JobError`.
+priv fn handler_call(mut b: std.meta.Builder, s: std.meta.Schema, uses: JobUses, sig: std.meta.FnSig) -> std.meta.Expr fails { std.meta.Refused } {
+    let job = std.meta.local(mut b, "job")
+    let args: Vec<std.meta.CallArg> = [std.meta.inout_arg(job)]
+    if sig.params.len() == 2 {
+        args.push(std.meta.CallArg { convention: sig.params[1].convention, value: std.meta.local(mut b, "input") })
+    }
+    let call = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: s.target, type_args: [], has_member: true, member: sig.name.clone(), args })
+    let ran = if sig.fails.is_empty() { call } else { with_job_error(mut b, s, uses, sig, call)? }
+    let (ret, result) = (sig.return_type, uses.result)
+    let answer = if std.meta.ty_node(s, ret) is .Unit { quote { $ran; "null" } } else { quote { let out: $(ret) = $ran; $result::<$(ret)>(out) } }
+    if sig.params.len() < 2 { return answer }
+    // Outside the `try`, because its error is a `JobError` already.
+    let (ty, payload) = (sig.params[1].ty, uses.payload)
+    let read = quote { $payload::<$(ty)>($job)? }
+    std.meta.let_expr(mut b, "input", ty, read, answer)
+}
+
+/// `try { call } catch { .. }`, with an arm for every error that the handler can fail with. Only the
+/// last arm can bind the whole error. The others name each variant and put it together again.
+priv fn with_job_error(mut b: std.meta.Builder, s: std.meta.Schema, uses: JobUses, sig: std.meta.FnSig, call: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let arms: Vec<std.meta.MatchArm> = []
+    for i in 0..sig.fails.len() {
+        let def = sig.fails[i]
+        if i + 1 == sig.fails.len() {
+            let pat = std.meta.push_pat(mut b, std.meta.PatNode.Bind { name: "failed" })
+            let failed = std.meta.local(mut b, "failed")
+            let body = as_job_error(mut b, uses, def, failed)
+            arms.push(std.meta.arm(mut b, pat, body))
+            break
+        }
+        match std.meta.def_info(s, def).shape {
+            std.meta.DefShape.Struct { fields, .. } => {
+                let (parts, again) = rebuilt(mut b, def, .None, fields)
+                let pat = std.meta.push_pat(mut b, std.meta.PatNode.Struct { ty: def, fields: parts })
+                let body = as_job_error(mut b, uses, def, again)
+                arms.push(std.meta.arm(mut b, pat, body))
+            },
+            std.meta.DefShape.Enum { variants, .. } => {
+                for v in variants {
+                    let (parts, again) = rebuilt(mut b, def, .Some(v.name.clone()), v.fields)
+                    let pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: def, variant: v.name.clone(), fields: parts })
+                    let body = as_job_error(mut b, uses, def, again)
+                    arms.push(std.meta.arm(mut b, pat, body))
+                }
+            },
+            _ => fail std.meta.Refused { field: sig.name.clone(), reason: "it fails with something that is neither a struct nor an enum" },
+        }
+    }
+    std.meta.push_expr(mut b, std.meta.ExprNode.Try { body: quote { $call? }, arms, pass_on: false })
+}
+
+priv fn as_job_error(mut b: std.meta.Builder, uses: JobUses, def: std.meta.Def, failed: std.meta.Expr) -> std.meta.Expr {
+    if def.id == uses.job_error.id { return quote { fail $failed } }
+    if def.id == uses.error.id {
+        let from_error = uses.from_error
+        return quote { fail $from_error($failed) }
+    }
+    let (from_other, ty) = (uses.from_other, std.meta.named_ty(mut b, def))
+    quote { fail $from_other::<$(ty)>($failed) }
+}
+
+priv fn rebuilt(mut b: std.meta.Builder, def: std.meta.Def, variant: Option<str>, fields: Vec<std.meta.Field>) -> (Vec<std.meta.PatField>, std.meta.Expr) {
+    let parts: Vec<std.meta.PatField> = []
+    let named: Vec<std.meta.FieldInit> = []
+    let args: Vec<std.meta.CallArg> = []
+    let positional = !fields.is_empty() && fields[0].name.byte(0) >= '0' && fields[0].name.byte(0) <= '9'
+    for i in 0..fields.len() {
+        let name = std.meta.numbered("part_", i)
+        let part = std.meta.local(mut b, name)
+        parts.push(std.meta.PatField { name: fields[i].name.clone(), pat: std.meta.push_pat(mut b, std.meta.PatNode.Bind { name }) })
+        if positional {
+            args.push(std.meta.CallArg { convention: .Move, value: part })
+        } else {
+            named.push(std.meta.FieldInit { name: fields[i].name.clone(), value: part })
+        }
+    }
+    let node = match (variant, positional) {
+        (.Some(v), true) => std.meta.ExprNode.Call { callee: def, type_args: [], has_member: true, member: v.clone(), args },
+        (.None, true) => std.meta.ExprNode.Call { callee: def, type_args: [], has_member: false, member: "", args },
+        (.Some(v), false) => std.meta.ExprNode.EnumInit { ty: def, type_args: [], variant: v.clone(), fields: named },
+        (.None, false) => std.meta.ExprNode.StructInit { ty: def, type_args: [], fields: named },
+    }
+    (parts, std.meta.push_expr(mut b, node))
+}

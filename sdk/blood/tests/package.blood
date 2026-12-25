@@ -1,0 +1,12 @@
+/// Tests of the client against a real server.
+///
+/// `SYSTOLE_BIN` is the server, `systole` in the root of the repository if it isn't set.
+/// `SYSTOLE_OLD_BINS` lists released servers, with commas between, for the tests with older ones.
+Package {
+    name: "systole_tests"
+    version: "0.4.0"
+    deps: [
+        Dep { name: "systole", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

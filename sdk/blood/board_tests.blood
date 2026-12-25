@@ -1,0 +1,165 @@
+namespace systole
+
+const SECOND: u64 = 1_000_000_000
+
+/// A board with one job whose lease of 3 s was asked for at second 100.
+priv fn one_job(keeps: bool) -> Board {
+    let b = Board { concurrency: 2, grace: SECOND }
+    let serial = take_job(mut b, "7", "l", 3 * SECOND, keeps, 100 * SECOND)
+    assert serial == 1 && handler_starts(mut b, serial, 0)
+    b
+}
+
+test "a heartbeat is due after a third of the lease, and never twice at once" {
+    let b = one_job(false)
+    let early = tick(mut b, 100 * SECOND)
+    assert early.beats.is_empty() && early.at is .Some(at) && at == 101 * SECOND
+    let due = tick(mut b, 101 * SECOND)
+    assert due.beats.len() == 1 && due.beats[0].id == "7" && due.beats[0].timeout_ms == 1_000
+    assert tick(mut b, 102 * SECOND).beats.is_empty()
+    // It got no answer, so the next one comes sooner.
+    beat_over(mut b, 1, 102 * SECOND, false)
+    assert tick(mut b, 102 * SECOND).at is .Some(at) && at == 102 * SECOND + SECOND * 3 / 10
+}
+
+test "the lease counts from when it was asked for, and its end does not wait for a heartbeat" {
+    let b = one_job(false)
+    let _ = tick(mut b, 101 * SECOND) // The heartbeat goes out and stays unanswered.
+    assert tick(mut b, 103 * SECOND - 1).cuts.is_empty() && b.entries[0].stop.is_none()
+    let _ = tick(mut b, 103 * SECOND)
+    assert b.entries[0].stop is .Some(.LeaseLost) && b.entries[0].gone is .Some(.LeaseLost)
+    // Then its scope is cancelled after the grace, once, and later it counts as stuck, once.
+    assert tick(mut b, 104 * SECOND - 1).cuts.is_empty()
+    assert tick(mut b, 104 * SECOND).cuts == [Cut { lane: 0, serial: 1 }]
+    assert tick(mut b, 105 * SECOND).cuts.is_empty()
+    assert tick(mut b, 106 * SECOND).stuck.len() == 1 && tick(mut b, 107 * SECOND).stuck.is_empty()
+}
+
+test "an answered heartbeat renews the lease from when it was sent" {
+    let b = one_job(false)
+    beat_confirmed(mut b, 1, 101 * SECOND, 102 * SECOND, false)
+    let _ = tick(mut b, 104 * SECOND - 1)
+    assert b.entries[0].gone.is_none()
+    let _ = tick(mut b, 104 * SECOND)
+    assert b.entries[0].gone is .Some(.LeaseLost)
+}
+
+test "a job that must not run twice is given up only when the server says so" {
+    let b = one_job(true)
+    let _ = tick(mut b, 200 * SECOND)
+    assert b.entries[0].gone.is_none()
+    beat_refused(mut b, 1, .LeaseLost, 200 * SECOND)
+    assert b.entries[0].gone is .Some(.LeaseLost)
+}
+
+test "a refused heartbeat means nothing while the last request is out" {
+    let b = one_job(false)
+    handler_ends(mut b, 1)
+    beat_refused(mut b, 1, .LeaseLost, 101 * SECOND)
+    assert b.entries[0].gone.is_none() && b.entries[0].refused is .Some(.LeaseLost)
+}
+
+test "a shutdown tells the handler, but the job stays ours" {
+    let b = one_job(false)
+    interrupt_all(mut b, 101 * SECOND)
+    assert b.entries[0].stop is .Some(.Shutdown) && b.entries[0].gone.is_none() && !b.entries[0].told
+    let cut = tick(mut b, 102 * SECOND)
+    assert cut.cuts.len() == 1 && cut.beats.len() == 1 && b.entries[0].told
+    // What waits for the server is given up, what still runs is not.
+    give_up(mut b, 110 * SECOND)
+    assert b.entries[0].gone.is_none()
+    handler_ends(mut b, 1)
+    give_up(mut b, 110 * SECOND)
+    assert b.entries[0].gone is .Some(.LeaseLost)
+}
+
+test "claims never ask for more than the free places" {
+    let b = Board { concurrency: 3, grace: 0 }
+    let c = new_claims(15_000, 30_000)
+    assert next_move(mut c, mut b, 0) == Move.Claim { limit: 3, wait: false }
+    let _ = take_job(mut b, "1", "l", SECOND, false, 0)
+    claim_answered(mut c, mut b, 0, false, 1, 3, 0)
+    // It didn't fill up, so there is nothing more. It looks again at the next poll.
+    assert next_move(mut c, mut b, 1) == Move.Rest { until: .Some(15 * SECOND) }
+    b.may_have_work = true
+    assert next_move(mut c, mut b, 2) == Move.Claim { limit: 2, wait: false }
+    let _ = take_job(mut b, "2", "l", SECOND, false, 0)
+    let _ = take_job(mut b, "3", "l", SECOND, false, 0)
+    b.may_have_work = true
+    assert next_move(mut c, mut b, 3) == Move.Rest { until: .None }
+}
+
+test "jobs that come with a completion have their places before the finished ones leave" {
+    let b = one_job(false)
+    let _ = take_job(mut b, "8", "l", SECOND, false, 0)
+    assert begin_refill(mut b, 1, false) && b.refilling && !begin_refill(mut b, 1, false)
+    let _ = take_job(mut b, "9", "l", SECOND, false, 0)
+    end_refill(mut b, true)
+    forget_job(mut b, 1)
+    assert free_slots(b) == 0 && b.may_have_work && !b.refilling
+}
+
+test "no completion claims while stopping, unsure, or without a hint of work" {
+    let b = one_job(false)
+    assert !begin_refill(mut b, 1, true)
+    b.may_have_work = false
+    assert !begin_refill(mut b, 1, false)
+    b.may_have_work = true
+    b.stopping = true
+    assert !begin_refill(mut b, 1, false) && !b.refilling
+    assert next_move(mut new_claims_for_test(), mut b, 0) == Move.Stop
+}
+
+priv fn new_claims_for_test() -> Claims { new_claims(15_000, 30_000) }
+
+test "only an idle worker waits at the server, and a server without that is asked once" {
+    let b = Board { concurrency: 1, grace: 0, may_have_work: false }
+    let c = new_claims(15_000, 30_000)
+    assert next_move(mut c, mut b, 0) == Move.Claim { limit: 1, wait: true }
+    assert !claim_failed(mut c, mut b, 0, true, refusal(404, .NotFound), 0)
+    assert next_move(mut c, mut b, 1) == Move.Rest { until: .Some(15 * SECOND) }
+    // One that polls more often than the server answers would lose by waiting.
+    let eager = new_claims(1_000, 30_000)
+    assert next_move(mut eager, mut b, 0) == Move.Claim { limit: 1, wait: false }
+}
+
+test "waits that keep failing are left alone for a minute" {
+    let b = Board { concurrency: 1, grace: 0, may_have_work: false }
+    let c = new_claims(15_000, 30_000)
+    let cut: Error = .NoAnswer { sent: true, reason: "x", call: "y" }
+    assert claim_failed(mut c, mut b, 0, true, cut, 0) && b.may_have_work
+    claim_answered(mut c, mut b, 0, false, 0, 1, 0)
+    assert !claim_failed(mut c, mut b, 0, true, cut, 0)
+    claim_answered(mut c, mut b, SECOND, false, 0, 1, 0)
+    b.may_have_work = false
+    assert next_move(mut c, mut b, SECOND) == Move.Rest { until: .Some(15 * SECOND) } || c.wait_again_at == 56 * SECOND
+    assert claim_failed(mut c, mut b, 0, false, refusal(503, .Overloaded), 0)
+    assert !claim_failed(mut c, mut b, 0, false, refusal(503, .Overloaded), 0)
+}
+
+priv fn refusal(status: u16, code: Code) -> Error { .Refused { code: code.clone(), status, message: "no", call: "x" } }
+
+test "one job that can't be read leaves the others alone" {
+    let good = "{\"id\":\"1\",\"lease\":\"a\",\"queue\":\"q\",\"name\":\"n\",\"payload\":{\"x\":1},\"attempt\":1,\"max_attempts\":5,\"lease_until\":9,\"steps\":[],\"signals\":[]}"
+    let jobs = read_jobs("[$good,{\"id\":\"2\",\"lease\":\"b\",\"attempt\":\"?\"},{\"no\":1},$good]")?
+    assert jobs.len() == 4
+    assert jobs[0] is .Whole(claimed) && claimed.payload == "{\"x\":1}"
+    assert jobs[1] is .Broken { stub, .. } && stub.lease == "b"
+    assert jobs[2] is .Lost { .. } && jobs[3] is .Whole(_)
+    assert (try read_jobs("5")).is_err() && (try read_jobs("[{}")).is_err()
+}
+
+priv fn item(result: str, alone: bool) -> Item { Item { lane: 0, serial: 1, id: "1", lease: "l", result: result.clone(), alone } }
+
+test "a result that may be the culprit goes by itself" {
+    let waiting: Vec<Item> = [item("1", false), item("2", false), item("3", true), item("4", false)]
+    let first = take_batch(mut waiting)
+    assert first.len() == 2 && waiting.len() == 2
+    let second = take_batch(mut waiting)
+    assert second.len() == 1 && second[0].result == "3" && waiting.len() == 1
+}
+
+test "the events of queues whose names can't be listed are followed unfiltered" {
+    assert events_path(["a b", "c"]) == "/v1/events?queues=a%20b,c"
+    assert events_path(["a,b"]) == "/v1/events"
+}

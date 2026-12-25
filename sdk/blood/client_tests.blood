@@ -1,0 +1,180 @@
+namespace systole
+
+/// A server made of answers. It takes them in order and remembers what it was asked.
+priv struct Script {
+    answers: Vec<Result<Reply, Error>>
+    asked: Vec<str>
+}
+
+priv layer Client.Scripted(script: std.sync.Mutex<Script>): Client {
+    fn send(req: Request) -> Reply fails { Error } {
+        let answer = script.with { mut s =>
+            s.asked.push("${call_name(req)} ${req.body ?? ""}")
+            s.answers.remove(0) ?? Result<Reply, Error>.Err(Error.Invalid { reason: "nothing left to answer" })
+        }
+        match move answer {
+            .Ok(reply) => reply,
+            .Err(error) => fail error,
+        }
+    }
+    fn retries() -> u64 { 3 }
+    fn open_events(_path: str) -> EventStream fails { Error } { fail Error.Invalid { reason: "no events here" } }
+    fn next_event(mut _stream: EventStream) -> Option<http.SseEvent> fails { Error } { .None }
+    fn close_events(move stream: EventStream) { let EventStream { body, .. } = move stream; provide { http.Client.Stub(http.ClientStubConfig.empty()) } { http.BodyHandle.close_quiet(move body) } }
+    fn now() -> u64 { 0 }
+    fn pause(_ms: u64) -> bool { true }
+    fn random() -> u64 { 0 }
+}
+
+/// For what needs a client but no server.
+layer Client.Nowhere: Client {
+    fn send(req: Request) -> Reply fails { Error } { fail Error.NoAnswer { sent: false, reason: "nowhere", call: call_name(req) } }
+    fn retries() -> u64 { 0 }
+    fn open_events(_path: str) -> EventStream fails { Error } { fail Error.Invalid { reason: "no events here" } }
+    fn next_event(mut _stream: EventStream) -> Option<http.SseEvent> fails { Error } { .None }
+    fn close_events(move stream: EventStream) { let EventStream { body, .. } = move stream; provide { http.Client.Stub(http.ClientStubConfig.empty()) } { http.BodyHandle.close_quiet(move body) } }
+    fn now() -> u64 { 0 }
+    fn pause(_ms: u64) -> bool { true }
+    fn random() -> u64 { 0 }
+}
+
+priv fn says(status: u16, body: str) -> Result<Reply, Error> { .Ok(Reply { status, body: std.bytes.of_str(body) }) }
+priv fn refuses(status: u16, code: str) -> Result<Reply, Error> { says(status, "{\"error\":{\"code\":\"$code\",\"message\":\"no\"}}") }
+priv fn silent(sent: bool) -> Result<Reply, Error> { .Err(Error.NoAnswer { sent, reason: "x", call: "y" }) }
+
+priv fn scripted(script: std.sync.Mutex<Script>, job: NewJob) -> Result<Enqueued, Error> {
+    provide { Client.Scripted(script) } { try Client.enqueue(job) }
+}
+
+priv fn scripted_many(script: std.sync.Mutex<Script>, jobs: Vec<NewJob>) -> Result<Vec<Enqueued>, Error> {
+    provide { Client.Scripted(script) } { try Client.enqueue_many(jobs) }
+}
+
+/// Runs `enqueue` against `answers`. Gives its outcome and how many requests it made.
+priv fn enqueue_with(move answers: Vec<Result<Reply, Error>>, job: NewJob) -> (Result<Enqueued, Error>, u64) {
+    let script = std.sync.Mutex.new(Script { answers, asked: [] })
+    let got = scripted(script, job)
+    let Script { asked, .. } = std.sync.Mutex.into_inner(move script)
+    (got, asked.len())
+}
+
+const ADDED: str = "{\"id\":\"7\",\"duplicate\":false,\"surprise\":[1]}"
+
+test "an enqueue is repeated only when it can't have happened, or can't happen twice" {
+    let plain = NewJob { queue: "q" }
+    let keyed = NewJob { queue: "q", unique_key: .Some("k") }
+    let lost = enqueue_with([silent(true), says(200, ADDED)], plain)
+    assert lost.1 == 1 && lost.0 is .Err(e) && e.outcome_unknown()
+    let refused = enqueue_with([silent(false), says(200, ADDED)], plain)
+    assert refused.1 == 2 && refused.0 is .Ok(added) && added.id == "7" && !added.replaced
+    let busy = enqueue_with([refuses(503, "overloaded"), says(200, ADDED)], plain)
+    assert busy.1 == 2 && busy.0.is_ok()
+    let again = enqueue_with([silent(true), refuses(503, "commit_unknown"), says(502, "<html>"), says(200, ADDED)], keyed)
+    assert again.1 == 4 && again.0.is_ok()
+    let gives_up = enqueue_with([silent(true), silent(true), silent(true), silent(true), says(200, ADDED)], keyed)
+    assert gives_up.1 == 4 && gives_up.0.is_err()
+}
+
+test "a certain refusal after a lost answer still counts as unknown" {
+    let keyed = NewJob { queue: "q", unique_key: .Some("k") }
+    let (got, n) = enqueue_with([silent(true), refuses(409, "conflict")], keyed)
+    assert n == 2 && got is .Err(e) && e.outcome_unknown() && e.text().contains("conflict")
+    let (plain, _) = enqueue_with([refuses(409, "conflict")], keyed)
+    assert plain is .Err(e) && !e.outcome_unknown() && e.code() == Option.Some(Code.Conflict)
+}
+
+test "answers that make no sense are errors and not traps" {
+    let job = NewJob { queue: "q" }
+    for body in ["", "null", "[]", "{", "{\"id\":7}", "{\"id\":\"7\"}", "nope"] {
+        let (got, n) = enqueue_with([says(200, body)], job)
+        assert n == 1 && got is .Err(e) && e is .BadAnswer { .. } && e.outcome_unknown()
+    }
+    let (page, _) = enqueue_with([says(404, "<html>")], job)
+    assert page is .Err(e) && e is .BadAnswer { status: 404, .. } && !e.outcome_unknown()
+    let (short, _) = enqueue_many_with([says(200, "{\"jobs\":[]}")], [job.clone()])
+    assert short is .Err(e) && e.outcome_unknown()
+}
+
+priv fn enqueue_many_with(move answers: Vec<Result<Reply, Error>>, jobs: Vec<NewJob>) -> (Result<Vec<Enqueued>, Error>, Vec<str>) {
+    let script = std.sync.Mutex.new(Script { answers, asked: [] })
+    let got = scripted_many(script, jobs)
+    let Script { asked, .. } = std.sync.Mutex.into_inner(move script)
+    (got, asked)
+}
+
+test "wrong input never reaches the network" {
+    let long = std.text.join([ "x" for _ in 0..201 ], "")
+    for queue in ["", ".", "..", "a\nb", "\u{7f}", "\u{85}", long] {
+        let (got, n) = enqueue_with([], NewJob { queue: queue.clone() })
+        assert n == 0 && got is .Err(e) && e is .Invalid { .. }
+    }
+    let (got, n) = enqueue_with([], NewJob { queue: "q", payload: "{oops" })
+    assert n == 0 && got is .Err(e) && e is .Invalid { .. }
+    let (many, asked) = enqueue_many_with([], [ NewJob { queue: "q" } for _ in 0..1_001 ])
+    assert asked.is_empty() && many is .Err(e) && e is .Invalid { .. }
+    let (none, unasked) = enqueue_many_with([], [])
+    assert unasked.is_empty() && none is .Ok(xs) && xs.is_empty()
+}
+
+test "only what was set is sent" {
+    assert std.json.encode(NewJob { queue: "q" }) == "{\"queue\":\"q\"}"
+    assert std.json.encode(NewJob.new("q", "n", Null {})) == "{\"queue\":\"q\",\"name\":\"n\",\"payload\":null}"
+    let job = NewJob.new("q", "n", "hi").with_unique_key("k").with_delay(std.time.millis(5)).with_group("g")
+    assert std.json.encode(job) == "{\"queue\":\"q\",\"name\":\"n\",\"payload\":\"hi\",\"delay_ms\":5,\"unique_key\":\"k\",\"group\":\"g\"}"
+    let rare = NewJob { queue: "q", backoff: .Some(Backoff.fixed(std.time.seconds(1))), on_duplicate: .Some(.Replace), on_lost: .Some(.Hold), after: .Some(After { jobs: ["1"], when: .Finished }) }
+    assert std.json.encode(rare) == "{\"queue\":\"q\",\"backoff\":{\"kind\":\"fixed\",\"base_ms\":1000},\"on_duplicate\":\"replace\",\"on_lost\":\"hold\",\"after\":{\"jobs\":[\"1\"],\"when\":\"finished\"}}"
+    assert settings_json(QueueSettings {}) == "{}"
+    let settings = QueueSettings { paused: .Some(true), rate_limit: .Clear, push: .Set(NewPush { url: "u", secret: "s" }), keep_done_ms: .Set(5) }
+    assert settings_json(settings) == "{\"paused\":true,\"rate_limit\":null,\"push\":{\"url\":\"u\",\"secret\":\"s\"},\"keep_done_ms\":5}"
+    let schedule = NewSchedule { every_ms: .Some(1000), job: NewJob { queue: "q" } }
+    assert std.json.encode(schedule) == "{\"every_ms\":1000,\"job\":{\"queue\":\"q\"}}"
+}
+
+test "names are encoded for a URL" {
+    assert segment("queue", "a b/é,?#%")? == "a%20b%2F%C3%A9%2C%3F%23%25"
+    assert filter_path(JobFilter {}) == "/v1/jobs"
+    let filter = JobFilter { queue: "a&b", group: "c d", state: .Some(.Ready), before: "7", limit: .Some(3) }
+    assert filter_path(filter) == "/v1/jobs?queue=a%26b&group=c%20d&state=ready&before=7&limit=3"
+    assert (try check_key("step key", "$$x")).is_err() && (try check_key("step key", "x$$")).is_ok()
+}
+
+test "a server address is checked before use" {
+    for url in ["", "jobs.example.com", "ftp://a", "http://", "http://a?b", "http://a#b", "http://u:p@a", "http://a b", "https://a"] {
+        assert (try base_url(Config { url: url.clone() })).is_err()
+    }
+    assert base_url(Config { url: "http://a:1/jobs/" })? == "http://a:1/jobs"
+    assert base_url(Config { url: "https://a", allow_unaudited_tls: true })? == "https://a"
+    for token in ["a\nb", "a b", "é", "\u{7f}"] {
+        assert (try checked_token(Config { token: .Some(token.clone()) })).is_err()
+    }
+}
+
+test "network failures say whether the server may have seen the call" {
+    let of = http_failure(http.ClientError.Request { method: .Get, url: "http://secret", kind: .Connect { detail: "no" } }, "GET /x")
+    assert !of.outcome_unknown() && !of.text().contains("secret")
+    let cut = http_failure(http.ClientError.Request { method: .Get, url: "", kind: .Timeout { phase: .Header } }, "GET /x")
+    assert cut.outcome_unknown()
+    let closed = http_failure(http.ClientError.Request { method: .Post, url: "", kind: .Transport { detail: "closed" } }, "POST /x")
+    assert closed.outcome_unknown() && !worth_repeating(closed, false)
+}
+
+test "answers of older and newer servers read the same" {
+    let text = "{\"id\":\"1\",\"queue\":\"q\",\"name\":\"\",\"state\":\"paused\",\"priority\":-3,\"run_at\":5,\"attempt\":0,\"max_attempts\":5,\"worker\":null,\"lease_until\":null,\"backoff\":{\"kind\":\"exponential\",\"base_ms\":1000,\"max_ms\":3600000},\"unique_key\":null,\"schedule\":null,\"created_at\":5,\"started_at\":null,\"finished_at\":null,\"progress\":0,\"error\":null,\"surprise\":{\"a\":[1]}}"
+    let old = std.json.decode<JobRecord>(text)?
+    assert old.state is .Unknown && old.priority == -3 && old.on_lost is .None && !old.redacted && old.backoff.max_ms == Option.Some(3_600_000)
+    let new = std.json.decode<JobRecord>(text.replace("\"surprise\"", "\"on_lost\":\"ask\",\"redacted\":true,\"group\":\"g\",\"x\""))?
+    assert new.on_lost is .Some(.Unknown) && new.redacted && new.group == Option.Some("g")
+    let queue = std.json.decode<Queue>("{\"name\":\"q\",\"paused\":false,\"max_active\":0,\"rate_limit\":{\"limit\":1,\"per_ms\":9},\"push\":null,\"counts\":{\"ready\":0,\"active\":0,\"waiting\":0,\"completed\":0,\"failed\":0,\"cancelled\":0}}")?
+    assert queue.max_active_per_group == 0 && queue.counts.held == 0 && queue.keep_done_ms is .None
+}
+
+test "waits round up and backoff stays in its bounds" {
+    assert whole_ms(std.time.nanos(1)) == 1 && whole_ms(std.time.millis(5)) == 5 && whole_ms(std.time.millis(-5)) == 0
+    for (failures, full) in [(0u64, 200u64), (1, 400), (4, 3_200), (5, 5_000), (900, 5_000)] {
+        for random in [0u64, 7, std.u64.MAX] {
+            let wait = backoff(failures, 200, 5_000, random)
+            assert wait >= full / 2 && wait <= full
+        }
+    }
+    assert clip("ééé", 2) == "éé"
+}

@@ -184,7 +184,7 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
     this.#transport = new Transport({
       url: options.url ?? environment("SYSTOLE_URL") ?? "http://127.0.0.1:7717",
       token: options.token ?? environment("SYSTOLE_TOKEN"),
-      fetch: options.fetch ?? ((url, init) => globalThis.fetch(url, init)),
+      fetch: options.fetch,
       timeoutMs: options.timeoutMs ?? 10_000,
       retries: options.retries ?? 3,
     });

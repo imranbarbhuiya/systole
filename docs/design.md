@@ -179,6 +179,8 @@ The writer also wakes for the nearest of: next due job, next expiring lease, nex
 
 ## HTTP API
 
+For plain HTTP JSON calls the TypeScript client uses Node’s built-in HTTP client when available. It requests uncompressed responses, refuses redirects and applies the same deadline through the last byte. HTTPS, events, other runtimes and calls with a custom `fetch` use `fetch`.
+
 JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. Codes: `invalid` 400, `unauthorized` 401, `forbidden` 403, `not_found` 404, `conflict` 409, `lease_lost` 409, `too_large` 413, `overloaded` 503, `commit_unknown` 503. Ids are strings. Unknown query parameters are invalid, including on writes. JSON strings must contain paired UTF-16 surrogate escapes or none, including in nested payloads and object keys.
 
 The server allows up to 2,048 connections and reserves one eighth for ordinary requests. At startup it tries to raise the open file limit to leave 64 descriptors free and logs smaller caps if the OS requires them. The first request header must arrive within four seconds. After each reply, a connection can stay idle for 65 seconds. Under pressure the server closes the longest-idle connections first. A request has two minutes from accept or the previous reply, with at most 15 seconds between reads after the first byte. A full stream or worker lane returns JSON `503 overloaded`. A refused stream connection closes with the response. Closing the longest-idle connection can cut off a pipelined request, so don't pipeline. Slow uploads keep their memory until they finish or time out, so a proxy in front should limit how many a client can open. For rejected uploads, the server drains incoming bytes for up to two seconds so clients can read the error.

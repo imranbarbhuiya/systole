@@ -10,13 +10,12 @@ const MAX_HEAD_CACHE = 32;
 /** Cap HTTP response headers (status line + header block). */
 const MAX_HEAD_BYTES = 64 * 1024;
 /**
- * Cap HTTP response bodies slightly above the server's largest valid claim answer:
- * `MAX_CLAIM_BYTES` / `MAX_PART_BYTES` (16 MiB) + `MAX_TEXT_BYTES` (1 MiB payload)
- * + `MAX_PARTS` / `MAX_AFTER` JSON framing overhead.
+ * Cap ordinary HTTP response bodies well below V8's string limit while allowing large
+ * job reads (payload + steps + failed attempt errors) and unbounded queue/schedule lists.
  */
-const MAX_CLAIM_RESPONSE_BYTES = 20 * 1024 * 1024;
-/** Cap an unfinished SSE chunk or stream error body (server SSE `FRAME_BYTES` is 8 KiB). */
-const MAX_STREAM_CHUNK_BYTES = 64 * 1024;
+const MAX_BODY_BYTES = 256 * 1024 * 1024;
+/** Cap buffered non-200 error bodies on event streams so oversized error pages still report status. */
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
 let crlf2: Buffer | undefined;
 function getCrlf2(): Buffer {
@@ -46,9 +45,13 @@ interface ActiveReq {
   aborted: boolean;
 }
 
+interface GrowBuf {
+  buf: Buffer;
+  len: number;
+}
+
 interface ChunkDecoder {
-  parts: Buffer[];
-  decodedBytes: number;
+  out: GrowBuf;
   /** -1 = size line, >0 = remaining payload bytes, -2 = CRLF after payload, -3 = trailer end after 0\r\n */
   rem: number;
   tail: Buffer | null;
@@ -58,8 +61,7 @@ interface Conn {
   socket: Net.Socket;
   active: ActiveReq | undefined;
   idleAt: number;
-  chunks: Buffer[] | null;
-  chunksBytes: number;
+  body: GrowBuf | null;
   chunkDec: ChunkDecoder | null;
   headEnd: number;
   status: number;
@@ -79,6 +81,7 @@ export class NetPool {
   readonly #port: number;
   readonly #prefix: string;
   readonly #idleMs: number;
+  readonly #maxBodyBytes: number;
   readonly #postHead: string;
   readonly #noBodyHead: string;
   readonly #emptyPostHead: string;
@@ -91,12 +94,22 @@ export class NetPool {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #timerAt = Infinity;
 
-  constructor(net: typeof Net, host: string, port: number, hostHeader: string, prefix: string, token: string | undefined, idleMs = IDLE_MS) {
+  constructor(
+    net: typeof Net,
+    host: string,
+    port: number,
+    hostHeader: string,
+    prefix: string,
+    token: string | undefined,
+    idleMs = IDLE_MS,
+    maxBodyBytes = MAX_BODY_BYTES,
+  ) {
     this.#net = net;
     this.#host = host;
     this.#port = port;
     this.#prefix = prefix;
     this.#idleMs = idleMs;
+    this.#maxBodyBytes = maxBodyBytes;
     const auth = token === undefined ? "" : `Authorization: Bearer ${token}\r\n`;
     const common = ` HTTP/1.1\r\nHost: ${hostHeader}\r\n${auth}Accept: application/json\r\nAccept-Encoding: identity\r\nUser-Agent: systole\r\n`;
     this.#postHead = `${common}Content-Type: application/json\r\nContent-Length: `;
@@ -186,7 +199,7 @@ export class NetPool {
       let streamError: unknown;
       const queue: Buffer[] = [];
       let waiter: { resolve: (r: IteratorResult<Uint8Array>) => void; reject: (e: unknown) => void } | undefined;
-      // Incremental chunked parser state for 200 SSE streams (never buffers > MAX_STREAM_CHUNK_BYTES).
+      // Incremental chunked parser state for 200 SSE streams (passes decoded bytes straight through).
       let streamRem = -1;
       let streamTail: Buffer | null = null;
 
@@ -245,28 +258,23 @@ export class NetPool {
             const crlf = buf.indexOf("\r\n", pos);
             if (crlf === -1) {
               const left = buf.subarray(pos);
-              if (left.length > MAX_STREAM_CHUNK_BYTES) {
+              if (left.length > MAX_HEAD_BYTES) {
                 socket.destroy();
-                finishStream(new Error("stream chunk exceeds 64 KiB"));
+                finishStream(new Error("stream chunk header exceeds 64 KiB"));
                 return;
               }
               streamTail = left.length > 0 ? left : null;
               return;
             }
-            if (crlf - pos > MAX_STREAM_CHUNK_BYTES) {
+            if (crlf - pos > MAX_HEAD_BYTES) {
               socket.destroy();
-              finishStream(new Error("stream chunk exceeds 64 KiB"));
+              finishStream(new Error("stream chunk header exceeds 64 KiB"));
               return;
             }
             const size = parseChunkSize(buf, pos, crlf);
             if (size < 0) {
               socket.destroy();
               finishStream(new Error("malformed chunked stream"));
-              return;
-            }
-            if (size > MAX_STREAM_CHUNK_BYTES) {
-              socket.destroy();
-              finishStream(new Error("stream chunk exceeds 64 KiB"));
               return;
             }
             pos = crlf + 2;
@@ -311,9 +319,9 @@ export class NetPool {
             const end = buf.indexOf(getCrlf2(), pos);
             if (end === -1) {
               const left = buf.subarray(pos);
-              if (left.length > MAX_STREAM_CHUNK_BYTES) {
+              if (left.length > MAX_HEAD_BYTES) {
                 socket.destroy();
-                finishStream(new Error("stream chunk exceeds 64 KiB"));
+                finishStream(new Error("stream trailer exceeds 64 KiB"));
                 return;
               }
               streamTail = left;
@@ -349,8 +357,7 @@ export class NetPool {
 
       let errorStatus = 0;
       let errorContentLength = -1;
-      let errorChunks: Buffer[] | undefined;
-      let errorBytes = 0;
+      let errorBuf: GrowBuf | null = null;
       let errorChunkDec: ChunkDecoder | null = null;
 
       const resolveError = (text: string) => {
@@ -363,39 +370,36 @@ export class NetPool {
 
       const feedError = (data: Buffer) => {
         if (errorChunkDec) {
-          const state = feedChunked(errorChunkDec, data, MAX_STREAM_CHUNK_BYTES);
+          const state = feedChunked(errorChunkDec, data, MAX_ERROR_BODY_BYTES);
           if (state === "invalid") {
-            failBeforeOpen(new Error("malformed chunked response"));
+            resolveError("");
             return;
           }
           if (state === "too_large") {
-            failBeforeOpen(new Error("response body exceeds limit"));
+            // Stop buffering oversized error bodies and still report the HTTP status.
+            resolveError("");
             return;
           }
           if (state === "done" || state === "done_extra") {
-            const out = errorChunkDec.parts.length === 1 ? errorChunkDec.parts[0]! : Buffer.concat(errorChunkDec.parts, errorChunkDec.decodedBytes);
-            resolveError(out.toString("utf8"));
+            resolveError(errorChunkDec.out.buf.toString("utf8", 0, errorChunkDec.out.len));
           }
           return;
         }
         if (data.length > 0) {
-          errorChunks!.push(data);
-          errorBytes += data.length;
-        }
-        if (errorContentLength >= 0) {
-          if (errorBytes >= errorContentLength) {
-            const raw = errorChunks!.length === 1 ? errorChunks![0]! : Buffer.concat(errorChunks!, errorBytes);
-            resolveError(raw.toString("utf8", 0, errorContentLength));
+          const need = errorBuf!.len + data.length;
+          if (need > MAX_ERROR_BODY_BYTES) {
+            resolveError("");
+            return;
           }
-          return;
+          growAppend(errorBuf!, data, 0, data.length, MAX_ERROR_BODY_BYTES);
         }
-        if (errorBytes > MAX_STREAM_CHUNK_BYTES) {
-          failBeforeOpen(new Error("response body exceeds limit"));
+        if (errorContentLength >= 0 && errorBuf!.len >= errorContentLength) {
+          resolveError(errorBuf!.buf.toString("utf8", 0, errorContentLength));
         }
       };
 
       socket.on("data", (chunk: Buffer) => {
-        if (errorChunks || errorChunkDec) {
+        if (errorBuf || errorChunkDec) {
           feedError(chunk);
           return;
         }
@@ -436,15 +440,15 @@ export class NetPool {
           if (status < 200 || status > 299) {
             errorStatus = status;
             errorContentLength = contentLength;
-            if (!isChunked && contentLength > MAX_STREAM_CHUNK_BYTES) {
-              failBeforeOpen(new Error("response body exceeds limit"));
+            if (!isChunked && contentLength > MAX_ERROR_BODY_BYTES) {
+              // Still report the HTTP status instead of turning an oversized error page into a network error.
+              resolveError("");
               return;
             }
             if (isChunked) {
               errorChunkDec = newChunkDecoder();
             } else {
-              errorChunks = [];
-              errorBytes = 0;
+              errorBuf = newGrowBuf();
             }
             feedError(rest);
             return;
@@ -463,9 +467,8 @@ export class NetPool {
 
       socket.on("end", () => {
         if (!settled) {
-          if (errorChunks && errorContentLength === -1) {
-            const raw = errorChunks.length === 1 ? errorChunks[0]! : Buffer.concat(errorChunks, errorBytes);
-            resolveError(raw.toString("utf8"));
+          if (errorBuf && errorContentLength === -1) {
+            resolveError(errorBuf.buf.toString("utf8", 0, errorBuf.len));
             return;
           }
           failBeforeOpen(new Error("unexpected end of response"));
@@ -496,8 +499,7 @@ export class NetPool {
       socket,
       active: undefined,
       idleAt: 0,
-      chunks: null,
-      chunksBytes: 0,
+      body: null,
       chunkDec: null,
       headEnd: -1,
       status: 0,
@@ -514,8 +516,7 @@ export class NetPool {
   }
 
   #reset(conn: Conn): void {
-    conn.chunks = null;
-    conn.chunksBytes = 0;
+    conn.body = null;
     conn.chunkDec = null;
     conn.headEnd = -1;
     conn.status = 0;
@@ -584,8 +585,8 @@ export class NetPool {
     }
     // EOF-delimited response (Connection: close without Content-Length or Transfer-Encoding).
     if (conn.headEnd !== -1 && !conn.chunked && conn.contentLength === -1) {
-      const buf = conn.chunks ? (conn.chunks.length === 1 ? conn.chunks[0]! : Buffer.concat(conn.chunks, conn.chunksBytes)) : Buffer.alloc(0);
-      this.#finish(conn, conn.status, buf.toString("utf8"), true);
+      const text = conn.body ? conn.body.buf.toString("utf8", 0, conn.body.len) : "";
+      this.#finish(conn, conn.status, text, true);
       return;
     }
     this.#fail(conn, new Error("socket hang up"));
@@ -601,18 +602,17 @@ export class NetPool {
 
   #feedChunkedBody(conn: Conn, data: Buffer): void {
     const dec = (conn.chunkDec ??= newChunkDecoder());
-    const state = feedChunked(dec, data, MAX_CLAIM_RESPONSE_BYTES);
+    const state = feedChunked(dec, data, this.#maxBodyBytes);
     if (state === "invalid") {
       this.#fail(conn, new Error("malformed chunked response"));
       return;
     }
     if (state === "too_large") {
-      this.#fail(conn, new Error(`response body exceeds ${MAX_CLAIM_RESPONSE_BYTES} bytes`));
+      this.#fail(conn, new Error(`response body exceeds ${this.#maxBodyBytes} bytes`));
       return;
     }
     if (state === "done" || state === "done_extra") {
-      const out = dec.parts.length === 1 ? dec.parts[0]! : Buffer.concat(dec.parts, dec.decodedBytes);
-      this.#finish(conn, conn.status, out.toString("utf8"), conn.closeAfter || state === "done_extra");
+      this.#finish(conn, conn.status, dec.out.buf.toString("utf8", 0, dec.out.len), conn.closeAfter || state === "done_extra");
     }
   }
 
@@ -624,7 +624,7 @@ export class NetPool {
       }
 
       // Fast path: entire response (headers + Content-Length body) in a single TCP chunk.
-      if (conn.chunks === null && conn.chunkDec === null && conn.headEnd === -1) {
+      if (conn.body === null && conn.chunkDec === null && conn.headEnd === -1) {
         const sep = chunk.indexOf(getCrlf2());
         if (sep !== -1) {
           if (sep > MAX_HEAD_BYTES) {
@@ -652,8 +652,8 @@ export class NetPool {
             this.#finish(conn, status, "", closeAfter || chunk.length > sep + 4);
             return;
           }
-          if (!chunked && contentLength > MAX_CLAIM_RESPONSE_BYTES) {
-            this.#fail(conn, new Error(`response body exceeds ${MAX_CLAIM_RESPONSE_BYTES} bytes`));
+          if (!chunked && contentLength > this.#maxBodyBytes) {
+            this.#fail(conn, new Error(`response body exceeds ${this.#maxBodyBytes} bytes`));
             return;
           }
           const bodyStart = sep + 4;
@@ -678,49 +678,66 @@ export class NetPool {
             this.#feedChunkedBody(conn, bodyPart);
             return;
           }
-          if (contentLength === -1 && bodyPart.length > MAX_CLAIM_RESPONSE_BYTES) {
-            this.#fail(conn, new Error(`response body exceeds ${MAX_CLAIM_RESPONSE_BYTES} bytes`));
+          if (contentLength === -1 && bodyPart.length > this.#maxBodyBytes) {
+            this.#fail(conn, new Error(`response body exceeds ${this.#maxBodyBytes} bytes`));
             return;
           }
-          conn.chunks = bodyPart.length > 0 ? [bodyPart] : [];
-          conn.chunksBytes = bodyPart.length;
+          const gb = newGrowBuf();
+          growAppend(gb, bodyPart, 0, bodyPart.length, contentLength >= 0 ? contentLength : this.#maxBodyBytes);
+          conn.body = gb;
           return;
         }
         if (chunk.length > MAX_HEAD_BYTES) {
           this.#fail(conn, new Error("response headers exceed 64 KiB"));
           return;
         }
-        conn.chunks = [chunk];
-        conn.chunksBytes = chunk.length;
+        const gb = newGrowBuf();
+        growAppend(gb, chunk, 0, chunk.length, MAX_HEAD_BYTES + 4);
+        conn.body = gb;
         return;
       }
 
-      // Multi-chunk path: if we are already decoding a chunked body, feed directly (O(N), zero re-concat).
+      // Multi-chunk path: if we are already decoding a chunked body, feed directly (O(N), bounded buffers).
       if (conn.headEnd !== -1 && conn.chunked) {
         this.#feedChunkedBody(conn, chunk);
         return;
       }
 
-      // Multi-chunk path: accumulating headers or Content-Length / EOF body.
-      conn.chunks!.push(chunk);
-      conn.chunksBytes += chunk.length;
-
+      // Multi-chunk path: accumulating headers or Content-Length / EOF body in a single growing Buffer.
       if (conn.headEnd === -1) {
-        const buf = Buffer.concat(conn.chunks!, conn.chunksBytes);
-        const sep = buf.indexOf(getCrlf2());
-        if (sep === -1) {
-          if (buf.length > MAX_HEAD_BYTES) {
+        const gb = conn.body!;
+        const prevLen = gb.len;
+        if (prevLen + chunk.length > MAX_HEAD_BYTES + 4 && gb.buf.subarray(0, prevLen).indexOf(getCrlf2()) === -1) {
+          // Still check across the boundary of the incoming chunk in case \r\n\r\n ends before MAX_HEAD_BYTES.
+          const tailKeep = Math.min(chunk.length, MAX_HEAD_BYTES + 4 - prevLen);
+          if (tailKeep > 0) growAppend(gb, chunk, 0, tailKeep, MAX_HEAD_BYTES + 4);
+          const sepCheck = gb.buf.subarray(0, gb.len).indexOf(getCrlf2(), Math.max(0, prevLen - 3));
+          if (sepCheck === -1 || sepCheck > MAX_HEAD_BYTES) {
             this.#fail(conn, new Error("response headers exceed 64 KiB"));
             return;
           }
-          conn.chunks = [buf];
+          // Rare: header ended right at the boundary and body spilled past MAX_HEAD_BYTES + 4.
+          const restFromChunk = chunk.subarray(tailKeep);
+          const full = Buffer.concat([gb.buf.subarray(0, gb.len), restFromChunk]);
+          conn.body = null;
+          chunk = full;
+          continue;
+        }
+        growAppend(gb, chunk, 0, chunk.length, MAX_HEAD_BYTES + 4);
+        const view = gb.buf.subarray(0, gb.len);
+        const sep = view.indexOf(getCrlf2(), Math.max(0, prevLen - 3));
+        if (sep === -1) {
+          if (gb.len > MAX_HEAD_BYTES) {
+            this.#fail(conn, new Error("response headers exceed 64 KiB"));
+            return;
+          }
           return;
         }
         if (sep > MAX_HEAD_BYTES) {
           this.#fail(conn, new Error("response headers exceed 64 KiB"));
           return;
         }
-        if (!parseHead(buf, sep)) {
+        if (!parseHead(view, sep)) {
           this.#fail(conn, new Error("malformed HTTP response"));
           return;
         }
@@ -729,9 +746,8 @@ export class NetPool {
         const chunked = pChunked;
         const closeAfter = pCloseAfter;
         if (status >= 100 && status < 200) {
-          conn.chunks = null;
-          conn.chunksBytes = 0;
-          chunk = buf.subarray(sep + 4);
+          conn.body = null;
+          chunk = view.subarray(sep + 4);
           if (chunk.length === 0) return;
           continue;
         }
@@ -740,40 +756,54 @@ export class NetPool {
           return;
         }
         if (status === 204 || status === 304) {
-          this.#finish(conn, status, "", closeAfter || buf.length > sep + 4);
+          this.#finish(conn, status, "", closeAfter || view.length > sep + 4);
           return;
         }
-        if (!chunked && contentLength > MAX_CLAIM_RESPONSE_BYTES) {
-          this.#fail(conn, new Error(`response body exceeds ${MAX_CLAIM_RESPONSE_BYTES} bytes`));
+        if (!chunked && contentLength > this.#maxBodyBytes) {
+          this.#fail(conn, new Error(`response body exceeds ${this.#maxBodyBytes} bytes`));
           return;
         }
-        const bodyPart = buf.subarray(sep + 4);
+        const bodyPart = view.subarray(sep + 4);
         conn.headEnd = 0;
         conn.status = status;
         conn.contentLength = contentLength;
         conn.chunked = chunked;
         conn.closeAfter = closeAfter;
         if (chunked) {
-          conn.chunks = null;
-          conn.chunksBytes = 0;
+          conn.body = null;
           this.#feedChunkedBody(conn, bodyPart);
           return;
         }
-        conn.chunks = bodyPart.length > 0 ? [bodyPart] : [];
-        conn.chunksBytes = bodyPart.length;
+        if (contentLength >= 0 && bodyPart.length >= contentLength) {
+          this.#finish(conn, status, bodyPart.toString("utf8", 0, contentLength), closeAfter || bodyPart.length > contentLength);
+          return;
+        }
+        if (contentLength === -1 && bodyPart.length > this.#maxBodyBytes) {
+          this.#fail(conn, new Error(`response body exceeds ${this.#maxBodyBytes} bytes`));
+          return;
+        }
+        const bodyGb = newGrowBuf();
+        growAppend(bodyGb, bodyPart, 0, bodyPart.length, contentLength >= 0 ? contentLength : this.#maxBodyBytes);
+        conn.body = bodyGb;
+        return;
       }
 
+      const gb = conn.body!;
       if (conn.contentLength >= 0) {
-        if (conn.chunksBytes >= conn.contentLength) {
-          const buf = conn.chunks!.length === 1 ? conn.chunks![0]! : Buffer.concat(conn.chunks!, conn.chunksBytes);
-          this.#finish(conn, conn.status, buf.toString("utf8", 0, conn.contentLength), conn.closeAfter || conn.chunksBytes > conn.contentLength);
+        const remaining = conn.contentLength - gb.len;
+        const take = chunk.length < remaining ? chunk.length : remaining;
+        if (take > 0) growAppend(gb, chunk, 0, take, conn.contentLength);
+        if (gb.len >= conn.contentLength) {
+          this.#finish(conn, conn.status, gb.buf.toString("utf8", 0, conn.contentLength), conn.closeAfter || chunk.length > remaining);
         }
         return;
       }
       // EOF-delimited body cap.
-      if (conn.chunksBytes > MAX_CLAIM_RESPONSE_BYTES) {
-        this.#fail(conn, new Error(`response body exceeds ${MAX_CLAIM_RESPONSE_BYTES} bytes`));
+      if (gb.len + chunk.length > this.#maxBodyBytes) {
+        this.#fail(conn, new Error(`response body exceeds ${this.#maxBodyBytes} bytes`));
+        return;
       }
+      growAppend(gb, chunk, 0, chunk.length, this.#maxBodyBytes);
       return;
     }
   }
@@ -816,12 +846,38 @@ export class NetPool {
   }
 }
 
+let emptyBuf: Buffer | undefined;
+function getEmptyBuf(): Buffer {
+  return (emptyBuf ??= Buffer.alloc(0));
+}
+
+function newGrowBuf(): GrowBuf {
+  return { buf: getEmptyBuf(), len: 0 };
+}
+
+function growAppend(gb: GrowBuf, data: Buffer, start: number, end: number, maxBytes: number): void {
+  const add = end - start;
+  if (add <= 0) return;
+  const need = gb.len + add;
+  if (need > gb.buf.length) {
+    let cap = gb.buf.length || 4096;
+    while (cap < need && cap < maxBytes) cap = Math.min(maxBytes, cap * 2);
+    if (cap < need) cap = need;
+    const next = Buffer.allocUnsafe(cap);
+    if (gb.len > 0) gb.buf.copy(next, 0, 0, gb.len);
+    gb.buf = next;
+  }
+  data.copy(gb.buf, gb.len, start, end);
+  gb.len = need;
+}
+
 function newChunkDecoder(): ChunkDecoder {
-  return { parts: [], decodedBytes: 0, rem: -1, tail: null };
+  return { out: newGrowBuf(), rem: -1, tail: null };
 }
 
 /**
- * Incrementally decodes HTTP/1.1 chunked transfer encoding without re-joining earlier decoded chunks.
+ * Incrementally decodes HTTP/1.1 chunked transfer encoding into a single doubling Buffer
+ * (O(N) time and bounded heap even for 1-byte chunks).
  * Enforces `MAX_HEAD_BYTES` on chunk headers/trailers and `maxBodyBytes` on decoded body length.
  */
 function feedChunked(dec: ChunkDecoder, data: Buffer, maxBodyBytes: number): "more" | "done" | "done_extra" | "invalid" | "too_large" {
@@ -845,15 +901,14 @@ function feedChunked(dec: ChunkDecoder, data: Buffer, maxBodyBytes: number): "mo
         dec.rem = -3;
         continue;
       }
-      if (dec.decodedBytes + size > maxBodyBytes) return "too_large";
+      if (dec.out.len + size > maxBodyBytes) return "too_large";
       dec.rem = size;
     }
     if (dec.rem > 0) {
       const avail = buf.length - pos;
       if (avail === 0) return "more";
       const take = avail < dec.rem ? avail : dec.rem;
-      dec.parts.push(buf.subarray(pos, pos + take));
-      dec.decodedBytes += take;
+      growAppend(dec.out, buf, pos, pos + take, maxBodyBytes);
       dec.rem -= take;
       pos += take;
       if (dec.rem === 0) dec.rem = -2;

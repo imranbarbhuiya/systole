@@ -697,17 +697,174 @@ test("fast path checks lease after a slow claim", { timeout: 10_000 }, async (t)
 });
 
 test("completion stops retrying once its lease expires", { timeout: 10_000 }, async (t) => {
-  // Completion whose network fails repeatedly must stop retrying once its lease expires (must not hang).
-  const network = new Network();
-  const client = connect(network);
-  const q2 = newQueue();
-  await client.enqueue({ queue: q2, name: "job" });
-  network.fault = ({ path }) => (path === "/v1/complete" || path.endsWith("/heartbeat") ? "lost" : undefined);
-  const { worker, errors } = work(t, client, { queues: [q2], leaseMs: 1_000, handlers: { job: () => "done" } });
-  t.after(() => { network.fault = () => undefined; });
-  const start = Date.now();
-  await until("lease lost reported instead of retrying forever", () => errors.some((e) => e.error instanceof LeaseLostError), 2_500);
-  const elapsed = Date.now() - start;
+  // Deterministic event-order test: completion whose network fails must stop retrying once its lease expires.
+  const queue = newQueue();
+  let claimed = 0;
+  let completeCalls = 0;
+  let leaseLostAtCalls = -1;
+  const errors: unknown[] = [];
+  const client = new Systole({
+    url, token, retries: 0,
+    fetch: async (address, init) => {
+      const { pathname } = new URL(address);
+      if (pathname === "/v1/events") {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(": hi\n\n"));
+            init.signal?.addEventListener("abort", () => controller.close(), { once: true });
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (pathname === "/v1/next") return Response.json({ error: { code: "not_found", message: "none" } }, { status: 404 });
+      if (pathname === "/v1/claim") {
+        if (claimed > 0) return Response.json({ jobs: [] });
+        claimed++;
+        return Response.json({
+          jobs: [{
+            id: "exp-1", lease: "exp-1.1", queue, group: null, name: "job", attempt: 1, max_attempts: 1,
+            payload: null, lease_until: Date.now() + 1_000, steps: [], signals: [], after: null, on_lost: "retry", traceparent: null,
+          }],
+        });
+      }
+      if (pathname === "/v1/complete") {
+        completeCalls++;
+        if (leaseLostAtCalls !== -1) {
+          throw new Error("completion kept retrying after lease expired");
+        }
+        throw new Error("connection lost");
+      }
+      if (pathname.endsWith("/heartbeat")) throw new Error("connection lost");
+      return Response.json({ ok: true });
+    },
+  });
+  const worker = new Worker(client, {
+    queues: [queue],
+    leaseMs: 1_000,
+    handlers: { job: () => "done" },
+    onError: (err) => {
+      errors.push(err);
+      if (err instanceof LeaseLostError && leaseLostAtCalls === -1) leaseLostAtCalls = completeCalls;
+    },
+  }).start();
+  t.after(() => worker.stop({ timeoutMs: 500 }));
+  await until("lease lost reported instead of retrying forever", () => leaseLostAtCalls !== -1, 5_000);
+  assert.ok(leaseLostAtCalls >= 1, "expected at least one completion attempt before lease loss");
+  await sleep(250);
+  assert.equal(completeCalls, leaseLostAtCalls, "completion must not retry after lease expires");
   await worker.stop({ timeoutMs: 500 });
-  assert.ok(elapsed < 2_600, `expired completion must stop retrying quickly (${elapsed} ms)`);
+});
+
+test("silent heartbeat expires on time instead of 10% late", { timeout: 10_000 }, async (t) => {
+  // Keeps expiry armed while a heartbeat is in flight (run.ts lease timer regression test).
+  const queue = newQueue();
+  let claimed = 0;
+  let startedAt = 0;
+  let lostAt = 0;
+  const client = new Systole({
+    url, token, retries: 0,
+    fetch: async (address, init) => {
+      const { pathname } = new URL(address);
+      if (pathname === "/v1/events") {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(": hi\n\n"));
+            init.signal?.addEventListener("abort", () => controller.close(), { once: true });
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (pathname === "/v1/next") return Response.json({ error: { code: "not_found", message: "none" } }, { status: 404 });
+      if (pathname === "/v1/claim") {
+        if (claimed > 0) return Response.json({ jobs: [] });
+        claimed++;
+        return Response.json({
+          jobs: [{
+            id: "hb-1", lease: "hb-1.1", queue, group: null, name: "hang", attempt: 1, max_attempts: 1,
+            payload: null, lease_until: Date.now() + 1_000, steps: [], signals: [], after: null, on_lost: "retry", traceparent: null,
+          }],
+        });
+      }
+      if (pathname.endsWith("/heartbeat")) {
+        // Hang until aborted by heartbeat timeout.
+        return new Promise<Response>((_, reject) => {
+          init.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+        });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+  const worker = new Worker(client, {
+    queues: [queue],
+    leaseMs: 1_000,
+    handlers: {
+      hang: async (_, ctx) => {
+        startedAt = performance.now();
+        await new Promise<void>((resolve) => {
+          if (ctx.signal.aborted) return resolve();
+          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        lostAt = performance.now();
+      },
+    },
+    onError: () => {},
+  }).start();
+  t.after(() => worker.stop({ timeoutMs: 500 }));
+  await until("lease expired", () => lostAt > 0, 3_000);
+  const elapsed = lostAt - startedAt;
+  assert.ok(elapsed < 1_070, `expected lease expiry near 1000 ms, took ${elapsed.toFixed(1)} ms`);
+  await worker.stop({ timeoutMs: 500 });
+});
+
+test("failed completion with refill clears refilling flag so later refills proceed", { timeout: 10_000 }, async (t) => {
+  const queue = newQueue();
+  let nextId = 1;
+  let completeWithClaimCalls = 0;
+  const ran: number[] = [];
+  const makeJob = (n: number) => ({
+    id: `rf-${n}`, lease: `rf-${n}.1`, queue, group: null, name: "job", attempt: 1, max_attempts: 1,
+    payload: n, lease_until: Date.now() + 30_000, steps: [], signals: [], after: null, on_lost: "retry", traceparent: null,
+  });
+  const client = new Systole({
+    url, token, retries: 0,
+    fetch: async (address, init) => {
+      const { pathname } = new URL(address);
+      if (pathname === "/v1/events") {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(": hi\n\n"));
+            init.signal?.addEventListener("abort", () => controller.close(), { once: true });
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (pathname === "/v1/next") return Response.json({ error: { code: "not_found", message: "none" } }, { status: 404 });
+      const body = init.body ? JSON.parse(String(init.body)) as { jobs?: unknown[]; claim?: { limit: number } } : {};
+      if (pathname === "/v1/claim") {
+        if (nextId > 3) return Response.json({ jobs: [] });
+        return Response.json({ jobs: [makeJob(nextId++)] });
+      }
+      if (pathname === "/v1/complete") {
+        if (body.claim) {
+          completeWithClaimCalls++;
+          if (completeWithClaimCalls === 1) {
+            // First complete+refill fails transiently; receive(undefined) must clear #refilling.
+            return Response.json({ error: { code: "overloaded", message: "busy" } }, { status: 503 });
+          }
+          const jobs = nextId <= 3 ? [makeJob(nextId++)] : [];
+          return Response.json({ results: (body.jobs ?? []).map(() => ({ ok: true })), jobs });
+        }
+        return Response.json({ results: (body.jobs ?? []).map(() => ({ ok: true })) });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+  const worker = new Worker(client, {
+    queues: [queue],
+    concurrency: 1,
+    handlers: { job: (n) => { ran.push(Number(n)); return n; } },
+    onError: () => {},
+  }).start();
+  t.after(() => worker.stop({ timeoutMs: 500 }));
+  await until("all three jobs completed", () => ran.length === 3 && completeWithClaimCalls >= 2, 5_000);
+  assert.deepEqual(ran, [1, 2, 3]);
+  assert.ok(completeWithClaimCalls >= 2, `expected refill to resume after failure, saw ${completeWithClaimCalls} complete+claim calls`);
+  await worker.stop({ timeoutMs: 500 });
 });

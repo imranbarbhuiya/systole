@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import { Transport } from "../src/http.ts";
 import { Systole, SystoleError, defineJobs, payload, type Json, type StandardSchema } from "../src/index.ts";
-import { Network, connect, newQueue, token, url } from "./harness.ts";
+import { Network, connect, newQueue, sleep, token, url } from "./harness.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -246,7 +246,18 @@ test("answers that aren't the server's", async () => {
     url, retries: 0, timeoutMs: 20,
     fetch: (_, init) => new Promise((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(init.signal?.reason))),
   });
-  await assert.rejects(slow.queues.list(), code("network"));
+  let slowGuard: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await assert.rejects(
+      Promise.race([
+        slow.queues.list(),
+        new Promise<never>((_, rej) => { slowGuard = setTimeout(() => rej(new Error("fetch timeout did not fire")), 500); }),
+      ]),
+      code("network"),
+    );
+  } finally {
+    clearTimeout(slowGuard);
+  }
 });
 
 // Only for the type checker.
@@ -298,7 +309,18 @@ test("plain HTTP reads a split UTF-8 response, rejects redirects and aborts inco
   assert.equal((await client.enqueue({ queue: "reply" })).id, "☀");
   await assert.rejects(client.enqueue({ queue: "redirect" }), code("network"));
   const short = new Systole({ url, token: "secret", timeoutMs: 200, retries: 0 });
-  await assert.rejects(short.jobs.get("1"), code("network"));
+  let shortGuard: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await assert.rejects(
+      Promise.race([
+        short.jobs.get("1"),
+        new Promise<never>((_, rej) => { shortGuard = setTimeout(() => rej(new Error("pool timeout did not fire")), 800); }),
+      ]),
+      code("network"),
+    );
+  } finally {
+    clearTimeout(shortGuard);
+  }
   assert.deepEqual(requests, ["/api%20v1/v1/jobs", "/api%20v1/v1/jobs", "/v1/jobs/1"]);
 });
 
@@ -372,6 +394,19 @@ test("package imports and enqueues through custom fetch without global Buffer", 
     });
     const res = await client.enqueue({ queue: "q", name: "n", payload: { text: "héllo 🚀" } });
     if (res.id !== "42" || !seenBody.includes("héllo 🚀")) process.exit(2);
+
+    // Even without a custom fetch option, deleting Buffer must prevent NetPool from being used.
+    let globalHits = 0;
+    globalThis.fetch = async () => {
+      globalHits++;
+      return {
+        status: 200,
+        text: async () => JSON.stringify({ queues: [] }),
+      };
+    };
+    const defaultClient = new Systole({ url: "http://127.0.0.1:1", token: "tok", retries: 0 });
+    await defaultClient.queues.list();
+    if (globalHits !== 1) process.exit(3);
   `;
   execFileSync(process.execPath, ["--input-type=module", "-e", script], {
     cwd: new URL("..", import.meta.url),
@@ -525,13 +560,18 @@ test("plain HTTP pool honors abort, reports timeout in ms, unrefs idle sockets, 
   mode = "hang";
   const started = Date.now();
   const slowClient = new Systole({ url: baseUrl, token: "secret", retries: 0, timeoutMs: 120 });
-  await assert.rejects(
-    Promise.race([
-      slowClient.queues.list(),
-      new Promise<never>((_, rej) => setTimeout(() => rej(new Error("pool timeout did not fire")), 600)),
-    ]),
-    (error) => error instanceof SystoleError && error.code === "network" && /no answer in 120 ms/.test(error.message),
-  );
+  let slowTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await assert.rejects(
+      Promise.race([
+        slowClient.queues.list(),
+        new Promise<never>((_, rej) => { slowTimer = setTimeout(() => rej(new Error("pool timeout did not fire")), 600); }),
+      ]),
+      (error) => error instanceof SystoleError && error.code === "network" && /no answer in 120 ms/.test(error.message),
+    );
+  } finally {
+    clearTimeout(slowTimer);
+  }
   assert.ok(Date.now() - started < 1_000, "timeout must fail quickly");
 
   // 2. Abort rejects promptly with the abort reason and closes the socket.
@@ -593,40 +633,79 @@ test("plain HTTP pool honors abort, reports timeout in ms, unrefs idle sockets, 
   });
 });
 
-test("plain HTTP pool enforces head, body and stream chunk caps and handles many small chunks", async (t) => {
+test("plain HTTP pool enforces head and stream caps, allows 25 MiB body, and validates chunks and trailers", async (t) => {
   const sockets = new Set<Socket>();
-  let mode: "big-head" | "big-cl" | "big-chunked" | "big-stream-chunk" | "many-chunks" = "big-head";
+  type Mode =
+    | "big-head"
+    | "body-25m"
+    | "big-stream-chunk-ok"
+    | "big-stream-header"
+    | "stream-big-502-cl"
+    | "stream-big-502-chunked"
+    | "many-one-byte-chunks"
+    | "bad-chunk-crlf"
+    | "bad-stream-chunk-crlf"
+    | "split-trailers"
+    | "ok";
+  let mode: Mode = "big-head";
+  let connections = 0;
+  let trailerSecondSent = false;
+  let releaseTrailer: (() => void) | undefined;
   const tcp = createTcpServer((socket) => {
+    connections++;
     sockets.add(socket);
     socket.on("error", () => {});
     socket.on("close", () => sockets.delete(socket));
     socket.on("data", () => {
       if (mode === "big-head") {
         socket.write("HTTP/1.1 200 OK\r\nX-Pad: " + "a".repeat(70 * 1024) + "\r\n\r\n");
-      } else if (mode === "big-cl") {
-        socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${21 * 1024 * 1024}\r\n\r\n{}`);
-      } else if (mode === "big-chunked") {
-        socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
-        const chunk = "a".repeat(1024 * 1024);
+      } else if (mode === "body-25m") {
+        // Declared ~25 MiB JSON response (e.g. a large jobs.get with many steps and attempt errors).
+        const prefix = '{"queues":[{"name":"';
+        const suffix = '"}]}';
+        const padLen = 25 * 1024 * 1024;
+        const total = prefix.length + padLen + suffix.length;
+        socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${total}\r\n\r\n${prefix}`);
+        const block = Buffer.alloc(1024 * 1024, 97); // 1 MiB of 'a'
+        for (let i = 0; i < 25; i++) socket.write(block);
+        socket.write(suffix);
+      } else if (mode === "big-stream-chunk-ok") {
+        // Proxy joins >100 KiB of valid SSE events into a single HTTP chunk: must pass through.
+        const event = "event: ready\ndata: {\"queue\":\"q\"}\n\n";
+        const body = event.repeat(Math.ceil((100 * 1024) / event.length));
+        socket.write(`HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n${Buffer.byteLength(body).toString(16)}\r\n${body}\r\n0\r\n\r\n`);
+      } else if (mode === "big-stream-header") {
+        // Unterminated chunk-size line exceeding 64 KiB must fail.
+        socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" + "0".repeat(70 * 1024));
+      } else if (mode === "stream-big-502-cl") {
+        // Oversized non-200 error page must still report its HTTP 502 status.
+        const page = "<html>" + "x".repeat(100 * 1024) + "</html>";
+        socket.write(`HTTP/1.1 502 Bad Gateway\r\nContent-Length: ${page.length}\r\n\r\n${page}`);
+      } else if (mode === "stream-big-502-chunked") {
+        socket.write("HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: chunked\r\n\r\n");
+        const chunk = "x".repeat(40 * 1024);
         const frame = `${chunk.length.toString(16)}\r\n${chunk}\r\n`;
-        for (let i = 0; i < 21; i++) {
-          if (socket.destroyed) break;
-          socket.write(frame);
-        }
-      } else if (mode === "big-stream-chunk") {
-        socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
-        // Unfinished chunk larger than 64 KiB cap.
-        socket.write("10001\r\n" + "x".repeat(1024));
-      } else if (mode === "many-chunks") {
+        socket.write(frame + frame + "0\r\n\r\n");
+      } else if (mode === "many-one-byte-chunks") {
         socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
-        const json = JSON.stringify({ queues: Array.from({ length: 100 }, (_, i) => ({ name: `q${i}` })) });
-        // Write 500+ small chunks to exercise incremental decoding without O(N^2) concat.
-        const step = Math.max(1, Math.floor(json.length / 500));
-        for (let i = 0; i < json.length; i += step) {
-          const piece = json.slice(i, i + step);
-          socket.write(`${Buffer.byteLength(piece).toString(16)}\r\n${piece}\r\n`);
-        }
-        socket.write("0\r\n\r\n");
+        const json = JSON.stringify({ queues: Array.from({ length: 250 }, (_, i) => ({ name: `q${i}` })) });
+        let wire = "";
+        for (let i = 0; i < json.length; i++) wire += `1\r\n${json[i]}\r\n`;
+        wire += "0\r\n\r\n";
+        socket.write(wire);
+      } else if (mode === "bad-chunk-crlf") {
+        socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n");
+      } else if (mode === "bad-stream-chunk-crlf") {
+        socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n: hi\n\nXX0\r\n\r\n");
+      } else if (mode === "split-trailers") {
+        socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{\"queues\":[]}\r\n0\r\nX-Trailer-A: 1\r\n");
+        releaseTrailer = () => {
+          trailerSecondSent = true;
+          socket.write("X-Trailer-B: 2\r\n\r\n");
+        };
+      } else if (mode === "ok") {
+        const body = '{"queues":[]}';
+        socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
       }
     });
   });
@@ -639,35 +718,89 @@ test("plain HTTP pool enforces head, body and stream chunk caps and handles many
   const address = tcp.address();
   assert.ok(address && typeof address === "object");
   const baseUrl = `http://127.0.0.1:${address.port}`;
-  const client = new Systole({ url: baseUrl, token: "secret", retries: 0, timeoutMs: 2_000 });
-  const transport = new Transport({ url: baseUrl, token: "secret", fetch: undefined, timeoutMs: 2_000, retries: 0 });
+  const client = new Systole({ url: baseUrl, token: "secret", retries: 0, timeoutMs: 5_000 });
+  const transport = new Transport({ url: baseUrl, token: "secret", fetch: undefined, timeoutMs: 5_000, retries: 0 });
 
   mode = "big-head";
   await assert.rejects(client.queues.list(), (error) => error instanceof SystoleError && error.code === "network" && /64 KiB/.test(error.message));
 
-  mode = "big-cl";
-  await assert.rejects(client.queues.list(), (error) => error instanceof SystoleError && error.code === "network" && /exceeds/.test(error.message));
+  mode = "body-25m";
+  const bigAns = (await transport.call({ method: "GET", path: "/v1/queues", repeatable: true })) as { queues: Array<{ name: string }> };
+  assert.equal(bigAns.queues[0]!.name.length, 25 * 1024 * 1024);
 
-  mode = "big-chunked";
-  await assert.rejects(client.queues.list(), (error) => error instanceof SystoleError && error.code === "network" && /exceeds/.test(error.message));
-
-  mode = "big-stream-chunk";
-  const ac = new AbortController();
-  const stream = await transport.open("/v1/events", ac.signal);
-  const capTimer = setTimeout(() => ac.abort(new Error("stream chunk cap did not fire")), 500);
-  try {
-    await assert.rejects(async () => {
-      for await (const _chunk of stream) {
-        // keep reading until cap triggers
-      }
-    }, /64 KiB/);
-  } finally {
-    clearTimeout(capTimer);
+  mode = "big-stream-chunk-ok";
+  {
+    const ac = new AbortController();
+    const stream = await transport.open("/v1/events", ac.signal);
+    let totalBytes = 0;
+    for await (const chunk of stream) totalBytes += chunk.byteLength;
+    assert.ok(totalBytes >= 100 * 1024, `expected >= 100 KiB SSE chunk to stream through, got ${totalBytes}`);
   }
 
-  mode = "many-chunks";
-  const answer = await transport.call({ method: "GET", path: "/v1/queues", repeatable: true });
-  assert.equal((answer as { queues: unknown[] }).queues.length, 100);
+  mode = "big-stream-header";
+  {
+    const ac = new AbortController();
+    const stream = await transport.open("/v1/events", ac.signal);
+    const capTimer = setTimeout(() => ac.abort(new Error("stream chunk header cap did not fire")), 500);
+    try {
+      await assert.rejects(async () => {
+        for await (const _chunk of stream) {
+          // keep reading until cap triggers
+        }
+      }, /64 KiB/);
+    } finally {
+      clearTimeout(capTimer);
+    }
+  }
+
+  for (const m of ["stream-big-502-cl", "stream-big-502-chunked"] as const) {
+    mode = m;
+    const ac = new AbortController();
+    await assert.rejects(
+      transport.open("/v1/events", ac.signal),
+      (error) => error instanceof SystoleError && error.code === "unexpected_response" && error.status === 502,
+    );
+  }
+
+  mode = "many-one-byte-chunks";
+  const many = await transport.call({ method: "GET", path: "/v1/queues", repeatable: true });
+  assert.equal((many as { queues: unknown[] }).queues.length, 250);
+
+  mode = "bad-chunk-crlf";
+  await assert.rejects(
+    transport.call({ method: "GET", path: "/v1/queues", repeatable: true }),
+    (error) => error instanceof SystoleError && error.code === "network" && /malformed chunked/.test(error.message),
+  );
+
+  mode = "bad-stream-chunk-crlf";
+  {
+    const ac = new AbortController();
+    const stream = await transport.open("/v1/events", ac.signal);
+    await assert.rejects(async () => {
+      for await (const _chunk of stream) {
+        // read until trailing CRLF check fails
+      }
+    }, /malformed chunked/);
+  }
+
+  // Chunked trailers must not finish the response before the final CRLF, and must keep the socket reusable.
+  mode = "split-trailers";
+  const connsBefore = connections;
+  let trailerResolved = false;
+  const trailerReq = transport.call({ method: "GET", path: "/v1/queues", repeatable: true }).then((res) => {
+    trailerResolved = true;
+    return res;
+  });
+  await sleep(30);
+  assert.equal(trailerResolved, false, "chunked response with trailers resolved before final CRLF");
+  assert.equal(trailerSecondSent, false);
+  releaseTrailer!();
+  const trailerRes = (await trailerReq) as { queues: unknown[] };
+  assert.deepEqual(trailerRes.queues, []);
+  mode = "ok";
+  const afterTrailer = (await transport.call({ method: "GET", path: "/v1/queues", repeatable: true })) as { queues: unknown[] };
+  assert.deepEqual(afterTrailer.queues, []);
+  assert.equal(connections, connsBefore + 1, "keep-alive socket after trailers should be reused cleanly");
 });
 
 test("merged enqueue isolates forbidden jobs without failing neighbours", async () => {

@@ -163,3 +163,37 @@ test("NetPool closes idle sockets after idleMs", async () => {
     server.close();
   }
 });
+
+test("NetPool enforces maxBodyBytes for Content-Length, chunked and EOF bodies", async () => {
+  const sockets = new Set<net.Socket>();
+  let mode: "cl" | "chunked" | "eof" = "cl";
+  const server = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.on("error", () => {});
+    sock.once("close", () => sockets.delete(sock));
+    sock.on("data", () => {
+      if (mode === "cl") {
+        sock.write("HTTP/1.1 200 OK\r\nContent-Length: 40000\r\n\r\n{}");
+      } else if (mode === "chunked") {
+        const piece = "a".repeat(20_000);
+        const frame = `${piece.length.toString(16)}\r\n${piece}\r\n`;
+        sock.write(`HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${frame}${frame}0\r\n\r\n`);
+      } else {
+        sock.write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + "a".repeat(40_000));
+        sock.end();
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as net.AddressInfo;
+  const pool = new NetPool(net, "127.0.0.1", port, `127.0.0.1:${port}`, "", undefined, 30_000, 32 * 1024);
+  try {
+    for (const m of ["cl", "chunked", "eof"] as const) {
+      mode = m;
+      await assert.rejects(pool.request("GET", "/v1/queues", undefined, 2000), /exceeds 32768 bytes/);
+    }
+  } finally {
+    for (const s of sockets) s.destroy();
+    server.close();
+  }
+});

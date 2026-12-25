@@ -185,7 +185,7 @@ The writer wakes for the next due job, expiring lease or schedule, and at least 
 
 ## HTTP API
 
-For plain HTTP JSON calls the TypeScript client uses Node’s built-in HTTP client when available. It parses the server address and path prefix once. It requests uncompressed responses, refuses redirects and cancels the request directly on timeout or abort, with the deadline covering the last byte. It sends `User-Agent: systole`. HTTPS, events, other runtimes and calls with a custom `fetch` use `fetch`. Each call also checks whether the global `fetch` has changed since import and uses the replacement if so.
+For plain HTTP JSON calls and event streams on Node and Bun, the TypeScript client uses a pooled `node:net` HTTP/1.1 connection pool when available. It parses the server address and path prefix once, prebuilds static headers, requests uncompressed responses, refuses redirects, closes idle sockets after 30 s, and cancels the socket directly on timeout or abort, with the deadline covering the last byte. It sends `User-Agent: systole`. HTTPS, other runtimes and calls with a custom `fetch` use `fetch`. Each call also checks whether the global `fetch` has changed since import and uses the replacement if so.
 
 JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. Codes: `invalid` 400, `unauthorized` 401, `forbidden` 403, `not_found` 404, `conflict` 409, `lease_lost` 409, `too_large` 413, `overloaded` 503, `commit_unknown` 503. Ids are strings. Unknown query parameters are invalid, including on writes. JSON strings must contain paired UTF-16 surrogate escapes or none, including in nested payloads and object keys.
 

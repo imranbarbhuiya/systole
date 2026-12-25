@@ -89,12 +89,9 @@ export async function listen(options: EventStreamOptions): Promise<void> {
       const body = await options.transport.open(path, connection.signal);
       openedAt = monotonic();
       options.onOpen();
-      const reader = body.getReader();
       const parser = new EventParser();
       const text = new TextDecoder();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
+      for await (const value of body) {
         alive();
         for (const event of parser.push(text.decode(value, { stream: true }))) options.onEvent(event);
       }

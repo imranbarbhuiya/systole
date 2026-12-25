@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import type { Socket } from "node:net";
 import { test } from "node:test";
 import { Systole, SystoleError, defineJobs, payload, type Json, type StandardSchema } from "../src/index.ts";
 import { Network, connect, newQueue, token, url } from "./harness.ts";
@@ -294,4 +295,51 @@ test("plain HTTP reads a split UTF-8 response, rejects redirects and aborts inco
   const short = new Systole({ url, token: "secret", timeoutMs: 200, retries: 0 });
   await assert.rejects(short.jobs.get("1"), code("network"));
   assert.deepEqual(requests, ["/api%20v1/v1/jobs", "/api%20v1/v1/jobs", "/v1/jobs/1"]);
+});
+
+test("plain HTTP pool handles Connection: close, 100 Continue, chunked splits and SSE errors", async (t) => {
+  const { createServer: createTcpServer } = await import("node:net");
+  const sockets = new Set<Socket>();
+  let count = 0;
+  const tcp = createTcpServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("data", () => {
+      count++;
+      if (count === 1) {
+        // 100 Continue followed by Connection: close EOF-delimited JSON
+        socket.write("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"id\":\"1\",\"duplicate\":false");
+        setTimeout(() => socket.end(",\"replaced\":false}"), 10);
+      } else if (count === 2) {
+        // Chunked response split across chunks in the middle of a multi-byte UTF-8 sequence
+        const body = Buffer.from('{"id":"🎉","duplicate":false,"replaced":false}');
+        const mid = body.indexOf(0xf0) + 2;
+        const p1 = body.subarray(0, mid);
+        const p2 = body.subarray(mid);
+        socket.write(`HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n${p1.length.toString(16)}\r\n`);
+        socket.write(p1);
+        setTimeout(() => {
+          socket.write(`\r\n${p2.length.toString(16)}\r\n`);
+          socket.write(p2);
+          socket.write("\r\n0\r\n\r\n");
+        }, 10);
+      } else {
+        // Reused keep-alive socket after chunked response
+        const body = '{"id":"3","duplicate":false,"replaced":false}';
+        socket.write(`HTTP/1.1 201 Created\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
+      }
+    });
+  });
+  tcp.listen(0, "127.0.0.1");
+  await once(tcp, "listening");
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    tcp.close();
+  });
+  const address = tcp.address();
+  assert.ok(address && typeof address === "object");
+  const client = new Systole({ url: `http://127.0.0.1:${address.port}`, token: "secret", retries: 0, timeoutMs: 1_000 });
+  assert.equal((await client.enqueue({ queue: "a" })).id, "1");
+  assert.equal((await client.enqueue({ queue: "b" })).id, "🎉");
+  assert.equal((await client.enqueue({ queue: "c" })).id, "3");
 });

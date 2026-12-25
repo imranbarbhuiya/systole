@@ -1,5 +1,16 @@
 # Changes
 
+## 0.4.0
+
+Faster, mostly for the TypeScript client. On one Linux machine, against 0.3.0: jobs are added 1.4 to 1.7 times as fast, completed 1.3 to 2.5 times as fast, and picked up in half the time. [Every number](bench/results/v0.4.0.md).
+
+- **An idle worker keeps one claim open**, and gets a new job in the same write that adds it. This is `POST /v1/next`, which waits up to a quarter of the lease, at most 3 seconds. Only the TypeScript worker uses it so far, and it gets jobs ahead of idle workers that wait for events.
+- **Finished jobs are replaced in the same request**: `POST /v1/complete` takes a `claim`.
+- Adding jobs, single or in batches, takes less work in the server.
+- **TypeScript client**: plain HTTP calls on Node use `node:http` instead of `fetch`, unless you pass a `fetch` or replace the global one. If it was replaced before the client was imported, pass it yourself.
+- **TypeScript client**: `stop()` lets an open claim end, so stopping an idle worker can take up to 3 seconds, or 10 if the server hangs.
+- Some refusals of an invalid body have another message, with the same status and code.
+
 ## 0.3.0
 
 **Before you upgrade:** stop the server and copy the database with the files beside it (`systole.db*`). The first start of 0.3.0 changes the database, and older versions can't open it afterwards. Older servers refuse the new fields, so upgrade the server first. TypeScript clients before 0.3.0 can't read jobs that are `held` or `blocked`, so upgrade them before you use what makes such jobs.

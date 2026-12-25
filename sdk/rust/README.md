@@ -54,6 +54,8 @@ async fn main() -> Result<(), systole::Error> {
 
 `Error` is one enum. `Error::Api` has the server's `Code`, such as `NotFound` or `Conflict`. `error.outcome_unknown()` tells whether a failed write may have happened all the same.
 
+**Concurrent enqueues.** `Client::enqueue` merges concurrent calls into `/v1/jobs/batch` requests without waiting on a timer: up to 1,000 jobs or 8 MiB per request, with up to four requests in flight at once (separately for keyed and unkeyed jobs). A single refused job (`Invalid`, `TooLarge`, `Conflict`, `Forbidden`, or a proxy `413`) is isolated by halving so its neighbours still succeed. Because queued calls wait for one of the four request slots, a call under heavy load may wait behind earlier batches beyond its own per-request timeout.
+
 **Retries.** Reads and other calls that are safe to repeat are tried again after a network failure. `enqueue` is only when the job has a `unique_key`: without one, a lost answer could mean two jobs, so you get the error and decide. The key blocks duplicates only until its job finishes: a retry after that adds a second job, unless `unique_for` covers the retries. A signal that is sent again after a lost answer can reach a later run of the same job, if somebody retried the job by hand in between. A call that never got a connection did nothing, so that is always tried again.
 
 `cancel`, `retry`, `run_job`, `settle` and the writes by key are not repeated after a lost answer, because by then they could hit something else: the next job with that key, or a later attempt. If `outcome_unknown()` is true, look at the job before you try again.

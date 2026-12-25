@@ -372,7 +372,7 @@ class AsyncWorker:
                 if not self._sync_done_wake:
                     self._sync_done_wake = True
                     try:
-                        loop.call_soon_threadsafe(self._drain_sync_done, context=ContextVars())
+                        loop.call_soon_threadsafe(self._drain_sync_done, context=self._base_context.copy())
                     except RuntimeError:
                         pass
             idle.release()
@@ -468,7 +468,12 @@ class AsyncWorker:
             if err is None:
                 run.outcome = "completed"
                 self._release_run(run)
-            elif isinstance(err, SystoleError) and err._bad_request:
+            else:
+                # The batch request runs in an empty context, but `on_error` gets the one from `start()`.
+                self._base_context.copy().run(on_failed, err)
+
+        def on_failed(err: Exception) -> None:
+            if isinstance(err, SystoleError) and err._bad_request:
                 assert self._loop is not None
                 self._runs[run] = self._loop.create_task(self._fail_bad_result(run, err))
             else:
@@ -562,7 +567,7 @@ class AsyncWorker:
         def receive(jobs: list[Claim] | None, error: Exception | None = None) -> None:
             self._refilling = False
             if error is not None:
-                self._report(error)
+                self._base_context.copy().run(self._report, error)
             if jobs is None or len(jobs) == count:
                 self._work = True
             if jobs:

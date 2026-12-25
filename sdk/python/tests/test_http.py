@@ -944,6 +944,77 @@ class Fake(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(seen_in_http)
         self.assertEqual(seen_in_http, ["clean"] * len(seen_in_http))
 
+    async def test_error_callbacks_and_returned_coroutines_see_the_context_of_start(self) -> None:
+        tag: ContextVar[str] = ContextVar("start_tag", default="unset")
+        names: list[str] = []
+
+        async def reply(req: web.Request) -> web.Response:
+            if req.path == "/v1/claim":
+                jobs, names[:] = [{**claim(i), "name": n} for i, n in enumerate(names)], []
+                return web.json_response({"jobs": jobs})
+            if req.path == "/v1/complete":
+                body, results = self.bodies[-1], []
+                for job in body["jobs"]:
+                    code = {"refused": "invalid", "lost": "lease_lost"}.get(job["result"])
+                    results.append({"ok": False, "code": code, "message": "no"} if code else {"ok": True})
+                # A refill that can't be read is reported too.
+                return web.json_response({"results": results} | ({"jobs": [{"id": 1}]} if "claim" in body else {}))
+            return refused("not_found", 404) if req.path == "/v1/next" else web.json_response({"state": "failed"})
+
+        def add_handlers(worker: AsyncWorker | Worker, seen: list[tuple[str, str]]) -> None:
+            def raises(v: int, ctx: Context) -> None:
+                raise ValueError("no")
+
+            async def later() -> str:
+                seen.append(("coroutine", tag.get()))
+                return "ok"
+
+            worker.handler("raises")(raises)
+            worker.handler("unencodable")(lambda v, ctx: object())
+            worker.handler("refused")(lambda v, ctx: "refused")
+            worker.handler("lost")(lambda v, ctx: "lost")
+            if isinstance(worker, AsyncWorker):
+                worker.handler("coroutine")(lambda v, ctx: later())
+
+        self.reply = reply
+        for threads in (False, True):
+            with self.subTest(threads=threads):
+                names[:] = ["raises", "unencodable", "refused", "lost"] + ([] if threads else ["coroutine"])
+                expected = set(names) | {"refill"}
+                seen: list[tuple[str, str]] = []
+                by_id = {claim(i)["id"]: name for i, name in enumerate(names)}
+
+                def on_error(error: Exception, job: Any, seen: list[tuple[str, str]] = seen, by_id: Any = by_id) -> None:
+                    seen.append((by_id[job.id] if job else "refill", tag.get()))
+
+                def all_seen(seen: list[tuple[str, str]] = seen, expected: set[str] = expected) -> bool:
+                    return expected <= {name for name, _ in seen}
+
+                token = tag.set("from-start")
+                if threads:
+                    def run() -> None:
+                        tag.set("from-start")
+                        with Client(self.url, token="test", retries=0) as c:
+                            worker = Worker(c, ["test"], concurrency=4, on_error=on_error)
+                            add_handlers(worker, seen)
+                            worker.start()
+                            deadline = time.monotonic() + 5
+                            while not all_seen() and time.monotonic() < deadline:
+                                time.sleep(0.01)
+                            worker.stop(1)
+                    await asyncio.to_thread(run)
+                else:
+                    aworker = AsyncWorker(self.client, ["test"], concurrency=5, on_error=on_error)
+                    add_handlers(aworker, seen)
+                    await aworker.start()
+                    tag.reset(token)
+                    deadline = time.monotonic() + 5
+                    while not all_seen() and time.monotonic() < deadline:
+                        await asyncio.sleep(0.01)
+                    await aworker.stop(1)
+                self.assertTrue(all_seen(), seen)
+                self.assertEqual({value for _, value in seen}, {"from-start"}, seen)
+
     async def test_sync_worker_contextvars_do_not_leak(self) -> None:
         tenant: ContextVar[str] = ContextVar("sync_tenant", default="clean")
         total = 40

@@ -2,6 +2,7 @@ import asyncio
 import threading
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
+from contextvars import Context as ContextVars
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
@@ -20,13 +21,34 @@ def _never() -> bool:
 class SyncWaiter(Generic[T]):
     """Lightweight cross-thread waiter for `Client.enqueue`, avoiding per-call Futures and Tasks."""
 
-    __slots__ = ("body", "error", "lock", "result")
+    __slots__ = ("body", "done", "error", "lock", "result")
 
     def __init__(self, body: bytes, lock: threading.Lock):
         self.body = body
         self.lock = lock
+        self.done = False
         self.result: T | None = None
         self.error: BaseException | None = None
+
+    def resolve(self, value: T) -> None:
+        if self.done:
+            return
+        self.result = value
+        self.done = True
+        try:
+            self.lock.release()
+        except RuntimeError:
+            pass
+
+    def fail(self, error: BaseException) -> None:
+        if self.done:
+            return
+        self.error = error
+        self.done = True
+        try:
+            self.lock.release()
+        except RuntimeError:
+            pass
 
 
 @dataclass(slots=True)
@@ -55,8 +77,7 @@ def _resolve(item: Item[T], value: T) -> None:
         if not fut.done():
             fut.set_result(value)
     elif item.waiter is not None:
-        item.waiter.result = value
-        item.waiter.lock.release()
+        item.waiter.resolve(value)
     elif item.on_done is not None:
         item.on_done(None)
 
@@ -70,8 +91,7 @@ def _fail_one(item: Item[T], error: Exception) -> None:
         if not fut.done():
             fut.set_exception(error)
     elif item.waiter is not None:
-        item.waiter.error = error
-        item.waiter.lock.release()
+        item.waiter.fail(error)
     elif item.on_done is not None:
         item.on_done(error)
 
@@ -88,7 +108,7 @@ class Batch(Generic[T]):
         self,
         send: Callable[[list[Item[T]]], Awaitable[None]],
         parallel: int,
-        drain_sync: Callable[[bool], list[SyncWaiter[T]] | None] | None = None,
+        drain_sync: Callable[[], list[SyncWaiter[T]] | None] | None = None,
     ):
         self.send = send
         self.parallel = parallel
@@ -107,7 +127,7 @@ class Batch(Generic[T]):
         self.pending.append(Item(body, future, over))
         if not self.scheduled and len(self.tasks) < self.parallel:
             self.scheduled = True
-            loop.call_soon(self._start)
+            loop.call_soon(self._start, context=ContextVars())
         return future
 
     def add_callback(self, body: bytes, over: Callable[[], bool], on_done: Callable[[Exception | None], None]) -> Item[T]:
@@ -118,20 +138,23 @@ class Batch(Generic[T]):
         self.pending.append(item)
         if not self.scheduled and len(self.tasks) < self.parallel:
             self.scheduled = True
-            asyncio.get_running_loop().call_soon(self._start)
+            asyncio.get_running_loop().call_soon(self._start, context=ContextVars())
         return item
 
     def _start(self) -> None:
         self.scheduled = False
         if self.closed:
             return
-        if self._drain_sync is not None and len(self.tasks) < self.parallel:
-            waiters = self._drain_sync(bool(self.tasks))
-            if waiters:
+        while len(self.tasks) < self.parallel:
+            if not self.pending:
+                if self._drain_sync is None:
+                    break
+                waiters = self._drain_sync()
+                if not waiters:
+                    break
                 append = self.pending.append
                 for waiter in waiters:
                     append(Item(waiter.body, None, _never, waiter))
-        while self.pending and len(self.tasks) < self.parallel:
             size = 0
             batch: list[Item[T]] = []
             while self.pending and len(batch) < 1000:
@@ -143,7 +166,7 @@ class Batch(Generic[T]):
                     continue
                 batch.append(item)
             if batch:
-                task = asyncio.create_task(self._flush(batch))
+                task = asyncio.create_task(self._flush(batch), context=ContextVars())
                 self.tasks[task] = batch
                 task.add_done_callback(self._finished)
 

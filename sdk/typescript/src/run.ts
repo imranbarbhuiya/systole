@@ -482,7 +482,6 @@ export class Run implements JobContext {
   /** Asks the server now whether the job is still ours. */
   #check(): Promise<void> {
     if (this.#leaseAborted || this.#quiet) return Promise.resolve();
-    this.#schedule();
     this.#beating ??= this.#beat().finally(() => (this.#beating = undefined));
     return this.#beating;
   }

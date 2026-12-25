@@ -844,7 +844,7 @@ impl Run {
         }
         // Keep lease expiry armed while a heartbeat is in flight.
         self.schedule(None);
-        if self.beating_task.swap(true, Ordering::AcqRel) {
+        if self.beating_task.swap(true, Ordering::SeqCst) {
             return;
         }
         let run = Arc::clone(self);
@@ -852,25 +852,27 @@ impl Run {
             struct BeatReset(Arc<Run>);
             impl Drop for BeatReset {
                 fn drop(&mut self) {
-                    self.0.beating_task.store(false, Ordering::Release);
+                    self.0.beating_task.store(false, Ordering::SeqCst);
                 }
             }
             let _reset = BeatReset(Arc::clone(&run));
             let _beating = run.beating.lock().await;
             let mut wait;
             loop {
-                run.recheck.store(false, Ordering::Release);
+                run.recheck.store(false, Ordering::SeqCst);
                 if run.gone().is_some() || run.quiet.load(Ordering::Acquire) {
                     return;
                 }
                 wait = if run.heartbeat(None).await.is_ok() { run.lease_for / 3 } else { run.lease_for / 10 };
-                if !run.recheck.swap(false, Ordering::AcqRel) {
+                if !run.recheck.swap(false, Ordering::SeqCst) {
                     break;
                 }
             }
             drop(_beating);
             drop(_reset);
-            if run.gone().is_none() && !run.quiet.load(Ordering::Acquire) {
+            if run.recheck.load(Ordering::SeqCst) {
+                run.spawn_heartbeat();
+            } else if run.gone().is_none() && !run.quiet.load(Ordering::Acquire) {
                 run.schedule(Some(wait));
             }
         });
@@ -878,7 +880,7 @@ impl Run {
 
     /// Asks the server soon whether the job is still ours.
     pub(crate) fn check(self: &Arc<Self>) {
-        self.recheck.store(true, Ordering::Release);
+        self.recheck.store(true, Ordering::SeqCst);
         self.spawn_heartbeat();
     }
 
@@ -1092,4 +1094,128 @@ fn check_key(kind: &str, key: &str) -> Result<(), Error> {
         return Err(Error::InvalidInput(format!("the {kind} {key:?} may not start with \"$\"")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Claimed, Json};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_claimed(id: &str) -> Claimed {
+        Claimed {
+            id: id.into(),
+            lease: format!("{id}.1"),
+            queue: "test".into(),
+            name: "job".into(),
+            group: None,
+            attempt: 1,
+            max_attempts: 1,
+            payload: Json::new(&1).unwrap(),
+            steps: Vec::new(),
+            signals: Vec::new(),
+            lease_until: 60_000,
+            after: None,
+            on_lost: None,
+            traceparent: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn on_timer_advances_next_tick_to_lease_ends_while_heartbeat_is_in_flight() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release = Arc::new(Notify::new());
+        let release_srv = Arc::clone(&release);
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                release_srv.notified().await;
+                let body = r#"{"cancelled":false}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let transport = Transport::new(&format!("http://{addr}"), Some("tok"), Duration::from_secs(5), 0).unwrap();
+        let lease_for = Duration::from_secs(3);
+        let asked_at = Instant::now();
+        let wake = Arc::new(Notify::new());
+        let (run, _) = Run::new(transport, sample_claimed("hb-sched"), lease_for, asked_at, wake);
+
+        let first_due = run.next_tick().unwrap();
+        let after = run.on_timer(first_due).unwrap();
+        assert!(after > first_due, "next_tick must advance past due ({after:?} <= {first_due:?}) to avoid spinning");
+        let ends = *lock(&run.lease_ends);
+        assert_eq!(after, ends);
+
+        release.notify_waiters();
+        run.close();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn check_during_in_flight_heartbeat_rechecks_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first_hit = Arc::new(Notify::new());
+        let release_first = Arc::new(Notify::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let first_hit_srv = Arc::clone(&first_hit);
+        let release_srv = Arc::clone(&release_first);
+        let hits_srv = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let first_hit_srv = Arc::clone(&first_hit_srv);
+                let release_srv = Arc::clone(&release_srv);
+                let hits_srv = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let count = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let body = if count == 1 {
+                            first_hit_srv.notify_waiters();
+                            release_srv.notified().await;
+                            r#"{"cancelled":false}"#
+                        } else {
+                            r#"{"cancelled":true}"#
+                        };
+                        let resp =
+                            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let transport = Transport::new(&format!("http://{addr}"), Some("tok"), Duration::from_secs(5), 0).unwrap();
+        let lease_for = Duration::from_secs(9); // lease_for / 3 == 3s, far longer than our 500ms wait
+        let wake = Arc::new(Notify::new());
+        let (run, _) = Run::new(transport, sample_claimed("hb-recheck"), lease_for, Instant::now(), wake);
+
+        // Start first heartbeat via timer, wait until it reaches the server.
+        let due = run.next_tick().unwrap();
+        let _ = run.on_timer(due);
+        tokio::time::timeout(Duration::from_secs(2), first_hit.notified()).await.unwrap();
+
+        // Cancel hint arrives while first heartbeat is still in flight.
+        run.check();
+        release_first.notify_waiters();
+
+        // Second heartbeat must fire immediately and mark the run cancelled well before lease_for / 3.
+        let gone = tokio::time::timeout(Duration::from_millis(800), run.until_gone()).await.unwrap();
+        assert_eq!(gone, StopReason::Cancelled);
+        assert!(hits.load(Ordering::SeqCst) >= 2);
+        server.abort();
+    }
 }

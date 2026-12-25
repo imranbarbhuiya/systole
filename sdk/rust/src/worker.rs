@@ -925,3 +925,46 @@ impl<T> Drop for AbortOnDrop<T> {
         self.0.abort();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Claimed, Json};
+
+    #[tokio::test]
+    async fn live_run_drop_removes_finished_run_from_live_map() {
+        let transport = Transport::new("http://127.0.0.1:1", None, Duration::from_secs(1), 0).unwrap();
+        let shared = Arc::new(Shared {
+            transport: Arc::clone(&transport),
+            tracer: Tracer::default(),
+            worker: "w-1".into(),
+            handlers: HashMap::new(),
+            stop_grace: Duration::from_secs(1),
+            on_error: Arc::new(|_| {}),
+            live: Mutex::new(HashMap::new()),
+            wake: Notify::new(),
+            lease_wake: Arc::new(Notify::new()),
+        });
+        let claimed = Claimed {
+            id: "j-live".into(),
+            lease: "j-live.1".into(),
+            queue: "test".into(),
+            name: "job".into(),
+            group: None,
+            attempt: 1,
+            max_attempts: 1,
+            payload: Json::new(&1).unwrap(),
+            steps: Vec::new(),
+            signals: Vec::new(),
+            lease_until: 60_000,
+            after: None,
+            on_lost: None,
+            traceparent: None,
+        };
+        let (run, _) = Run::new(transport, claimed, Duration::from_secs(30), Instant::now(), Arc::clone(&shared.lease_wake));
+        let live = LiveRun::register(Arc::clone(&shared), run);
+        assert_eq!(lock(&shared.live).len(), 1);
+        drop(live);
+        assert!(lock(&shared.live).is_empty(), "finished run must be removed from shared.live");
+    }
+}

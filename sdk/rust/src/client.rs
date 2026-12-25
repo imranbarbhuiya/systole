@@ -19,6 +19,9 @@ const MAX_BATCH: usize = 1_000;
 
 /// A connection to a Systole server. Clones share it, so clone it freely.
 ///
+/// A `Client` belongs to one Tokio runtime (both its HTTP connections and its enqueue batcher are
+/// bound to that runtime); create a separate `Client` for each runtime.
+///
 /// Calls that are safe to repeat are repeated after a network failure: reads, signals, settings, and
 /// an enqueue whose jobs all have a [`unique_key`](NewJob::unique_key). The others are repeated only
 /// when they can't have reached the server. [`signal`](Client::signal) and

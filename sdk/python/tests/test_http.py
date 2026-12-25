@@ -4,12 +4,15 @@ import copy
 import hmac
 import os
 import pickle
+import subprocess
+import sys
 import threading
 import time
 import unittest
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import CancelledError
+from contextvars import ContextVar
 from typing import Any
 from unittest.mock import patch
 
@@ -812,6 +815,516 @@ class Fake(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.errors, [])
 
 
+    async def test_contextvars_do_not_leak_between_jobs_or_enqueues(self) -> None:
+        tenant: ContextVar[str] = ContextVar("tenant", default="clean")
+        base_tag: ContextVar[str] = ContextVar("base_tag", default="unset")
+        total = 40
+
+        for mode, concurrency in [
+            ("async-async", 1),
+            ("async-async", 4),
+            ("async-sync", 1),
+            ("async-sync", 4),
+        ]:
+            with self.subTest(mode=mode, concurrency=concurrency):
+                seq = 0
+                leaks: list[str] = []
+                done_count = 0
+                all_done = asyncio.Event()
+                tag_tok = base_tag.set("from-start")
+
+                def next_jobs(limit: int) -> list[dict[str, object]]:
+                    nonlocal seq
+                    out: list[dict[str, object]] = []
+                    for _ in range(min(limit, total - seq)):
+                        seq += 1
+                        c = claim(seq)
+                        c["name"] = "set" if seq % 2 == 1 else "read"
+                        c["payload"] = seq
+                        out.append(c)
+                    return out
+
+                async def reply(req: web.Request) -> web.Response:
+                    if req.path == "/v1/next":
+                        return refused("not_found", 404)
+                    if req.path == "/v1/claim":
+                        return web.json_response({"jobs": next_jobs(self.bodies[-1]["limit"])})
+                    if req.path == "/v1/complete":
+                        body = self.bodies[-1]
+                        resp: dict[str, object] = {"results": [{"ok": True} for _ in body["jobs"]]}
+                        if "claim" in body:
+                            resp["jobs"] = next_jobs(body["claim"]["limit"])
+                        return web.json_response(resp)
+                    return web.json_response({"ok": True})
+
+                self.reply = reply
+                worker = AsyncWorker(self.client, ["test"], concurrency=concurrency, on_error=lambda *_: None)
+
+                if mode == "async-async":
+                    @worker.handler("set")
+                    async def h_set_a(v: int, ctx: AsyncContext) -> int:
+                        nonlocal done_count
+                        if base_tag.get() != "from-start":
+                            leaks.append(f"base:{v}:{base_tag.get()}")
+                        tenant.set(f"job-{v}")
+                        done_count += 1
+                        if done_count == total:
+                            all_done.set()
+                        return v
+
+                    @worker.handler("read")
+                    async def h_read_a(v: int, ctx: AsyncContext) -> str:
+                        nonlocal done_count
+                        if base_tag.get() != "from-start":
+                            leaks.append(f"base:{v}:{base_tag.get()}")
+                        got = tenant.get()
+                        if got != "clean":
+                            leaks.append(f"{v}:{got}")
+                        done_count += 1
+                        if done_count == total:
+                            all_done.set()
+                        return got
+                else:
+                    @worker.handler("set")
+                    def h_set_s(v: int, ctx: Context) -> int:
+                        nonlocal done_count
+                        if base_tag.get() != "from-start":
+                            leaks.append(f"base:{v}:{base_tag.get()}")
+                        tenant.set(f"job-{v}")
+                        done_count += 1
+                        return v
+
+                    @worker.handler("read")
+                    def h_read_s(v: int, ctx: Context) -> str:
+                        nonlocal done_count
+                        if base_tag.get() != "from-start":
+                            leaks.append(f"base:{v}:{base_tag.get()}")
+                        got = tenant.get()
+                        if got != "clean":
+                            leaks.append(f"{v}:{got}")
+                        done_count += 1
+                        return got
+
+                await worker.start()
+                base_tag.reset(tag_tok)
+                if mode == "async-async":
+                    await asyncio.wait_for(all_done.wait(), timeout=5)
+                else:
+                    deadline = time.monotonic() + 5
+                    while done_count < total and time.monotonic() < deadline:
+                        await asyncio.sleep(0.01)
+                await worker.stop(2)
+                self.assertEqual(done_count, total)
+                self.assertEqual(leaks, [])
+
+        # Also check AsyncClient concurrent enqueue batcher does not leak caller ContextVars.
+        seen_in_http: list[str] = []
+
+        async def enqueue_reply(req: web.Request) -> web.Response:
+            body = self.bodies[-1]
+            if req.path == "/v1/jobs/batch":
+                return web.json_response({"jobs": [{"id": f"j-{i}", "duplicate": False} for i, _ in enumerate(body["jobs"])]}, status=201)
+            return web.json_response({"id": "j-0", "duplicate": False}, status=201)
+
+        self.reply = enqueue_reply
+        orig_request = self.client._http.request
+
+        async def spy_request(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            seen_in_http.append(tenant.get())
+            return await orig_request(*args, **kwargs)
+
+        async def add_with_tenant(name: str) -> str:
+            tenant.set(name)
+            await self.client.enqueue("q", name)
+            return tenant.get()
+
+        with patch.object(self.client._http, "request", side_effect=spy_request):
+            after = await asyncio.gather(*(add_with_tenant(f"t-{i}") for i in range(8)))
+        self.assertEqual(after, [f"t-{i}" for i in range(8)])
+        self.assertTrue(seen_in_http)
+        self.assertEqual(seen_in_http, ["clean"] * len(seen_in_http))
+
+    async def test_sync_worker_contextvars_do_not_leak(self) -> None:
+        tenant: ContextVar[str] = ContextVar("sync_tenant", default="clean")
+        total = 40
+
+        for concurrency in (1, 4):
+            with self.subTest(concurrency=concurrency):
+                seq = 0
+                leaks: list[str] = []
+                done_count = 0
+                lock = threading.Lock()
+                all_done = threading.Event()
+
+                def next_jobs(limit: int) -> list[dict[str, object]]:
+                    nonlocal seq
+                    out: list[dict[str, object]] = []
+                    for _ in range(min(limit, total - seq)):
+                        seq += 1
+                        c = claim(seq)
+                        c["name"] = "set" if seq % 2 == 1 else "read"
+                        c["payload"] = seq
+                        out.append(c)
+                    return out
+
+                async def reply(req: web.Request) -> web.Response:
+                    if req.path == "/v1/next":
+                        return refused("not_found", 404)
+                    if req.path == "/v1/claim":
+                        return web.json_response({"jobs": next_jobs(self.bodies[-1]["limit"])})
+                    if req.path == "/v1/complete":
+                        body = self.bodies[-1]
+                        resp: dict[str, object] = {"results": [{"ok": True} for _ in body["jobs"]]}
+                        if "claim" in body:
+                            resp["jobs"] = next_jobs(body["claim"]["limit"])
+                        return web.json_response(resp)
+                    return web.json_response({"ok": True})
+
+                self.reply = reply
+
+                def run_threaded() -> None:
+                    with Client(self.url, token="test", retries=0) as c:
+                        w = Worker(c, ["test"], concurrency=concurrency, on_error=lambda *_: None)
+
+                        @w.handler("set")
+                        def h_set(v: int, ctx: Context) -> int:
+                            nonlocal done_count
+                            tenant.set(f"job-{v}")
+                            with lock:
+                                done_count += 1
+                                if done_count == total:
+                                    all_done.set()
+                            return v
+
+                        @w.handler("read")
+                        def h_read(v: int, ctx: Context) -> str:
+                            nonlocal done_count
+                            got = tenant.get()
+                            with lock:
+                                if got != "clean":
+                                    leaks.append(f"{v}:{got}")
+                                done_count += 1
+                                if done_count == total:
+                                    all_done.set()
+                            return got
+
+                        w.start()
+                        self.assertTrue(all_done.wait(5))
+                        w.stop(2)
+
+                await asyncio.to_thread(run_threaded)
+                self.assertEqual(done_count, total)
+                self.assertEqual(leaks, [])
+
+    async def test_started_worker_exits_without_stop(self) -> None:
+        served = False
+
+        async def reply(req: web.Request) -> web.Response:
+            nonlocal served
+            if req.path == "/v1/next":
+                return refused("not_found", 404)
+            if req.path == "/v1/claim":
+                if not served:
+                    served = True
+                    return web.json_response({"jobs": [claim(1)]})
+                return web.json_response({"jobs": []})
+            if req.path == "/v1/complete":
+                return web.json_response({"results": [{"ok": True}]})
+            return web.json_response({"ok": True})
+
+        self.reply = reply
+        script = (
+            "import sys, threading\n"
+            "from systole_client import Client, Worker\n"
+            "url, mode = sys.argv[1], sys.argv[2]\n"
+            "done = threading.Event()\n"
+            "c = Client(url, token='test', retries=0)\n"
+            "w = Worker(c, ['test'], concurrency=2, on_error=lambda *_: None)\n"
+            "@w.handler('test')\n"
+            "def handle(v, ctx):\n"
+            "    done.set()\n"
+            "    return v\n"
+            "w.start()\n"
+            "assert done.wait(5)\n"
+            "if mode == 'sysexit':\n"
+            "    raise SystemExit(1)\n"
+        )
+        env = dict(os.environ)
+        src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+        env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        for mode, expected_rc in (("return", 0), ("sysexit", 1)):
+            with self.subTest(mode=mode):
+                served = False
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [sys.executable, "-c", script, self.url, mode],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(proc.returncode, expected_rc, proc.stderr)
+
+    async def test_threaded_slow_enqueue_does_not_block_other_threads(self) -> None:
+        release_slow = asyncio.Event()
+        slow_started = asyncio.Event()
+
+        async def reply(req: web.Request) -> web.Response:
+            body = self.bodies[-1]
+            jobs = body["jobs"] if req.path == "/v1/jobs/batch" else [body]
+            if any(j.get("payload") == "slow" for j in jobs):
+                slow_started.set()
+                await release_slow.wait()
+            if req.path == "/v1/jobs/batch":
+                return web.json_response(
+                    {"jobs": [{"id": f"id-{j['payload']}", "duplicate": False} for j in jobs]}, status=201
+                )
+            return web.json_response({"id": f"id-{jobs[0]['payload']}", "duplicate": False}, status=201)
+
+        self.reply = reply
+        times: dict[str, float] = {}
+        results: dict[str, Enqueued] = {}
+
+        def run_threads() -> None:
+            with Client(self.url, token="test", retries=0, timeout=5) as c:
+                def add(name: str) -> None:
+                    t0 = time.monotonic()
+                    results[name] = c.enqueue("q", name)
+                    times[name] = time.monotonic() - t0
+
+                t_slow = threading.Thread(target=add, args=("slow",))
+                t_slow.start()
+                # Wait until the slow request is in flight on the server.
+                deadline = time.monotonic() + 3
+                while not slow_started.is_set() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(slow_started.is_set())
+
+                t1 = threading.Thread(target=add, args=("fast1",))
+                t1.start()
+                t1.join(timeout=1.0)
+                self.assertFalse(t1.is_alive(), "fast1 blocked behind slow enqueue")
+
+                t2 = threading.Thread(target=add, args=("fast2",))
+                t2.start()
+                t2.join(timeout=1.0)
+                self.assertFalse(t2.is_alive(), "fast2 blocked behind slow enqueue")
+
+                loop.call_soon_threadsafe(release_slow.set)
+                t_slow.join(timeout=3.0)
+                self.assertFalse(t_slow.is_alive())
+
+        loop = asyncio.get_running_loop()
+        await asyncio.to_thread(run_threads)
+        self.assertLess(times["fast1"], 0.5)
+        self.assertLess(times["fast2"], 0.5)
+        self.assertEqual(results["fast1"], Enqueued("id-fast1", False))
+        self.assertEqual(results["fast2"], Enqueued("id-fast2", False))
+        self.assertEqual(results["slow"], Enqueued("id-slow", False))
+
+    async def test_threaded_enqueue_signal_and_wake_exception_safety(self) -> None:
+        async def reply(req: web.Request) -> web.Response:
+            body = self.bodies[-1]
+            if req.path == "/v1/jobs/batch":
+                return web.json_response(
+                    {"jobs": [{"id": f"id-{j['payload']}", "duplicate": False} for j in body["jobs"]]}, status=201
+                )
+            return web.json_response({"id": f"id-{body['payload']}", "duplicate": False}, status=201)
+
+        self.reply = reply
+
+        def run_checks() -> None:
+            with Client(self.url, token="test", retries=0) as c:
+                # 1. Inject KeyboardInterrupt inside call_soon_threadsafe: wake flag must NOT stick.
+                orig_wake = c._loop.call_soon_threadsafe
+                fired = False
+
+                def fail_once(*args: Any, **kwargs: Any) -> Any:
+                    nonlocal fired
+                    if not fired:
+                        fired = True
+                        raise KeyboardInterrupt("injected wake failure")
+                    return orig_wake(*args, **kwargs)
+
+                with patch.object(c._loop, "call_soon_threadsafe", side_effect=fail_once):
+                    with self.assertRaises(KeyboardInterrupt):
+                        c.enqueue("q", "aborted-wake")
+                # Other threads (and this one) must still wake and enqueue cleanly.
+                other_res: list[Enqueued] = []
+                t = threading.Thread(target=lambda: other_res.append(c.enqueue("q", "after-wake-fail")))
+                t.start()
+                t.join(timeout=2.0)
+                self.assertFalse(t.is_alive(), "other thread hung after call_soon_threadsafe exception")
+                self.assertEqual(other_res, [Enqueued("id-after-wake-fail", False)])
+
+                # 2. Inject KeyboardInterrupt after queuing and before lock.acquire():
+                #    the thread's lock must be replaced so later calls never see stale release / None.
+                orig_queues = c._enqueue_queues[0]
+
+                class InterruptAfterAppend(list):  # type: ignore[type-arg]
+                    def __init__(self) -> None:
+                        super().__init__()
+                        self.armed = True
+
+                    def append(self, item: Any) -> None:
+                        super().append(item)
+                        if self.armed:
+                            self.armed = False
+                            raise KeyboardInterrupt("injected between append and acquire")
+
+                c._enqueue_queues[0] = InterruptAfterAppend()
+                with self.assertRaises(KeyboardInterrupt):
+                    c.enqueue("q", "interrupted")
+                # Give the background loop time to resolve the queued waiter and release its old lock.
+                time.sleep(0.05)
+                # Subsequent calls on this exact same thread must wait for their own answers.
+                for i in range(4):
+                    ans = c.enqueue("q", f"ok-{i}")
+                    self.assertEqual(ans, Enqueued(f"id-ok-{i}", False))
+                _ = orig_queues
+
+        await asyncio.to_thread(run_checks)
+
+    async def test_timed_out_stop_with_stuck_sync_handler_reports_once_and_clears_running(self) -> None:
+        served = False
+        started = threading.Event()
+        release = threading.Event()
+        errors: list[tuple[Exception, object]] = []
+
+        async def reply(req: web.Request) -> web.Response:
+            nonlocal served
+            if req.path == "/v1/next":
+                return refused("not_found", 404)
+            if req.path == "/v1/claim":
+                if not served:
+                    served = True
+                    return web.json_response({"jobs": [claim(1)]})
+                return web.json_response({"jobs": []})
+            return web.json_response({"ok": True})
+
+        self.reply = reply
+        worker = AsyncWorker(
+            self.client,
+            ["test"],
+            concurrency=1,
+            on_error=lambda err, job: errors.append((err, job)),
+        )
+
+        @worker.handler("test")
+        def stuck(v: int, ctx: Context) -> int:
+            started.set()
+            release.wait(5)
+            return v
+
+        await worker.start()
+        await asyncio.to_thread(started.wait, 5)
+        self.assertTrue(started.is_set())
+        await worker.stop(0.1)
+        self.assertEqual(worker.running, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0][0], WorkerStoppedError)
+        # Unblock the stuck sync handler and give the loop a turn: must NOT report a second time.
+        release.set()
+        await asyncio.sleep(0.1)
+        self.assertEqual(worker.running, 0)
+        self.assertEqual(len(errors), 1)
+
+    async def test_sync_handlers_run_concurrently_above_one_thread(self) -> None:
+        served = False
+        barrier = threading.Barrier(2, timeout=2.0)
+        results: list[int] = []
+
+        async def reply(req: web.Request) -> web.Response:
+            nonlocal served
+            if req.path == "/v1/next":
+                return refused("not_found", 404)
+            if req.path == "/v1/claim":
+                if not served:
+                    served = True
+                    return web.json_response({"jobs": [claim(1), claim(2)]})
+                return web.json_response({"jobs": []})
+            if req.path == "/v1/complete":
+                return web.json_response({"results": [{"ok": True} for _ in self.bodies[-1]["jobs"]]})
+            return web.json_response({"ok": True})
+
+        self.reply = reply
+        done = asyncio.Event()
+        worker = AsyncWorker(self.client, ["test"], concurrency=2, on_error=lambda *_: None)
+
+        @worker.handler("test")
+        def two_at_once(v: int, ctx: Context) -> int:
+            barrier.wait()
+            results.append(v)
+            if len(results) == 2:
+                loop.call_soon_threadsafe(done.set)
+            return v
+
+        loop = asyncio.get_running_loop()
+        await worker.start()
+        await asyncio.wait_for(done.wait(), timeout=3)
+        await worker.stop(2)
+        self.assertEqual(sorted(results), [1, 2])
+
+    async def test_sync_fast_path_skips_complete_when_cancelled(self) -> None:
+        served = False
+        started = threading.Event()
+        cancelled_sent = threading.Event()
+        completes = 0
+
+        async def reply(req: web.Request) -> web.Response:
+            nonlocal served, completes
+            if req.path == "/v1/next":
+                return refused("not_found", 404)
+            if req.path == "/v1/claim":
+                if not served:
+                    served = True
+                    c = claim(1)
+                    c["lease_until"] = int(time.time() * 1000) + 1200
+                    return web.json_response({"jobs": [c]})
+                return web.json_response({"jobs": []})
+            if req.path.endswith("/heartbeat"):
+                cancelled_sent.set()
+                return web.json_response({"cancelled": True})
+            if req.path == "/v1/complete" or req.path.endswith("/complete"):
+                completes += 1
+                return web.json_response({"results": [{"ok": True}]})
+            return web.json_response({"ok": True})
+
+        self.reply = reply
+        finished = threading.Event()
+        worker = AsyncWorker(self.client, ["test"], concurrency=1, lease_ms=1000, on_error=lambda *_: None)
+
+        @worker.handler("test")
+        def handle(v: int, ctx: Context) -> str:
+            started.set()
+            # Wait until heartbeat delivers cancellation, then return normally without raising.
+            cancelled_sent.wait(3)
+            time.sleep(0.05)
+            finished.set()
+            return "should-not-complete"
+
+        await worker.start()
+        await asyncio.to_thread(finished.wait, 4)
+        await asyncio.sleep(0.1)
+        await worker.stop(2)
+        self.assertTrue(cancelled_sent.is_set())
+        self.assertEqual(completes, 0, "fast path completed a cancelled job")
+
+    async def test_non_repeatable_request_is_not_retried_after_timeout(self) -> None:
+        async def reply(req: web.Request) -> web.Response:
+            if self.calls[req.path] == 1:
+                await asyncio.sleep(0.4)
+            return web.json_response({"id": "1", "duplicate": False}, status=201)
+
+        self.reply = reply
+        async with AsyncClient(self.url, token="test", timeout=0.08, retries=2) as client:
+            with self.assertRaises(SystoleError) as caught:
+                await client.enqueue("q", 1)
+            self.assertEqual(caught.exception.code, "network")
+            self.assertTrue(caught.exception.outcome_unknown)
+            self.assertEqual(self.calls["/v1/jobs"], 1)
+
+
 class Units(unittest.IsolatedAsyncioTestCase):
     def test_token_controls(self) -> None:
         for token in ("test\n", "test\t", "test\x7f", "test\x85"):
@@ -849,6 +1362,23 @@ class Units(unittest.IsolatedAsyncioTestCase):
 
             events = [item async for item in parse_events(chunks())]
             self.assertEqual(events, [("ready", {"queue": "é"}), ("refresh", {})])
+
+    async def test_event_data_limit(self) -> None:
+        line = b"data: " + b"x" * (16 * 1024) + b"\n"
+
+        async def ok_chunks() -> AsyncIterator[bytes]:
+            for _ in range(8):
+                yield b'event: ready\ndata: {"queue":"mail"}\n\n'
+
+        self.assertEqual(len([item async for item in parse_events(ok_chunks())]), 8)
+
+        async def huge_chunks() -> AsyncIterator[bytes]:
+            for _ in range(5):
+                yield line
+
+        with self.assertRaises(SystoleError) as caught:
+            _ = [item async for item in parse_events(huge_chunks())]
+        self.assertEqual(caught.exception.code, "unexpected_response")
 
     def test_webhook(self) -> None:
         body = '{"id":"1","queue":"q","name":"mail","attempt":1,"payload":"é"}'.encode()

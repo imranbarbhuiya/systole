@@ -30,6 +30,21 @@ test("an event line without an end stops the stream", () => {
   assert.throws(() => parser.push(" "), /too long/);
 });
 
+test("an event with too many data lines stops the stream", () => {
+  const parser = new EventParser();
+  const line = `data: ${"x".repeat(16 * 1024 - 1)}\n`;
+  // Completed events separated by blank lines reset the counter.
+  for (let i = 0; i < 8; i++) parser.push(`${line}\n`);
+  // Unfinished data lines exceeding 64 KiB throw.
+  for (let i = 0; i < 4; i++) parser.push(line);
+  assert.throws(() => parser.push("data: x\n"), /too large/);
+  // Multi-byte characters count UTF-8 bytes, not UTF-16 code units.
+  const utf8Parser = new EventParser();
+  const emojiLine = `data: ${"🎉".repeat(4 * 1024 - 1)}\n`; // 16380 B UTF-8, 8190 UTF-16 code units
+  for (let i = 0; i < 4; i++) utf8Parser.push(emojiLine);
+  assert.throws(() => utf8Parser.push(`data: ${"x".repeat(20)}\n`), /too large/);
+});
+
 test("webhooks need the right secret, body, id and time", async () => {
   const key = Buffer.from("a very secret key of some length");
   const secret = `whsec_${key.toString("base64")}`;
@@ -192,6 +207,115 @@ test("NetPool enforces maxBodyBytes for Content-Length, chunked and EOF bodies",
       mode = m;
       await assert.rejects(pool.request("GET", "/v1/queues", undefined, 2000), /exceeds 32768 bytes/);
     }
+  } finally {
+    for (const s of sockets) s.destroy();
+    server.close();
+  }
+});
+
+test("NetPool drops an idle socket that sends unexpected data", async () => {
+  const sockets = new Set<net.Socket>();
+  let connections = 0;
+  let firstSock!: net.Socket;
+  let firstClosed!: () => void;
+  const firstClosedPromise = new Promise<void>((r) => { firstClosed = r; });
+  const server = net.createServer((sock) => {
+    sockets.add(sock);
+    connections++;
+    if (connections === 1) {
+      firstSock = sock;
+      sock.once("close", () => firstClosed());
+    }
+    sock.on("error", () => {});
+    sock.once("close", () => sockets.delete(sock));
+    sock.on("data", () => {
+      sock.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as net.AddressInfo;
+  const pool = new NetPool(net, "127.0.0.1", port, `127.0.0.1:${port}`, "", undefined, 30_000);
+  try {
+    const first = await pool.request("GET", "/v1/health", undefined, 2000);
+    assert.equal(first.status, 200);
+    // Socket is now idle in the pool; push unsolicited bytes from the server.
+    firstSock.write("UNSOLICITED\r\n");
+    const closedInTime = await Promise.race([
+      firstClosedPromise.then(() => true),
+      new Promise<boolean>((r) => setTimeout(() => r(false), 500)),
+    ]);
+    assert.equal(closedInTime, true, "pool did not close idle socket after unexpected data");
+    const second = await pool.request("GET", "/v1/health", undefined, 2000);
+    assert.equal(second.status, 200);
+    assert.equal(second.text, "{}");
+    assert.equal(connections, 2, "pool must open a fresh socket after dropping tainted idle socket");
+  } finally {
+    for (const s of sockets) s.destroy();
+    server.close();
+  }
+});
+
+test("NetPool reads an EOF-delimited body on Connection: close", async () => {
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.setNoDelay(true);
+    sock.on("error", () => {});
+    sock.once("close", () => sockets.delete(sock));
+    sock.on("data", () => {
+      sock.write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"ok\":");
+      setTimeout(() => {
+        sock.write("true}");
+        sock.end();
+      }, 15);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as net.AddressInfo;
+  const pool = new NetPool(net, "127.0.0.1", port, `127.0.0.1:${port}`, "", undefined, 30_000);
+  try {
+    const res = await pool.request("GET", "/v1/health", undefined, 2000);
+    assert.equal(res.status, 200);
+    assert.equal(res.text, '{"ok":true}');
+  } finally {
+    for (const s of sockets) s.destroy();
+    server.close();
+  }
+});
+
+test("NetPool reads a Content-Length body after a head split over packets", async () => {
+  const sockets = new Set<net.Socket>();
+  let connections = 0;
+  let reqs = 0;
+  const server = net.createServer((sock) => {
+    sockets.add(sock);
+    connections++;
+    sock.setNoDelay(true);
+    sock.on("error", () => {});
+    sock.once("close", () => sockets.delete(sock));
+    sock.on("data", () => {
+      reqs++;
+      if (reqs === 1) {
+        // Packet 1: partial head; packet 2: rest of head + partial body; packet 3: rest of body.
+        sock.write("HTTP/1.1 200 OK\r\nContent-");
+        setTimeout(() => sock.write('Length: 11\r\n\r\n{"ok":'), 15);
+        setTimeout(() => sock.write("true}"), 30);
+      } else {
+        sock.write('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}');
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as net.AddressInfo;
+  const pool = new NetPool(net, "127.0.0.1", port, `127.0.0.1:${port}`, "", undefined, 30_000);
+  try {
+    const res1 = await pool.request("GET", "/v1/health", undefined, 2000);
+    assert.equal(res1.status, 200);
+    assert.equal(res1.text, '{"ok":true}');
+    const res2 = await pool.request("GET", "/v1/health", undefined, 2000);
+    assert.equal(res2.status, 200);
+    assert.equal(res2.text, "{}");
+    assert.equal(connections, 1, "keep-alive socket should be reused after split head + body");
   } finally {
     for (const s of sockets) s.destroy();
     server.close();

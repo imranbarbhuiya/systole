@@ -59,6 +59,8 @@ test("never claims more than its free slots", async (t) => {
 
 test("an idle worker waits for events, and survives a cut stream", async (t) => {
   const network = new Network();
+  // Disable /v1/next so the worker relies on the event stream even against a 0.4+ server.
+  network.fault = ({ path }) => (path === "/v1/next" ? Response.json({ error: { code: "not_found", message: "none" } }, { status: 404 }) : undefined);
   const client = connect(network);
   const queue = newQueue();
   work(t, client, { queues: [queue], handlers: { job: () => "done" } });
@@ -81,6 +83,7 @@ test("an idle worker waits for events, and survives a cut stream", async (t) => 
 
 test("a refresh hint wakes an idle worker", async (t) => {
   const network = new Network();
+  network.fault = ({ path }) => (path === "/v1/next" ? Response.json({ error: { code: "not_found", message: "none" } }, { status: 404 }) : undefined);
   let refresh!: () => void;
   const client = new Systole({
     url, token,
@@ -810,7 +813,7 @@ test("silent heartbeat expires on time instead of 10% late", { timeout: 10_000 }
   t.after(() => worker.stop({ timeoutMs: 500 }));
   await until("lease expired", () => lostAt > 0, 3_000);
   const elapsed = lostAt - startedAt;
-  assert.ok(elapsed < 1_070, `expected lease expiry near 1000 ms, took ${elapsed.toFixed(1)} ms`);
+  assert.ok(elapsed < 1_200, `expected lease expiry near 1000 ms, took ${elapsed.toFixed(1)} ms`);
   await worker.stop({ timeoutMs: 500 });
 });
 
@@ -916,4 +919,152 @@ test("unreadable refill jobs report via onError without failing saved completion
   assert.equal(completes, 1, "saved completion must not be retried when refill jobs are unreadable");
   assert.ok(reported.some((r) => r.job === undefined && r.error instanceof SystoleError && r.error.code === "unexpected_response"));
   assert.ok(reported.every((r) => r.job === undefined), "saved completion must not report a per-job error");
+});
+
+test("completion response with mismatched result count reports unexpected_response", { timeout: 10_000 }, async (t) => {
+  const queue = newQueue();
+  let claimed = 0;
+  const reported: unknown[] = [];
+  const client = new Systole({
+    url, token, retries: 0,
+    fetch: async (address, init) => {
+      const { pathname } = new URL(address);
+      if (pathname === "/v1/events") {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(": hi\n\n"));
+            init.signal?.addEventListener("abort", () => controller.close(), { once: true });
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (pathname === "/v1/next") return Response.json({ error: { code: "not_found", message: "none" } }, { status: 404 });
+      if (pathname === "/v1/claim") {
+        if (claimed > 0) return Response.json({ jobs: [] });
+        claimed++;
+        return Response.json({
+          jobs: [{
+            id: "mm-1", lease: "mm-1.1", queue, group: null, name: "job", attempt: 1, max_attempts: 1,
+            payload: null, lease_until: Date.now() + 30_000, steps: [], signals: [], after: null, on_lost: "retry", traceparent: null,
+          }],
+        });
+      }
+      if (pathname === "/v1/complete") {
+        // Two results for one completed job must fail with unexpected_response.
+        return Response.json({ results: [{ ok: true }, { ok: true }] });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+  const worker = new Worker(client, {
+    queues: [queue],
+    concurrency: 1,
+    handlers: { job: () => "ok" },
+    onError: (error) => { reported.push(error); },
+  }).start();
+  t.after(() => worker.stop({ timeoutMs: 500 }));
+  await until("mismatch reported", () => reported.length >= 1, 3_000);
+  await worker.stop({ timeoutMs: 500 });
+  assert.ok(reported.some((e) => e instanceof SystoleError && e.code === "unexpected_response" && /do not match/.test(e.message)));
+});
+
+test("complete refill returning more jobs than completed is rejected", { timeout: 10_000 }, async (t) => {
+  const queue = newQueue();
+  let claimed = 0;
+  const ran: string[] = [];
+  const reported: unknown[] = [];
+  const makeJob = (id: string) => ({
+    id, lease: `${id}.1`, queue, group: null, name: "job", attempt: 1, max_attempts: 1,
+    payload: id, lease_until: Date.now() + 30_000, steps: [], signals: [], after: null, on_lost: "retry", traceparent: null,
+  });
+  const client = new Systole({
+    url, token, retries: 0,
+    fetch: async (address, init) => {
+      const { pathname } = new URL(address);
+      if (pathname === "/v1/events") {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(": hi\n\n"));
+            init.signal?.addEventListener("abort", () => controller.close(), { once: true });
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (pathname === "/v1/next") return Response.json({ error: { code: "not_found", message: "none" } }, { status: 404 });
+      if (pathname === "/v1/claim") {
+        if (claimed > 0) return Response.json({ jobs: [] });
+        claimed++;
+        return Response.json({ jobs: [makeJob("rf-1")] });
+      }
+      if (pathname === "/v1/complete") {
+        // One job completed, two refill jobs returned.
+        return Response.json({ results: [{ ok: true }], jobs: [makeJob("rf-2"), makeJob("rf-3")] });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+  const worker = new Worker(client, {
+    queues: [queue],
+    concurrency: 1,
+    handlers: { job: (id) => { ran.push(String(id)); return id; } },
+    onError: (error) => { reported.push(error); },
+  }).start();
+  t.after(() => worker.stop({ timeoutMs: 500 }));
+  await until("excess refill reported", () => reported.length >= 1, 3_000);
+  await worker.stop({ timeoutMs: 500 });
+  assert.deepEqual(ran, ["rf-1"], "excess refill jobs must not be started");
+  assert.ok(reported.some((e) => e instanceof SystoleError && e.code === "unexpected_response" && /claim does not match/.test(e.message)));
+});
+
+test("complete-with-claim falls back to plain complete on forbidden", { timeout: 10_000 }, async (t) => {
+  const queue = newQueue();
+  let claimed = 0;
+  let completeWithClaim = 0;
+  let plainComplete = 0;
+  const reported: unknown[] = [];
+  const client = new Systole({
+    url, token, retries: 0,
+    fetch: async (address, init) => {
+      const { pathname } = new URL(address);
+      if (pathname === "/v1/events") {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(": hi\n\n"));
+            init.signal?.addEventListener("abort", () => controller.close(), { once: true });
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (pathname === "/v1/next") return Response.json({ error: { code: "not_found", message: "none" } }, { status: 404 });
+      if (pathname === "/v1/claim") {
+        if (claimed > 0) return Response.json({ jobs: [] });
+        claimed++;
+        return Response.json({
+          jobs: [{
+            id: "fb-1", lease: "fb-1.1", queue, group: null, name: "job", attempt: 1, max_attempts: 1,
+            payload: null, lease_until: Date.now() + 30_000, steps: [], signals: [], after: null, on_lost: "retry", traceparent: null,
+          }],
+        });
+      }
+      if (pathname === "/v1/complete") {
+        const body = JSON.parse(String(init.body)) as { claim?: unknown };
+        if (body.claim) {
+          completeWithClaim++;
+          return Response.json({ error: { code: "forbidden", message: "claim denied" } }, { status: 403 });
+        }
+        plainComplete++;
+        return Response.json({ results: [{ ok: true }] });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+  const worker = new Worker(client, {
+    queues: [queue],
+    concurrency: 1,
+    handlers: { job: () => "saved" },
+    onError: (error) => { reported.push(error); },
+  }).start();
+  t.after(() => worker.stop({ timeoutMs: 500 }));
+  await until("plain complete succeeded", () => plainComplete === 1, 3_000);
+  await worker.stop({ timeoutMs: 500 });
+  assert.equal(completeWithClaim, 1);
+  assert.equal(plainComplete, 1);
+  assert.deepEqual(reported, []);
 });

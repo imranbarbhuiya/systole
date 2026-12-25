@@ -5,6 +5,7 @@ import os
 import threading
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from concurrent.futures import CancelledError
+from contextvars import Context as ContextVars
 from datetime import datetime
 from functools import wraps
 from typing import Any, Concatenate, Literal, ParamSpec, Self, TypeVar, Unpack
@@ -374,8 +375,8 @@ class Client:
         self._shutdown = asyncio.Event()
         self._enqueue_queues: list[list[SyncWaiter[Enqueued]]] = [[], []]
         self._enqueue_wake = [False, False]
-        self._client._batches[0]._drain_sync = lambda busy: self._drain_sync_queue(0, busy)
-        self._client._batches[1]._drain_sync = lambda busy: self._drain_sync_queue(1, busy)
+        self._client._batches[0]._drain_sync = lambda: self._drain_sync_queue(0)
+        self._client._batches[1]._drain_sync = lambda: self._drain_sync_queue(1)
         self._local = threading.local()
         self._thread = threading.Thread(target=self._serve, name="systole", daemon=True)
         self._thread.start()
@@ -399,15 +400,13 @@ class Client:
         if q0 or q1:
             error = SystoleError("network", "Client closed before receiving a reply")
             for waiter in (*q0, *q1):
-                waiter.error = error
-                waiter.lock.release()
+                waiter.fail(error)
 
-    def _drain_sync_queue(self, keyed: int, has_in_flight: bool) -> list[SyncWaiter[Enqueued]] | None:
+    def _drain_sync_queue(self, keyed: int) -> list[SyncWaiter[Enqueued]] | None:
         with self._calls._lock:
             q = self._enqueue_queues[keyed]
             if not q:
-                if not has_in_flight:
-                    self._enqueue_wake[keyed] = False
+                self._enqueue_wake[keyed] = False
                 return None
             self._enqueue_queues[keyed] = []
             return q
@@ -442,24 +441,26 @@ class Client:
                 self._local.lock = lock
             waiter: SyncWaiter[Enqueued] = SyncWaiter(raw, lock)
             keyed = 1 if body.get("unique_key") is not None else 0
-            with self._calls._lock:
-                if self._calls._closed or self._loop.is_closed():
-                    raise RuntimeError("Client closed")
-                self._enqueue_queues[keyed].append(waiter)
-                if not self._enqueue_wake[keyed]:
-                    self._enqueue_wake[keyed] = True
-                    self._loop.call_soon_threadsafe(self._client._batches[keyed]._start)
             try:
-                lock.acquire()
+                with self._calls._lock:
+                    if self._calls._closed or self._loop.is_closed():
+                        raise RuntimeError("Client closed")
+                    if not self._enqueue_wake[keyed]:
+                        self._loop.call_soon_threadsafe(self._client._batches[keyed]._start, context=ContextVars())
+                        self._enqueue_wake[keyed] = True
+                    self._enqueue_queues[keyed].append(waiter)
+                while not waiter.done:
+                    lock.acquire()
             except BaseException:
-                # The in-flight waiter still owns this lock; give this thread a fresh one.
+                # The waiter may already be queued with this lock; give this thread a fresh one.
                 fresh = threading.Lock()
                 fresh.acquire()
                 self._local.lock = fresh
                 raise
             if waiter.error is not None:
                 raise waiter.error
-            assert waiter.result is not None
+            if waiter.result is None:
+                raise SystoleError("network", "Client received no answer for enqueued job")
             answer = waiter.result
         except BaseException as error:
             if span is not None:

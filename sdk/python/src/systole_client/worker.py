@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import inspect
 import logging
 import os
@@ -10,6 +11,7 @@ import signal
 import threading
 import traceback
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import Context as ContextVars, ContextVar, copy_context
@@ -118,7 +120,7 @@ class AsyncWorker:
         self._handlers: dict[str, Handler | AsyncHandler] = {}
         self._handler_kind: dict[str, int] = {}  # 0=sync, 1=async, 2=unwrapped-async
         self._sync_work: queue.SimpleQueue[
-            tuple[Run, Callable[[], object], ContextVars | None] | None
+            tuple[Run, Callable[[], object], ContextVars] | None
         ] = queue.SimpleQueue()
         self._sync_done: list[tuple[Run, object, BaseException | None]] = []
         self._sync_done_lock = threading.Lock()
@@ -126,6 +128,10 @@ class AsyncWorker:
         self._sync_threads: list[threading.Thread] = []
         self._sync_idle = threading.Semaphore(0)
         self._sync_waiters: dict[Run, asyncio.Future[object]] = {}
+        self._sync_atexit: Callable[[], None] | None = None
+        self._exiting = False
+        self._base_context: ContextVars = copy_context()
+        self._sync_base_context: ContextVars = copy_context()
         self._claim_prefix = wire.encode({"queues": self._queues, "worker": self.name, "lease_ms": self._lease_ms})[:-1] + b',"limit":'
         self._refilling = False
         self._waiting = False
@@ -172,10 +178,15 @@ class AsyncWorker:
     async def __aexit__(self, *exc: object) -> None:
         await self.stop()
 
-    async def start(self) -> Self:
+    async def start(self, *, _base_context: ContextVars | None = None) -> Self:
         if self._shutdown is not None:
             raise RuntimeError("A stopped worker cannot start again")
         if not self._claiming and not self._stopping.is_set():
+            base = _base_context if _base_context is not None else copy_context()
+            self._base_context = base
+            sync_base = base.copy()
+            sync_base.run(_active_worker.set, self)
+            self._sync_base_context = sync_base
             self._stream = asyncio.create_task(self._supervise(self._listen))
             self._claiming = asyncio.create_task(self._supervise(self._claim_loop))
         return self
@@ -189,11 +200,11 @@ class AsyncWorker:
                 self._report(error)
                 self._request_stop(0)
 
-    async def run(self) -> None:
+    async def run(self, *, _base_context: ContextVars | None = None) -> None:
         """Serve until stopped. In the main thread, SIGINT and SIGTERM request a clean stop."""
         loop = asyncio.get_running_loop()
         with _signals(lambda: loop.call_soon_threadsafe(self._stopping.set)):
-            await self.start()
+            await self.start(_base_context=_base_context)
             try:
                 await self._stopping.wait()
             finally:
@@ -251,6 +262,10 @@ class AsyncWorker:
                     run.close(reason)
                     if task is not None:
                         task.cancel()
+                    else:
+                        self._runs.pop(run, None)
+                if not self._runs:
+                    self._runs_empty.set()
                 done.cancel()
         try:
             await done
@@ -336,7 +351,6 @@ class AsyncWorker:
             self._arm_lease_timer(earliest)
 
     def _sync_worker_loop(self) -> None:
-        _active_worker.set(self)
         work = self._sync_work
         lock = self._sync_done_lock
         idle = self._sync_idle
@@ -350,10 +364,7 @@ class AsyncWorker:
             result: object = None
             error: BaseException | None = None
             try:
-                if ctx_vars is None:
-                    result = invoke()
-                else:
-                    result = ctx_vars.run(invoke)
+                result = ctx_vars.run(invoke)
             except BaseException as exc:  # noqa: BLE001 - hand off every handler exit cleanly
                 error = exc
             with lock:
@@ -361,23 +372,39 @@ class AsyncWorker:
                 if not self._sync_done_wake:
                     self._sync_done_wake = True
                     try:
-                        loop.call_soon_threadsafe(self._drain_sync_done)
+                        loop.call_soon_threadsafe(self._drain_sync_done, context=ContextVars())
                     except RuntimeError:
                         pass
             idle.release()
 
-    def _submit_sync(self, run: Run, invoke: Callable[[], object], ctx_vars: ContextVars | None) -> None:
+    def _submit_sync(self, run: Run, invoke: Callable[[], object], ctx_vars: ContextVars) -> None:
+        if self._exiting:
+            return
         self._sync_work.put((run, invoke, ctx_vars))
         if not self._sync_idle.acquire(blocking=False) and len(self._sync_threads) < self._concurrency:
+            if self._sync_atexit is None:
+                ref = weakref.ref(self)
+
+                def _on_exit() -> None:
+                    worker = ref()
+                    if worker is not None:
+                        worker._exiting = True
+                        worker._stop_sync_threads()
+
+                self._sync_atexit = _on_exit
+                atexit.register(_on_exit)
             t = threading.Thread(
                 target=self._sync_worker_loop,
                 name=f"systole-job-{len(self._sync_threads)}",
-                daemon=False,
+                daemon=True,
             )
             self._sync_threads.append(t)
             t.start()
 
     def _stop_sync_threads(self) -> None:
+        if self._sync_atexit is not None:
+            atexit.unregister(self._sync_atexit)
+            self._sync_atexit = None
         for _ in self._sync_threads:
             self._sync_work.put(None)
         self._sync_threads.clear()
@@ -413,6 +440,8 @@ class AsyncWorker:
                     else:
                         waiter.set_result(result)
                 continue
+            if run not in self._runs:
+                continue  # Abandoned when stop() timed out; already closed and reported.
             if (
                 error is None
                 and not inspect.isawaitable(result)
@@ -516,10 +545,9 @@ class AsyncWorker:
             ):
                 self._runs[run] = None
                 self._arm_lease_timer(run.next_tick)
-                ctx_vars = None if self._blocking_callback else copy_context()
-                self._submit_sync(run, partial(cast(Handler, fn), job.payload, Context(run)), ctx_vars)
+                self._submit_sync(run, partial(cast(Handler, fn), job.payload, Context(run)), self._sync_base_context.copy())
             else:
-                self._runs[run] = self._loop.create_task(self._execute(run))
+                self._runs[run] = self._loop.create_task(self._execute(run), context=self._base_context.copy())
                 self._arm_lease_timer(run.next_tick)
 
     def _refill(self, count: int) -> tuple[bytes, Callable[[list[Claim] | None, Exception | None], None]] | None:
@@ -802,12 +830,13 @@ class Worker:
         self.stop()
 
     def start(self) -> Self:
-        self._calls.call(self._worker.start())
+        self._calls.call(self._worker.start(_base_context=copy_context()))
         return self
 
     def run(self) -> None:
+        base = copy_context()
         with _signals(lambda: self._calls.loop.call_soon_threadsafe(self._worker._stopping.set)):
-            self._calls.call(self._worker.run())
+            self._calls.call(self._worker.run(_base_context=base))
 
     def stop(self, timeout: float = 25) -> None:
         self._calls.call(self._worker.stop(timeout))

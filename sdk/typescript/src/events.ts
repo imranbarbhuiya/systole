@@ -1,10 +1,11 @@
 import type { Transport } from "./http.ts";
-import { decode, type Json } from "./json.ts";
+import { byteLength, decode, type Json } from "./json.ts";
 import { backoff, delay, monotonic } from "./time.ts";
 
 const MAX_LIST = 7_000;
 /** The server's events are far shorter. */
 const MAX_LINE = 64 * 1024;
+const MAX_EVENT = 64 * 1024;
 
 export interface ServerEvent {
   event: string;
@@ -16,6 +17,7 @@ export class EventParser {
   #buffer = "";
   #event = "";
   #data: string[] = [];
+  #dataBytes = 0;
 
   push(text: string): ServerEvent[] {
     this.#buffer += text;
@@ -24,6 +26,7 @@ export class EventParser {
     for (let match; (match = /\r\n|\n|\r(?!$)/.exec(this.#buffer)) !== null; ) {
       const line = this.#buffer.slice(0, match.index);
       this.#buffer = this.#buffer.slice(match.index + match[0].length);
+      if (line.length > MAX_LINE) throw new Error("the event stream sent a line that is too long");
       const event = this.#line(line);
       if (event) events.push(event);
     }
@@ -36,6 +39,7 @@ export class EventParser {
       const text = this.#data.join("\n");
       const event = this.#event;
       this.#data = [];
+      this.#dataBytes = 0;
       this.#event = "";
       if (text === "") return undefined;
       try {
@@ -48,7 +52,12 @@ export class EventParser {
     const field = colon < 0 ? line : line.slice(0, colon);
     const value = colon < 0 ? "" : line.slice(colon + 1).replace(/^ /, "");
     if (field === "event") this.#event = value;
-    if (field === "data") this.#data.push(value);
+    if (field === "data") {
+      const added = (this.#data.length > 0 ? 1 : 0) + byteLength(value);
+      if (this.#dataBytes + added > MAX_EVENT) throw new Error("the event stream sent an event that is too large");
+      this.#dataBytes += added;
+      this.#data.push(value);
+    }
     return undefined;
   }
 }

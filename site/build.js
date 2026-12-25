@@ -60,14 +60,13 @@ page("/404", "Failed for good", missing(), { noindex: true });
 const clients = site.clients.filter((c) => existsSync(join(root, c.file)));
 const docs = [...site.docs, ...clients];
 const pages = Object.fromEntries([...docs.map((d) => [d.file, `/docs/${d.slug}`]), ["CHANGELOG.md", "/changes"], ["README.md", "/"]]);
-const clean = (text) => text.replaceAll("Node 22+, Bun and Deno", "Node 22+ and Bun").replaceAll("for Node, Bun and Deno", "for Node and Bun");
 const aside = (toc) => {
   const short = toc.filter((t) => toc.length < 28 || t.depth === 2);
   return `<aside><details><summary>On this page</summary><ul>${short.map((t) => `<li${t.depth === 3 ? ' class="d3"' : ""}><a href="#${t.id}">${t.html}</a></li>`).join("")}</ul></details></aside>`;
 };
 const from = (file) => `<p class="mute fine"><a href="${site.repo}/blob/main/${file}">${file}</a> in the repository. This page is made from it.</p>`;
 for (const d of docs) {
-  const text = clean(read(d.file)).replace(/^# .*/, `# ${clients.includes(d) ? `${d.name} client` : d.name}`), { html, toc } = render(text, d.file, pages);
+  const text = read(d.file).replace(/^# .*/, `# ${clients.includes(d) ? `${d.name} client` : d.name}`), { html, toc } = render(text, d.file, pages);
   const client = clients.includes(d);
   page(`/docs/${d.slug}`, client ? `${d.name} client` : d.name, `<div class="w page docs">${aside(toc)}<div class="prose">${html}${from(d.file)}</div></div>`, { description: client ? `Systole's ${d.name} package for background jobs. ${d.about}` : d.about });
   write(`docs/${d.slug}.md`, raw(text, d.file, pages));
@@ -75,7 +74,7 @@ for (const d of docs) {
 const row = (d) => `<a href="/docs/${d.slug}"><b>${d.name}</b><span>${d.about}</span></a>`;
 page("/docs", "Docs", `<div class="w page"><h1>Docs</h1><p class="lead">New here? <a href="/start">Start</a> takes a minute. An agent can read <a href="/llms.txt">llms.txt</a>.</p>
 <h2 class="h2 more">Clients</h2><div class="list">${clients.map(row).join("")}</div><h2 class="h2 more">The server</h2><div class="list">${site.docs.map(row).join("")}</div></div>`, { description: "The clients for each language, the HTTP API, webhooks, backups and metrics." });
-const changes = render(clean(read("CHANGELOG.md")), "CHANGELOG.md", pages);
+const changes = render(read("CHANGELOG.md"), "CHANGELOG.md", pages);
 page("/changes", "Changes", `<div class="w page"><div class="prose">${changes.html}</div></div>`, { description: "What each version of Systole changed." });
 
 // For machines, and for people in a terminal.

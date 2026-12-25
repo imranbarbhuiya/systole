@@ -101,6 +101,7 @@ async function postgres() {
 // Only the selected adapter belongs in this process's memory measurements.
 const driver = await (tool === 'systole' ? (await import('./systole.mjs')).systole(opts, handle) :
   tool.startsWith('bullmq') ? bull() : postgres())
+const cpu = () => { const { user, system } = process.cpuUsage(); return (user + system) / 1e6 }
 const rss = () => Math.round(process.memoryUsage.rss() / 1024)
 const idle = rss()
 const result = { idle }
@@ -112,9 +113,10 @@ else if (role === 'crash') {
   }
 } else if (role === 'work') {
   output('ready')
-  const start = performance.now()
+  const start = performance.now(), used = cpu()
   await driver.work(n)
   result.seconds = (performance.now() - start) / 1000
+  result.cpu = cpu() - used
   assert.equal(seen.size, n)
   assert.equal(await driver.count(), 0)
   result.verified = n
@@ -140,7 +142,9 @@ else if (role === 'crash') {
     return (performance.now() - start) / 1000
   }
   if (!rate) await send(0, warm)
+  const used = cpu()
   result.seconds = await send(rate ? 0 : warm, n)
+  result.cpu = cpu() - used
 }
 result.peak = process.resourceUsage().maxRSS
 // stdout can exceed the pipe buffer for raw samples. Wait for the write.

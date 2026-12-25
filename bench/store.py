@@ -9,6 +9,11 @@ import time
 from pathlib import Path
 
 SETTINGS = json.loads(Path("settings.json").read_text())
+SUITES = {
+    "tools": SETTINGS["tools"],
+    # The same server, driven by each of its clients and by plain HTTP.
+    "clients": {name: SETTINGS["tools"]["systole"] | spec for name, spec in SETTINGS["clients"].items()},
+}
 
 
 def docker(*args, **kw):
@@ -59,7 +64,7 @@ def size(store, image):
 class Store:
     def __init__(self, tool, image):
         self.tool = tool
-        self.config = SETTINGS["tools"][tool]
+        self.config = (SUITES["tools"] | SUITES["clients"])[tool]
         self.store = self.config["store"]
         self.spec = SETTINGS["stores"][self.store]
         self.image = image
@@ -135,15 +140,23 @@ class Store:
     def memory(self):
         return int(self.execute("cat", "/sys/fs/cgroup/memory.current")) // 1024
 
+    def cpu(self):
+        """Seconds of processor time the container has used."""
+        path = Path(f"/sys/fs/cgroup/system.slice/docker-{self.cid}.scope/cpu.stat")
+        # Reading it from the host costs the container nothing.
+        text = path.read_text() if path.exists() else self.execute("cat", "/sys/fs/cgroup/cpu.stat")
+        return int(dict(line.split() for line in text.splitlines())["usage_usec"]) / 1e6
+
     def disk(self):
         return int(self.execute("du", "-sk", self.spec["volume"]).split()[0])
 
     def command(self, role, n=0, c=1, batch=1, rate=0, warm=0, recovery=False):
         opts = {k: SETTINGS[k] for k in ("pad", "pool", "riverFetchCooldownMs", "notify", "burstWhenBatchFull")}
-        opts.update(tool=self.tool, port=self.port, token=self.token, role=role, n=n,
+        opts.update(tool=self.config.get("adapter", self.tool), port=self.port, token=self.token, role=role, n=n,
                     c=c, batch=batch, rate=rate, warm=warm, recovery=recovery)
-        return (["./driver"] if self.config.get("go") else ["node", "driver.mjs"]) + [json.dumps(opts)]
+        return self.config.get("command", ["node", "driver.mjs"]) + [json.dumps(opts)]
 
     def run(self, *args, **kw):
+        before = self.cpu()
         output = subprocess.check_output(self.command(*args, **kw), timeout=SETTINGS["timeout"])
-        return json.loads(output.splitlines()[-1])
+        return json.loads(output.splitlines()[-1]) | {"serverCpu": self.cpu() - before}

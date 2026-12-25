@@ -8,6 +8,11 @@ permissions:
   contents: read
 jobs:
   compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each suite has a machine of its own. Compare within a suite only.
+        suite: [tools, clients]
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     defaults:
@@ -47,8 +52,15 @@ jobs:
           npm ci --ignore-scripts
           go build -mod=readonly -o driver .
           go test -mod=readonly -p 2 .
+      - name: Build the Python and Rust clients
+        if: matrix.suite == 'clients'
+        run: |
+          pipx run uv==0.14.0 venv -p 3.14 .venv
+          pipx run uv==0.14.0 pip install -p .venv/bin/python -r requirements.txt ../sdk/python
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --release --locked --manifest-path rust/Cargo.toml
       - name: Run on a single host
-        run: python3 run.py ${{ github.event_name == 'workflow_dispatch' && '--official' || '' }}
+        run: python3 run.py --suite ${{ matrix.suite }} ${{ github.event_name == 'workflow_dispatch' && '--official' || '' }}
       - name: Summarize
         if: always() && hashFiles('bench/out/host.json') != ''
         run: python3 report.py | tee out/results.md >> "$GITHUB_STEP_SUMMARY"
@@ -56,6 +68,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: queue-results
+          name: queue-results-${{ matrix.suite }}
           path: bench/out/
           if-no-files-found: error

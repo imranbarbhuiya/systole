@@ -9,7 +9,7 @@ import run from "../data/run.json";
 const dist = join(import.meta.dirname, "../dist"), root = join(import.meta.dirname, "../..");
 const files = readdirSync(dist, { recursive: true }).filter((f) => /\.(html|md|txt|js)$/.test(f) && !f.startsWith("fonts"));
 const read = (f) => readFileSync(join(dist, f), "utf8");
-const html = files.filter((f) => f.endsWith(".html"));
+const html = files.filter((f) => f.endsWith(".html") && f !== "demo.html"); // the demo is the dashboard, not a page of ours
 const words = (f) => read(f).replace(/<style>.*?<\/style>/s, "").replace(/<script\b.*?<\/script>/gs, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 
 test("every page has one h1, a title, a description and unique ids", () => {

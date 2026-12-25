@@ -77,7 +77,10 @@ section.s{margin-top:clamp(72px,9vw,128px)}
 .v{border-left:1px solid #262322;display:grid;grid-template-rows:repeat(4,1fr)}.v div{padding:10px 16px;border-top:1px solid #262322}.v div:first-child{border-top:0}
 .v dt{font-size:13.5px;line-height:1.3;color:#cfc6c2}.v dd{font:400 48px/1.1 var(--head);font-variant-numeric:tabular-nums}
 @media(max-width:640px){.js .mon{grid-template-columns:minmax(0,1fr)}.mon canvas{height:300px}.v{border-left:0;border-top:1px solid #262322;grid-template-rows:none;grid-template-columns:repeat(4,minmax(0,1fr))}.v div{border-top:0;padding:8px 4px 8px 9px}.v dt{font-size:12px}.v dd{font-size:30px}}
-.shot{margin-top:40px;border:1px solid #2e2c29}.shot img{display:block;width:100%;height:auto}.shot figcaption{padding:10px 14px;font-size:14px;color:var(--mute);border-top:1px solid #2e2c29}
+.shot{margin-top:40px;border:1px solid #2e2c29}.shot img{display:block;width:100%;height:auto}.screen{position:relative;overflow:hidden}.screen iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:#0b0a0a;opacity:0}[data-on] .screen iframe{opacity:1}[data-on] .screen :is(img,.try){visibility:hidden}
+.js .screen img{opacity:.42}.js .try{position:absolute;inset:0;display:grid;place-items:center;text-decoration:none;outline-offset:-6px}.try span{padding:14px 26px;font-size:18px;background:#c9142f;color:#fff}.try:hover span{background:#e0263f}
+.shot .ln-btn,.shot figcaption a{margin-left:14px;color:#f1eeec}
+.shot figcaption{padding:10px 14px;font-size:14px;color:var(--mute);border-top:1px solid #2e2c29}
 
 /* Code */
 pre{margin:0;background:var(--box);color:#f7ebe7;padding:18px 20px;overflow-x:auto;font-size:14px;line-height:1.62;tab-size:2;--c-foreground:#f7ebe7;--c-background:transparent;--c-token-constant:#ffc9a3;--c-token-string:#ffc9a3;--c-token-comment:#ab9c96;--c-token-keyword:#ff8d9b;--c-token-parameter:#f7ebe7;--c-token-function:#fff;--c-token-string-expression:#ffc9a3;--c-token-punctuation:#d3c4be;--c-token-link:#ff8d9b}
@@ -191,7 +194,7 @@ html::-webkit-scrollbar-thumb{min-height:90px;border:solid #0000;border-width:20
 .corpse.beat .gasp{animation:gasp 1.25s}@keyframes gasp{0%,7%{opacity:0}8%,40%{opacity:1}41%{opacity:0}}.corpse.beat .peek{animation:wide 1.25s}@keyframes wide{0%,5%{opacity:0}6%,52%{opacity:1}53%{opacity:0}}.corpse.beat .tag{animation:fling 1.25s}@keyframes fling{20%{transform:rotate(-64deg)}42%{transform:rotate(38deg)}60%{transform:rotate(-18deg)}80%{transform:rotate(8deg)}}}
 @media print{.spill{display:none}}
 @media(forced-colors:active){.bars i,.st,.kill{forced-color-adjust:none}}
-@media print{.blood,.blood-grip,.strip,.bar,.mon,.live,.sw,.copy,.btns,.nap,.poke,#toast,#states{display:none!important}
+@media print{.try,.blood,.blood-grip,.strip,.bar,.mon,.live,.sw,.copy,.btns,.nap,.poke,#toast,#states{display:none!important}
 :root,.night{color-scheme:light!important}.night{background:none;color:var(--ink);--redt:#c9142f;--mute:#6b5a56;padding:0}.night .in{color:var(--soft)}
 .st,.bars i,.dia,.rhythm{-webkit-print-color-adjust:exact;print-color-adjust:exact}
 pre,.cmd{background:none;color:#17110f;border:1px solid #b9aba6;white-space:pre-wrap;break-inside:avoid}pre span{color:#17110f!important}h2,h3{break-after:avoid}}

@@ -3,3 +3,5 @@ out/
 __pycache__/
 driver
 /systole
+rust/target/
+.venv/

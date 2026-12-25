@@ -162,5 +162,10 @@ dialog{border:1px solid var(--g2);background:var(--pa);color:var(--ink);padding:
 .dread[data-mood=no] .maw{display:block;animation:maw 1.5s both}@keyframes maw{0%,9%{opacity:0;transform:scale(.5,.1)}10%{opacity:1;transform:scale(.5,.1)}20%,54%{opacity:1;transform:scale(1.22,1.12)}64%{opacity:1;transform:scale(1,.25)}64.1%,to{opacity:0}}
 .dread[data-mood=no] .grit{animation:grit 1.5s both}@keyframes grit{0%,64%{opacity:0;transform:scaleY(.4)}64.1%{opacity:1;transform:scaleY(.4)}74%{transform:scale(1.1)}82%,to{opacity:1;transform:none}}
 .dread[data-mood=no] .bt{animation:lub .62s ease-in-out 1.5s 10}.dread[data-mood=no] .em circle{animation:em .62s ease-in-out 12}@keyframes em{50%{transform:scale(1.5)}}}
+/* The page's scrollbar bleeds: a thin trail above, a fat drop to drag, a pool at the end. It is still the browser's own scrollbar. */
+@media(hover:hover) and (pointer:fine) and (forced-colors:none){html::-webkit-scrollbar{width:16px;background:var(--pa)}
+html::-webkit-scrollbar-track{background:url(/pool.svg) bottom/16px 12px no-repeat var(--pa)}html::-webkit-scrollbar-track-piece:start{background:linear-gradient(90deg,#0000 5px,#8f0d20 5px 11px,#0000 11px)}
+html::-webkit-scrollbar-thumb{min-height:90px;border:solid #0000;border-width:20px 0 48px;border-image:url(/blood.svg) 20 0 48 fill}
+@supports not selector(::-webkit-scrollbar){html{scrollbar-color:#c9142f var(--pa)}}}
 @media(forced-colors:active){.bars i,.st,.kill{forced-color-adjust:none}}
 @media print{.strip,.night,.sw,#toast{display:none}}

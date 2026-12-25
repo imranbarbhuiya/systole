@@ -292,10 +292,12 @@ const lines = [
   "I'm Dia, short for diastole. The part between two beats.",
   "Systole does the pushing. I do the resting. A heart needs both.",
   "at rest, a heart spends more time on me than on the work. think about that.",
-  "I know somebody at blood-lang.org. hold → there too.",
+  "Dia knows somebody at blood-lang.org. hold → there too.",
   "I remember every job. it's only one file.",
   "zzz",
 ];
+// An arrow in a line is drawn as the key to press.
+const key = Object.assign(document.createElement("kbd"), { innerHTML: '<span aria-hidden="true">→</span><span class="sr">right arrow</span>' });
 let line = 0, dozing = 0, pokes = 0, angry = false;
 nap.disabled = false;
 // Poke it too often and the other Dia looks out for a moment.
@@ -321,7 +323,7 @@ async function snap() {
 nap.addEventListener("click", () => {
   if (angry) return;
   if (++pokes === 5 && !root.hasAttribute("data-rest")) { snap().catch(() => { angry = false; }); return; }
-  says.textContent = lines[line];
+  says.replaceChildren(...lines[line].split("→").flatMap((t, i) => (i ? [key, t] : [t])));
   napper.dataset.mood = line === lines.length - 1 ? "sleep" : line % 3 === 2 ? "happy" : "awake";
   line = (line + 1) % lines.length;
   found("waiting");

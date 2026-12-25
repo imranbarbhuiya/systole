@@ -1,0 +1,27 @@
+# The website
+
+[systole.parbez.me](https://systole.parbez.me), a static site on Cloudflare Workers.
+
+```sh
+bun install
+bun run dev      # builds, then serves it like Cloudflare does
+bun run build && bun test
+```
+
+It is built from the rest of the repository, so most changes need nothing here:
+
+| What | Comes from |
+|---|---|
+| Benchmark charts and ranks | The newest `bench/results/v*.md` |
+| Docs | `docs/*.md` and the clients' READMEs. A new client is listed once `sdk/<name>/README.md` exists, if `site.js` knows it |
+| Changes | `CHANGELOG.md` |
+| The strip and the monitor | `data/run.json`. Record a new one with `node scripts/record.mjs path/to/systole` |
+| Code samples | `snippets/` |
+
+The address, the install commands and the list of docs are in `site.js`. The page text is in `pages/`. A test fails when a new benchmark makes a sentence untrue.
+
+`public/dashboard.webp` and `public/card.png` are screenshots, taken by hand.
+
+There is more here than it says on the page. Hold <kbd>→</kbd>.
+
+The fonts are Anton and OpenMono, both under the SIL Open Font License, which lies beside them.

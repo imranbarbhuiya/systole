@@ -1,0 +1,105 @@
+// Builds the whole site into dist/. Everything it says about Systole comes from the repository it sits in.
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import compare from "./pages/compare.js";
+import credits from "./pages/credits.js";
+import features from "./pages/features.js";
+import home from "./pages/home.js";
+import missing from "./pages/missing.js";
+import start from "./pages/start.js";
+import { readBench } from "./lib/bench.js";
+import { layout } from "./lib/layout.js";
+import { render } from "./lib/markdown.js";
+import * as site from "./site.js";
+
+const here = import.meta.dirname, root = join(here, ".."), dist = join(here, "dist");
+const read = (file) => readFileSync(join(root, file), "utf8");
+const write = (file, text) => { mkdirSync(dirname(join(dist, file)), { recursive: true }); writeFileSync(join(dist, file), text); };
+
+rmSync(dist, { recursive: true, force: true });
+cpSync(join(here, "public"), dist, { recursive: true });
+
+const js = await Bun.build({ entrypoints: [join(here, "src/main.js")], outdir: join(dist, "a"), minify: true, splitting: true, target: "browser", naming: "[name]-[hash].[ext]" });
+if (!js.success) throw new AggregateError(js.logs, "The script didn't build");
+const script = "/a/" + js.outputs.find((o) => o.kind === "entry-point").path.split("/").pop();
+const theme = `try{const t=localStorage.getItem("systole-theme");if(t)document.documentElement.dataset.theme=t}catch{}`;
+const styles = await Bun.build({ entrypoints: [join(here, "src/style.css")], minify: true, external: ["/fonts/*"] });
+if (!styles.success) throw new AggregateError(styles.logs, "The styles didn't build");
+const css = (await styles.outputs[0].text()).trim();
+
+const paths = [];
+function page(path, title, body, more = {}) {
+  write(path === "/" ? "index.html" : `${path.slice(1)}.html`, layout({ path, title, body, css, script, theme, ...more }));
+  if (!more.noindex) paths.push(path);
+}
+
+const bench = readBench(root), run = JSON.parse(readFileSync(join(here, "data/run.json"), "utf8"));
+page("/", site.title, home({ bench, run }));
+page("/start", "Start", start(), { description: "Download one program, add a job with curl, and run it from TypeScript, Python, Rust or any language." });
+page("/features", "What it does", features(), { description: "Retries, workflows that sleep, schedules, limits per customer, held payments, webhooks, alerts, backups, metrics and MCP, with the command for each." });
+page("/compare", "How it compares", compare({ bench }), { description: "Systole measured beside BullMQ, River, Graphile Worker, pg-boss, Faktory and beanstalkd: where it stands, where others win, and which run the numbers come from." });
+page("/credits", "Credits", credits());
+page("/404", "Failed for good", missing(), { noindex: true });
+
+// The docs. A client's README counts once it is in sdk/.
+const clients = site.clients.filter((c) => existsSync(join(root, c.file)));
+const docs = [...site.docs, ...clients];
+const pages = Object.fromEntries([...docs.map((d) => [d.file, `/docs/${d.slug}`]), ["CHANGELOG.md", "/changes"], ["README.md", "/"]]);
+const clean = (text) => text.replaceAll("Node 22+, Bun and Deno", "Node 22+ and Bun").replaceAll("for Node, Bun and Deno", "for Node and Bun");
+const aside = (toc) => {
+  const short = toc.filter((t) => toc.length < 28 || t.depth === 2);
+  return `<aside><details><summary>On this page</summary><ul>${short.map((t) => `<li${t.depth === 3 ? ' class="d3"' : ""}><a href="#${t.id}">${t.html}</a></li>`).join("")}</ul></details></aside>`;
+};
+const from = (file) => `<p class="mute fine"><a href="${site.repo}/blob/main/${file}">${file}</a> in the repository. This page is made from it.</p>`;
+for (const d of docs) {
+  const text = clean(read(d.file)).replace(/^# .*/, `# ${clients.includes(d) ? `${d.name} client` : d.name}`), { html, toc } = render(text, d.file, pages);
+  page(`/docs/${d.slug}`, d.name, `<div class="w page docs">${aside(toc)}<div class="prose">${html}${from(d.file)}</div></div>`, { description: d.about });
+  write(`docs/${d.slug}.md`, text);
+}
+const row = (d) => `<a href="/docs/${d.slug}"><b>${d.name}</b><span>${d.about}</span></a>`;
+page("/docs", "Docs", `<div class="w page"><h1>Docs</h1><p class="lead">New here? <a href="/start">Start</a> takes a minute. An agent can read <a href="/llms.txt">llms.txt</a>.</p>
+<h2 class="h2 more">Clients</h2><div class="list">${clients.map(row).join("")}</div><h2 class="h2 more">The server</h2><div class="list">${site.docs.map(row).join("")}</div></div>`, { description: "The clients for each language, the HTTP API, webhooks, backups and metrics." });
+const changes = render(clean(read("CHANGELOG.md")), "CHANGELOG.md", pages);
+page("/changes", "Changes", `<div class="w page"><div class="prose">${changes.html}</div></div>`, { description: "What each version of Systole changed." });
+
+// For machines, and for people in a terminal.
+const list = (all) => all.map((d) => `- [${d.name}](${site.url}/docs/${d.slug}.md): ${d.about}`).join("\n");
+write("llms.txt", `# ${site.title}\n\n> ${site.description}\n\nA job can run more than once: use its id to make repeats harmless. Early: written in Blood, a pre-alpha language, and nobody runs it in production yet. One process on one machine, no TLS of its own.\n\n## Install\n\n\`\`\`sh\n${site.install}\n\`\`\`\n\nThen open http://127.0.0.1:7717. An MCP server is at /mcp, or run \`systole mcp\`.\n\n## Clients\n\n${list(clients)}\n\n## Server\n\n${list(site.docs)}\n\n## More\n\n- [Source](${site.repo})\n`);
+write("curl.txt", `
+            /\\
+  _____    /  \\      _____    S Y S T O L E
+       \\__/    \\    /
+                \\  /          ${site.tagline.toLowerCase()}
+                 \\/
+
+  One small program, one SQLite file, any language over HTTP.
+
+  macOS    curl -fsSL ${site.url}/macos | tar xz
+  Linux    curl -fsSL ${site.url}/linux | tar xz
+  then     ./systole serve
+
+  Docs     ${site.url}/docs
+  Source   ${site.repo}
+
+  Early: written in Blood, which is pre-alpha. Nobody runs it in production yet.
+
+`);
+write("_redirects", Object.entries(site.targets).map(([k, t]) => `/${k} ${site.download}/systole-${t}.tar.gz 302\n`).join(""));
+write("robots.txt", `User-agent: *\nAllow: /\nSitemap: ${site.url}/sitemap.xml\n`);
+write("sitemap.xml", `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${paths.map((p) => `<url><loc>${site.url}${p}</loc></url>`).join("")}</urlset>`);
+const hash = createHash("sha256").update(theme).digest("base64");
+write("_headers", `/*
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'sha256-${hash}'; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Strict-Transport-Security: max-age=31536000
+/a/*
+  Cache-Control: public, max-age=31536000, immutable
+/fonts/*
+  Cache-Control: public, max-age=31536000, immutable
+/*.md
+  Content-Type: text/markdown; charset=utf-8
+`);
+console.log(`${paths.length} pages, Systole ${bench.version}, script ${script}`);

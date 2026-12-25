@@ -119,7 +119,7 @@ priv fn serve(config: Config, door: Door, connections: u64, hub: std.sync.Mutex<
             backup_loop(turns,backup,handle,about.path,stats)
             backup_done.notify_all()
         }
-        let clean = provide { Connections(connections,peers), Lane(reads,lists,writes,queries,mutations,handle), Api(door,queries,mutations,stream_limit(connections),hub,backup), http.SseHub.None, http.PipeLane.None } {
+        let clean = provide { Connections(connections,peers), Lane(reads,lists,writes,queries,mutations,handle,door), Api(door,queries,mutations,stream_limit(connections),hub,backup), http.SseHub.None, http.PipeLane.None } {
             try {
                 let router = http.compile_exchange()?
                 let session = http.ExchangeSession.new()

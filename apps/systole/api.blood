@@ -150,7 +150,7 @@ priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, h
                 continue
             },
         }
-        if route == CLAIM && stopping(handle) {
+        if (route == CLAIM || route == NEXT) && stopping(handle) {
             let _ = job.complete(.Reply(response(overloaded())))
         } else if req.body_bytes().len() > limit(route) {
             let _ = job.complete(.Reply(response(too_large())))
@@ -210,6 +210,9 @@ priv layer Api(door: Door, queries: http.OffloadQueue<http.Outcome>, mutations: 
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id == NEXT {
+            std.sync.Mutex.with(door.waiting, |mut live: std.Map<u64,bool>| { let _ = live.remove(meta.conn_id.raw()) })
+        }
         if meta.route_id == BACKUP && meta.conn_id.raw() == backup.conn.load(.Acquire) { backup.gone.store(true,.Release) }
         std.sync.Mutex.with(hub, |mut subs: std.Map<u64,Subscriber>| { let _ = subs.remove(meta.conn_id.raw()) })
     }

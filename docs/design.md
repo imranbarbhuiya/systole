@@ -202,6 +202,7 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `POST /v1/jobs/{id}/redact` | [Removes the content](#redacted-jobs) of a finished job |
 | `POST /v1/jobs/cancel`, `/v1/jobs/run` | `{"queue","unique_key"}`. The same for the job that has the key, `not_found` if none has |
 | `POST /v1/claim` | `{"queues":["mail"],"limit":10,"worker":"host-1","lease_ms":30000}`. Never waits |
+| `POST /v1/next` | Like `/v1/claim`, but can wait for work |
 | `POST /v1/jobs/{id}/complete` | `{"lease","result"?}` |
 | `POST /v1/complete` | `{"jobs":[{"id","lease","result"?}]}`, up to 1,000, one result per job. Optional `claim` takes the body of a claim |
 | `POST /v1/jobs/{id}/fail` | `{"lease","error","retry"?: bool,"retry_in_ms"?,"hold"?: bool}`. `hold` with one of the others is `invalid` |
@@ -283,7 +284,13 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 
 When there may be more work, the TypeScript worker asks for up to one replacement per completion, even when other handlers are still busy. The jobs being completed keep their slots until the answer. Each slot passes directly to a replacement before the ordinary claim loop can use it. It never delays a result to fill a batch. It counts leases from before the request and returns late claims on shutdown. A server that rejects the extra field gets separate requests from then on.
 
-**Idle workers don't poll.** A worker opens one event stream and claims on `ready` or `refresh`, plus once every 15 s in case an event was lost. Cancellation hints trigger a lease check. The database is the truth.
+**Waiting for work.** A plain claim answers at once. `POST /v1/next` takes the same body and returns the same answer. If no jobs are available, the writer can keep the request open for up to a quarter of its lease, capped at 3 seconds on a monotonic clock. On timeout it returns an empty list. One worker keeps at most one such request open. The server reserves at most 128 of its 512 write slots for these requests. Further requests get `overloaded`. No thread is tied up by an open claim.
+
+The writer tries waiting claims in arrival order after applying the ordinary writes in a group and after handling timers in a tick. A worker waiting on another queue cannot block one that can run. A claim that finds work leaves the line, even if it got fewer jobs than it asked for. It uses the same rights, queue order, pauses, groups, rate limits, slot caps and byte limits as an immediate claim. The writer checks the caller again inside the transaction on each try, including after a token change. A ready job and its lease can share the same commit. Both answers and any events wait for the flush.
+
+Closing the HTTP request cancels the wait. The reactor marks a closed connection so the writer skips it before assigning jobs. During shutdown outstanding waits return empty and new claims are refused. A disconnect racing an assignment can still lose the reply, just as for a plain claim. Once assigned, only the lease holder may return the job early. The worker asks for no more than its free slots and counts the lease conservatively from the start of the request. It aborts its open wait on stop and returns any jobs it has already received but won't start. If the server lacks the route, or has no room for the wait, the worker falls back to event hints and periodic claims.
+
+**Event hints.** A worker keeps one event stream open for cancellations and for the slots without a waiting claim. A `ready` or `refresh` hint tells the worker to look for work. When waiting claims are unavailable it also checks every 15 s in case an event was lost. Cancellation hints trigger a lease check. The database is the truth.
 
 The reactor sends at most one buffer per subscriber per commit, with at most one ready hint per queue. More than 64 job changes in a commit produce one `refresh` event for the `jobs=true` subscribers of a queue among them. Workers still get filtered hints. More than 64 cancellations or 64 ready queues trigger a refresh for all subscribers. The same applies to an individual stream if its events would exceed 8 KiB. The writer queues at most eight commits of hints and requests a refresh on overflow. The server requests 8 KiB socket send buffers for streams and disconnects a reader on a blocked or partial send. It keeps no backlog for that reader.
 

@@ -6,6 +6,8 @@ import {
   LeaseLostError,
   ParkSignal,
   SwallowedParkError,
+  SystoleError,
+  hasCode,
   isBadRequest,
   WorkerStoppedError,
   asksToHold,
@@ -73,6 +75,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   /** Whether a claim may find something. */
   #mayHaveWork = true;
   #lastClaim = 0;
+  #waitSupported = true;
   #pending: { jobs: Claimed[]; askedAt: number } | undefined;
   #wake: () => void = () => {};
 
@@ -182,7 +185,10 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     let failures = 0;
     while (!stopping.aborted) {
       const free = this.#concurrency - this.#runs.size;
-      if (free <= 0 || this.#pending || !this.#mayHaveWork) {
+      // Leave one cancellable claim with the writer while idle. Shorter custom
+      // poll intervals still use the event stream and the configured timer.
+      const wait = !this.#mayHaveWork && !this.#runs.size && this.#waitSupported && this.#pollMs >= Math.min(3_000, this.#leaseMs / 4);
+      if (free <= 0 || this.#pending || (!this.#mayHaveWork && !wait)) {
         await this.#sleepUntilWoken(free > 0);
         continue;
       }
@@ -192,11 +198,16 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       const askedAt = monotonic();
       this.#lastClaim = askedAt;
       try {
-        const jobs = await this.#api.claim(this.#options.queues, limit, this.name);
+        const jobs = await this.#api.claim(this.#options.queues, limit, this.name, wait ? stopping : undefined);
         failures = 0;
         for (const job of jobs) this.#begin(job, askedAt);
         if (jobs.length >= limit) this.#mayHaveWork = true;
       } catch (error) {
+        if (wait && stopping.aborted) return;
+        if (wait && error instanceof SystoleError && (error.status === 404 || hasCode(error, "overloaded"))) {
+          this.#waitSupported = false;
+          continue;
+        }
         if (failures === 0) this.#report(error); // Once per outage.
         this.#mayHaveWork = true;
         await delay(backoff(failures++, 250, 15_000), stopping);

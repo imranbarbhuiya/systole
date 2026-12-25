@@ -30,6 +30,7 @@ jobs:
         with:
           node-version: 24
       - run: node apps/systole/tests/http.mjs ./systole
+      - run: node apps/systole/tests/next.mjs ./systole
       - run: node apps/systole/tests/metrics.mjs ./systole
       - run: node apps/systole/tests/failures.mjs ./systole
       - run: node apps/systole/tests/push.mjs ./systole

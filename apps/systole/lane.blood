@@ -50,7 +50,7 @@ priv fn for_an_app(route: u32, req: http.Request) -> bool {
 }
 
 priv layer Lane(reads: std.sync.Channel<Work>, lists: std.sync.Channel<Work>, writes: std.sync.Channel<Work>,
-                queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, handle: Control): http.WorkerLane {
+                queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, handle: Control, door: Door): http.WorkerLane {
     let owner: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     fn is_active() -> bool { true }
     fn is_closed() -> bool { mutations.is_closed() }
@@ -83,6 +83,9 @@ priv layer Lane(reads: std.sync.Channel<Work>, lists: std.sync.Channel<Work>, wr
         if is_read(meta.route_id,req.method()) {
             if for_an_app(meta.route_id,req) { return admit(queries,lists,handle,64,conn,meta.route_id,move req) }
             return admit(queries,reads,handle,64,conn,meta.route_id,move req)
+        }
+        if meta.route_id == NEXT {
+            std.sync.Mutex.with(door.waiting, |mut live: std.Map<u64,bool>| { live.insert(conn.raw(),true) })
         }
         admit(mutations,writes,handle,512,conn,meta.route_id,move req)
     }

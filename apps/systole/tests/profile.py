@@ -61,7 +61,7 @@ priv layer ProbeFs: std.sys.Fs needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio 
     std.sys.Stdio.eprintln("group $count ${applying-begin} ${checking-applying} ${applied-checking} $commit_ns ${done-applied-commit_ns}")
     next
 }""")
-    edit(writer, "deadline = tick(stats, hints, ring, now, keep, mut sweep)?", """let t = std.sys.Clock.now()
-            deadline = tick(stats, hints, ring, now, keep, mut sweep)?
+    edit(writer, "deadline = tick(stats, hints, ring, now, keep, mut sweep, door, mut waits)?", """let t = std.sys.Clock.now()
+            deadline = tick(stats, hints, ring, now, keep, mut sweep, door, mut waits)?
             std.sys.Stdio.eprintln("tick ${std.sys.Clock.now()-t}")""")
     subprocess.run(["blood", "build", "systole.app.main", "-o", destination], cwd=tmp, check=True)

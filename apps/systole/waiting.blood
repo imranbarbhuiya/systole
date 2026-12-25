@@ -1,0 +1,85 @@
+namespace systole.app
+
+// The writer owns these completion slots from admission to reply. An ordinary
+// operation cannot spend them and a failed commit cannot expose a lease.
+priv struct WaitingClaim { req: Request, until: u64, conn: u64 }
+
+priv fn collect(move req: Request, mut ops: Vec<(systole.core.Caller,systole.core.Op)>, mut answers: Vec<Destination>, mut waits: Vec<WaitingClaim>)
+    needs { std.sys.Clock }
+{
+    if req.answer is .Http { route, job } && route == NEXT && req.op is .Claim { lease_ms, .. } {
+        if waits.len_linear() >= 128 {
+            let Request { answer, .. } = move req
+            refuse(move answer,overloaded())
+            return
+        }
+        let conn = job.conn().raw()
+        let ns = std.num.clamp(lease_ms,0,12_000).to_u64() * 250_000
+        waits.push_linear(WaitingClaim { req, until: std.sys.Clock.now().saturating_add(ns), conn })
+        return
+    }
+    let Request { by, op, answer } = move req
+    answers.push_linear(move answer)
+    ops.push((move by,move op))
+}
+
+priv fn connected(door: Door, conn: u64) -> bool {
+    std.sync.Mutex.with(door.waiting, |mut live: std.Map<u64,bool>| -> bool { live.get_cloned(conn) ?? false })
+}
+
+// Keep the destinations out of the transaction. An empty claim stays in
+// line. A refusal (including revoked access) goes back after commit.
+priv fn try_claims(mut group: systole.core.Group, door: Door, waits: Vec<WaitingClaim>, old: u64, retoken: bool,
+                   mut claims: Vec<Option<systole.core.Reply>>)
+    needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
+{
+    for w in waits.view_linear() {
+        let fresh = claims.len() >= old
+        if Hints.draining() || (!fresh && std.sys.Clock.now() >= w.until) || !connected(door,w.conn) {
+            claims.push(.Some(.Claimed([])))
+            continue
+        }
+        if !fresh && !retoken && w.req.op is .Claim { queues, .. } && !group.may_deliver(queues) {
+            claims.push(.None)
+            continue
+        }
+        let reply = group.apply_for(w.req.by,w.req.op.clone())?
+        if reply is .Claimed(jobs) && jobs.is_empty() { claims.push(.None) }
+        else { claims.push(.Some(move reply)) }
+    }
+}
+
+priv fn deliver_claims(mut waits: Vec<WaitingClaim>, move claims: Vec<Option<systole.core.Reply>>) {
+    let i = 0u64
+    for w in move std.mem.replace(mut waits,Vec.new_linear<WaitingClaim>()) {
+        match move (try claims.replace(i,.None)) {
+            .Ok(.None) => waits.push_linear(move w),
+            .Ok(.Some(reply)) => {
+                let WaitingClaim { req, .. } = move w
+                let Request { answer, .. } = move req
+                respond(move answer,move reply)
+            },
+            .Err(_) => { let WaitingClaim { req, .. } = move w; reject(move req) },
+        }
+        i += 1
+    }
+}
+
+priv fn expire_claims(door: Door, mut waits: Vec<WaitingClaim>) -> u64 needs { Hints, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let delay = 100_000_000u64
+    let closed = false
+    for w in move std.mem.replace(mut waits,Vec.new_linear<WaitingClaim>()) {
+        if Hints.draining() || now >= w.until || !connected(door,w.conn) {
+            let WaitingClaim { req, .. } = move w
+            let Request { answer, .. } = move req
+            respond(move answer,.Claimed([]))
+            closed = true
+        } else {
+            delay = std.num.min(delay,w.until-now)
+            waits.push_linear(move w)
+        }
+    }
+    if closed { Hints.offer(systole.core.Changes { ready: [], jobs: [] }) }
+    delay
+}

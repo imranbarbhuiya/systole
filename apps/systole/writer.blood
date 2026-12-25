@@ -112,24 +112,20 @@ priv fn state_name(state: systole.core.State) -> str {
 }
 
 // Keep every return channel outside the transaction so a failure can wake the whole group.
-priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ring: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, door: Door, move first: Request, now: i64) -> Option<i64>
+priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ring: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, door: Door, move first: Request, now: i64, mut waits: Vec<WaitingClaim>) -> Option<i64>
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
     let answers = Vec.new_linear<Destination>()
     let ops: Vec<(systole.core.Caller,systole.core.Op)> = []
-    let Request { by, op, answer } = move first
-    answers.push_linear(move answer)
-    ops.push((move by,move op))
-    while ops.len() < 512 {
+    let old = waits.len_linear()
+    collect(move first,mut ops,mut answers,mut waits)
+    for _ in 1..512 {
         match ch.try_recv() {
             .Err(_) => break,
-            .Ok(item) => {
-                let Request { by: who, op: next, answer: sink } = move item
-                answers.push_linear(move sink)
-                ops.push((move who,move next))
-            },
+            .Ok(item) => collect(move item,mut ops,mut answers,mut waits),
         }
     }
+    let claims: Vec<Option<systole.core.Reply>> = []
     let replies: Vec<systole.core.Reply> = []
     let changed = false
     let retoken = false
@@ -154,6 +150,7 @@ priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>,
                 if reply is .Moved | .Extended | .Step | .Token | .Alert(.Some(_)) | .Done { wrote = true }
                 replies.push(move reply)
             }
+            if !waits.is_empty_linear() { try_claims(mut group,door,waits,old,retoken,mut claims)? }
             if group.moved_jobs() { wrote = true }
             work = group.work()
             if group.alerted() { rings = true }
@@ -180,6 +177,7 @@ priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>,
         }
         i += 1
     }
+    if !waits.is_empty_linear() { deliver_claims(mut waits,move claims) }
     let (events, next) = result?
     if rings { let _ = ring.try_send(true) }
     if changed || !events.ready.is_empty() { let _ = wake.try_send(changed) }
@@ -187,18 +185,20 @@ priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>,
     next
 }
 
-priv fn tick(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ring: std.sync.Channel<bool>, now: i64, keep: systole.core.Retention, mut sweep: systole.core.Sweep) -> i64
+priv fn tick(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ring: std.sync.Channel<bool>, now: i64, keep: systole.core.Retention, mut sweep: systole.core.Sweep, door: Door, mut waits: Vec<WaitingClaim>) -> i64
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
     let wrote = false
     let rings = false
     let work: Vec<systole.core.Tally> = []
     let applied: u64 = 0
+    let claims: Vec<Option<systole.core.Reply>> = []
     let (again, events, next) = sql.tx_write { tx =>
         provide { sql.InTx(tx.id()) } {
             check_flush()?
             let group = systole.core.Group.new(now)
             let more = group.tick(keep,mut sweep)?
+            if !waits.is_empty_linear() { try_claims(mut group,door,waits,waits.len_linear(),false,mut claims)? }
             wrote = group.moved_jobs()
             rings = group.alerted()
             work = group.work()
@@ -210,6 +210,7 @@ priv fn tick(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ring: s
     }?
     let commit_ns = std.sys.Clock.now().saturating_sub(applied)
     committed(stats,work,if wrote { .Some(commit_ns) } else { .None })
+    if !waits.is_empty_linear() { deliver_claims(mut waits,move claims) }
     if !events.ready.is_empty() { let _ = wake.try_send(false) }
     if rings { let _ = ring.try_send(true) }
     Hints.offer(move events)
@@ -221,21 +222,28 @@ priv fn tick(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ring: s
 priv fn write_loop(stats: std.sync.Mutex<Stats>, hints: std.sync.Channel<bool>, ring: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, door: Door, keep: systole.core.Retention)
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
+    let waits = Vec.new_linear<WaitingClaim>()
+    defer { for item in move waits { let WaitingClaim { req, .. } = move item; reject(move req) } }
     let deadline = now_ms()
     let sweep = systole.core.Sweep.new()
     // A close rejects new submissions. Drain operations admitted before it.
     while true {
         let now = now_ms()
         if now >= deadline {
-            deadline = tick(stats, hints, ring, now, keep, mut sweep)?
+            deadline = tick(stats, hints, ring, now, keep, mut sweep, door, mut waits)?
         }
         let delay = std.num.clamp(deadline.checked_sub(now_ms()) ?? 0, 0, 1000)
-        match move ch.recv_timeout(delay.to_u64() * 1_000_000) {
+        let tick_ns = delay.to_u64() * 1_000_000
+        let ns = if waits.is_empty_linear() { tick_ns } else { std.num.min(tick_ns,expire_claims(door,mut waits)) }
+        match move ch.recv_timeout(ns) {
             .Ok(first) => {
-                let next = commit_group(stats, hints, ring, ch, door, move first, now_ms())?
+                let next = commit_group(stats, hints, ring, ch, door, move first, now_ms(), mut waits)?
                 deadline = std.num.min(deadline, next ?? deadline)
             },
-            .Err(.Timeout) => deadline = now_ms(),
+            .Err(.Timeout) => {
+                // Even if the wall clock went back, tick at least once a second.
+                if ns == tick_ns { deadline = now_ms() }
+            },
             .Err(.Closed) => break,
         }
     }

@@ -337,7 +337,7 @@ priv fn new_alert(c: std.json.Cursor, name: str, tls: bool) -> systole.core.NewA
 priv fn operation(route: u32, arg: str, name: str, c: std.json.Cursor, tls: bool) -> systole.core.Op fails { std.json.Bad } {
     if route == ENQUEUE { return .Enqueue([new_job(c)?]) }
     if route == BATCH || route == COMPLETE_MANY { return batch(c, route == COMPLETE_MANY)? }
-    if route == CLAIM { return claim(c)? }
+    if route == CLAIM || route == NEXT { return claim(c)? }
     if route == PATCH_QUEUE { return .PatchQueue { name: named(arg.clone())?, patch: queue_patch(c,tls)? } }
     if route == PUT_SCHEDULE { return .PutSchedule(schedule(c,named(arg.clone())?)?) }
     if route == DELETE_SCHEDULE || route == RUN_SCHEDULE {

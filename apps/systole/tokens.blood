@@ -32,6 +32,7 @@ priv struct Door {
     /// Set once the server listens.
     port: std.sync.Atomic<u16>,
     keys: std.sync.Mutex<Keys>,
+    waiting: std.sync.Mutex<std.Map<u64,bool>>,
 }
 
 priv struct Who {
@@ -58,11 +59,12 @@ priv fn new_secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
 priv fn open_door(token: str) -> Door needs { sql.Db, std.sys.Random } fails { sql.Error, std.sys.IoError } {
     let keys = Keys { version: 0, rights: std.SecureMap.new<str,systole.core.Rights>()? }
     set_keys(mut keys,systole.core.list_tokens()?)
-    Door { token: token.clone(), port: std.sync.Atomic.new<u16>(0), keys: std.sync.Mutex.new(move keys) }
+    Door { token: token.clone(), port: std.sync.Atomic.new<u16>(0), keys: std.sync.Mutex.new(move keys), waiting: std.sync.Mutex.new(std.Map.new<u64,bool>()) }
 }
 
 priv fn close_door(move door: Door) {
-    let Door { keys, .. } = move door
+    let Door { keys, waiting, .. } = move door
+    let _ = waiting.into_inner()
     let _ = keys.into_inner()
 }
 
@@ -123,7 +125,7 @@ test "the main token opens everything and an app's token only what it names" {
         let secret = new_secret()?
         assert secret.len() == 72 && secret != new_secret()?
         set_keys(mut keys,[systole.core.Token { name: "app", hash: token_hash(secret), rights: rights.clone(), created_at: 0 }])
-        let door = Door { token: "main", port: std.sync.Atomic.new<u16>(7717), keys: std.sync.Mutex.new(move keys) }
+        let door = Door { token: "main", port: std.sync.Atomic.new<u16>(7717), keys: std.sync.Mutex.new(move keys), waiting: std.sync.Mutex.new(std.Map.new<u64,bool>()) }
         defer close_door(move door)
         let m = identify(door,"any",.None,"Bearer main") ?? fail bad("the main token")
         assert m.by is .Main && m.scope is .All
@@ -145,7 +147,7 @@ test "without a main token no other token counts" {
         let keys = Keys { version: 0, rights: std.SecureMap.new<str,systole.core.Rights>()? }
         let secret = new_secret()?
         set_keys(mut keys,[systole.core.Token { name: "app", hash: token_hash(secret), rights: .{ queues: ["a"], access: [.Work] }, created_at: 0 }])
-        let door = Door { token: "", port: std.sync.Atomic.new<u16>(7717), keys: std.sync.Mutex.new(move keys) }
+        let door = Door { token: "", port: std.sync.Atomic.new<u16>(7717), keys: std.sync.Mutex.new(move keys), waiting: std.sync.Mutex.new(std.Map.new<u64,bool>()) }
         defer close_door(move door)
         assert identify(door,"localhost:7717",.None,"Bearer $secret") is .Some(m) && m.by is .Main
         assert identify(door,"evil:7717",.None,"Bearer $secret") is .None

@@ -92,20 +92,27 @@ test "every confirmed job runs across restarts" {
     }
 }
 
+/// The first server still holds the lock on the file.
+fn a_second_server_gives_up(server: Server) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Wrong } {
+    let port = free_port() catch { error => fail Wrong { what: "$error" } }
+    let from = std.sys.Clock.now()
+    let second = try boot(server.program, server.dir.path(), port)
+    let took = std.sys.Clock.now() - from
+    let why = match move second {
+        .Ok(child) => {
+            kill_child(move child)
+            "it started"
+        },
+        .Err(error) => error.what,
+    }
+    check(why.contains("Data file is locked"), "the reason is: $why")?
+    check(took < 5_000_000_000, "it took $took ns to give up")?
+}
+
 test "a server that can't start says why at once" {
     provide { std.sys.Host } {
         let server = start(server_program())?
         defer stop_server(move server)
-        let from = std.sys.Clock.now()
-        let second = try boot(server.program, server.dir.path(), free_port()?)
-        let why = match move second {
-            .Ok(child) => {
-                kill_child(move child)
-                "it started"
-            },
-            .Err(error) => error.what,
-        }
-        assert why.contains("Data file is locked")
-        assert std.sys.Clock.now() - from < 5_000_000_000
+        explained(try a_second_server_gives_up(server))?
     }
 }

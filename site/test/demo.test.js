@@ -76,5 +76,5 @@ test("the demo page is the dashboard, may run its script, and can't reach any se
   for (const tag of ["script", "style"]) expect(rule).toContain(createHash("sha256").update(page.match(new RegExp(`<${tag}>(.*?)</${tag}>`, "s"))[1]).digest("base64"));
   expect(rule).toContain("connect-src 'none'");
   expect(rule).toContain("frame-ancestors 'self'");
-  for (const name of ["const ring = {", "function slot(t)", "url(/fonts/anton.woff2)"]) expect(page).toContain(name); // demo.js fills the first two
+  for (const name of ["const ring = {", "function slot(t)", "function tally(t, queue, state)"]) expect(page).toContain(name); // demo.js uses them
 });

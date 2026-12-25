@@ -57,8 +57,8 @@ priv fn wait_for_signal(signals: std.sys.SignalWatcher) needs { std.sys.Signals,
 /// `shutdown_timeout_ms` to finish, then tells them to stop, and gives back what isn't done. A job
 /// that is given back doesn't lose an attempt.
 ///
-/// Set it with `stop.notify_all()` from another task. Cancelling the scope this runs in cuts off the requests that give the
-/// jobs back, and those then wait for their leases to end.
+/// Set it with `stop.notify_all()` from another task. Cancelling the scope this runs in cuts off the
+/// requests that give the jobs back, and those then wait for their leases to end.
 pub fn Worker.run_until(worker: Worker, stop: std.sync.WaitFlag) needs { Client, Handlers, std.Log, std.tasks.Tasks } fails { Error } {
     check_worker(worker, Handlers.names())?
     let name = if worker.name == "" { "worker-${hex32(Client.random())}" } else { worker.name.clone() }
@@ -578,7 +578,7 @@ priv fn follow_events(desk: Desk) needs { Client, std.Log } {
         if ended is .Err(error) && failures == 0 { std.Log.error(error.text()) } // Once per outage.
         // A server that accepts and then hangs up must not reset the wait.
         let lasted = Client.now().saturating_sub(opened_at) > 5_000 * MS
-        if ended.is_ok() || lasted { failures = if lasted { 0 } else { failures } }
+        if lasted { failures = 0 }
         if !Client.pause(backoff(failures, 250, 15_000, Client.random())) { return }
         failures += 1
     }

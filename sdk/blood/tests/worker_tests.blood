@@ -138,6 +138,28 @@ fn fails_with(id: str, why: str) needs { Parts } fails { Wrong } {
     check(failed.attempts.len() == 1 && failed.attempts[0].error.contains(why), "job $id failed with ${failed.job.error ?? ""}")?
 }
 
+/// The first result is under way while the other three arrive, so those go together. They are refused as
+/// a whole, and still each of them counts.
+fn a_refused_batch_loses_no_result() needs { Parts } fails { Wrong } {
+    let ids: Vec<str> = [add(Work.Job.echo("q", 1))?, add(Work.Job.busy("q", 150))?, add(Work.Job.busy("q", 150))?, add(Work.Job.busy("q", 150))?]
+    World.add_fault(Fault { path: "/v1/complete", times: 1, kind: .Slow { ms: 600 } })
+    let no = "{\"error\":{\"code\":\"too_large\",\"message\":\"no\"}}"
+    World.add_fault(Fault { path: "/v1/complete", times: 1, kind: .Instead { status: 413, body: no } })
+    during(systole.Worker { queues: ["q"], concurrency: 4 }) { try all_complete(ids) }?
+    check(count_notes("sent /v1/complete") == 5, "the batch was not taken apart: ${World.notes()}")?
+    check(count_notes("start") == 4, "a job ran twice")?
+}
+
+fn all_complete(ids: Vec<str>) needs { Parts } fails { Wrong } { for id in ids { completes_at_once(id)? } }
+
+fn an_unreadable_job_leaves_the_others_alone() needs { Parts } fails { Wrong } {
+    let odd = add(systole.NewJob { queue: "q", name: "garbled", max_attempts: .Some(1) })?
+    let good = add(Work.Job.echo("q", 1))?
+    World.add_fault(Fault { path: "/v1/claim", times: 1, kind: .Garbled { from: "\"garbled\"", to: "5" } })
+    during(systole.Worker { queues: ["q"] }) { try completes_at_once(good) }?
+    fails_with(odd, "the job that the server sent")?
+}
+
 /// Neither of these waits for the next poll.
 fn an_idle_worker_gets_a_job_at_once() needs { Parts } fails { Wrong } {
     during(systole.Worker { queues: ["q"], poll_ms: 60_000 }) { try picked_up_at_once("sent /v1/next") }?
@@ -174,6 +196,10 @@ fn whole_jobs() needs { Parts } fails { Wrong } {
     holds_what_is_unsure()?
     World.reset()
     a_result_that_is_refused_fails_for_good()?
+    World.reset()
+    a_refused_batch_loses_no_result()?
+    World.reset()
+    an_unreadable_job_leaves_the_others_alone()?
     World.reset()
     a_wait_times_out_once()?
 }

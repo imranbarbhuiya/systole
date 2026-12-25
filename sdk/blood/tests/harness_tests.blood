@@ -92,6 +92,8 @@ enum FaultKind {
     Slow { ms: u64 }
     /// The server never sees it, and this comes back.
     Instead { status: u16, body: str }
+    /// The answer comes with `from` replaced by `to`.
+    Garbled { from: str, to: str }
 }
 
 /// What the test and its worker both know: the faults to come, the requests sent, and what the
@@ -160,6 +162,11 @@ layer Faulty: systole.Client needs { systole.Client, World } {
                 let reply = systole.Client.send(req)?
                 let _ = systole.Client.pause(ms)
                 reply
+            },
+            .Some(.Garbled { from, to }) => {
+                let reply = systole.Client.send(req)?
+                let text = std.bytes.to_str(reply.body) ?? ""
+                systole.Reply { status: reply.status, body: std.bytes.of_str(text.replace(from, to)) }
             },
             .Some(.Instead { status, body }) => systole.Reply { status, body: std.bytes.of_str(body) },
         }
@@ -254,13 +261,14 @@ fn job_of(id: str) -> systole.JobDetail needs { systole.Client } fails { Wrong }
 fn wrong(error: systole.Error) -> Wrong { Wrong { what: "$error" } }
 
 /// Waits until the job is in `state`, and gives up after 20 s.
-fn reaches(id: str, state: systole.JobState) -> systole.JobDetail needs { systole.Client } fails { Wrong } {
+fn reaches(id: str, state: systole.JobState) -> systole.JobDetail needs { systole.Client, World } fails { Wrong } {
     for _ in 0..1_000 {
         let found = job_of(id)?
         if found.job.state == state { return found }
+        if found.job.state.is_finished() { break }
         let _ = systole.Client.pause(20)
     }
-    fail Wrong { what: "job $id did not become ${state.name()}, it is ${job_of(id)?.job.state.name()}" }
+    fail Wrong { what: "job $id did not become ${state.name()}, it is ${job_of(id)?.job.state.name()}: ${job_of(id)?.job.error ?? ""}. ${World.notes()}" }
 }
 
 /// Waits until something is noted `times` times.
@@ -312,4 +320,4 @@ fn add(job: systole.NewJob) -> str needs { systole.Client } fails { Wrong } {
 }
 
 /// The job's result as text.
-fn result_of(id: str) -> str needs { systole.Client } fails { Wrong } { reaches(id, .Completed)?.result.clone() }
+fn result_of(id: str) -> str needs { systole.Client, World } fails { Wrong } { reaches(id, .Completed)?.result.clone() }

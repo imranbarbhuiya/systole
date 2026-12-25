@@ -58,15 +58,15 @@ export default ({ bench: b, run }) => {
 <div><h3>A job may run more than once</h3><p>If a worker dies, its job runs again, unless you ask to hold it. No queue can honestly promise "exactly once" for what your code does outside.</p></div>
 <div><h3>A late worker can't overwrite</h3><p>Each claim gets its own lease. If another worker has taken over, the old one is refused.</p></div></div></section>
 
-<section class="s w"><h2>Fast enough, and honest about it</h2><p class="in">It does best when many clients add jobs at the same time. With a single client it is slow, because every job waits for the disk.</p>
+<section class="s w"><h2>How fast it is</h2><p class="in">It does best when many clients add jobs at the same time. One write to the disk then saves many of them.</p>
 <div class="charts three">${bars(b.add64, "Add jobs, 64 clients")}${bars(b.done16, "Finish jobs, 16 workers")}${bars(b.add1, "Add jobs, one client")}</div>
 <p class="fine">"Lost jobs" means that setup lost jobs it had confirmed when its server was killed in the same run.</p>${source(b)}
-<p class="more"><a href="/compare">All charts, and when to pick something else</a></p></section>
+<p class="more"><a href="/compare">All charts</a></p></section>
 
-<section class="s w"><h2>Not for everyone</h2><ul class="pick">
-<li><b>You need failover.</b> Systole is one process on one machine.</li>
-<li><b>Jobs must commit with your Postgres data.</b> River, Graphile Worker and pg-boss do that directly. Systole's TypeScript client has <a href="/docs/typescript#postgres-outbox">an outbox</a> for it.</li>
-<li><b>It faces a network.</b> It has no TLS of its own yet, so put Caddy or nginx in front.</li></ul></section>
+<section class="s w"><h2>What it doesn't do</h2><ul class="pick">
+<li><b>Failover.</b> Systole is one process on one machine.</li>
+<li><b>Commit a job together with your Postgres data, by itself.</b> The TypeScript client has <a href="/docs/typescript#postgres-outbox">an outbox</a> for that.</li>
+<li><b>TLS.</b> On a network, put Caddy or nginx in front.</li></ul></section>
 
 <section class="s w"><h2>Try it in a minute</h2><p class="in">One download, no account, nothing to configure. Delete the program and its <code>systole.db</code> files, and it is gone.</p>
 <div class="steps"><div>${command(site.install)}</div></div><p class="more"><a href="/start">Add a first job and run it</a></p></section>`;

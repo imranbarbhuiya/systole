@@ -157,9 +157,9 @@ Medians of five runs on one GitHub Linux machine, with 16 clients or workers:
 
 🏆 is the best. If that one lost jobs, 🛡️ is the best that lost none.
 
-"All" means about 1,150 jobs in each run, added seconds before the kill: those setups save to disk only now and then. Memory and download are the server with its store, so Postgres or Redis for most. With 64 clients Systole adds 38,044/s, the most of those that lost nothing. It is weakest with a single client or worker: 1,813 added and 1,389 completed per second, where beanstalkd reaches 9,771 and 6,450. [Every number, with ranges](bench/results/v0.4.0.md), and [how to run it yourself](bench/README.md).
+"All" means about 1,150 jobs in each run, added seconds before the kill: those setups save to disk only now and then. Memory and download are the server with its store, so Postgres or Redis for most. With 64 clients Systole adds 38,044/s, the most of those that lost nothing. [Every number, with ranges](bench/results/v0.4.0.md), and [how to run it yourself](bench/README.md).
 
-**Pick something else if** you need several servers for failover (Systole is one process on one machine), jobs that commit together with your Postgres data (River, Graphile Worker or pg-boss), or years of production use (Sidekiq, BullMQ, Celery).
+**What it doesn't do.** Systole is one process on one machine, so there is no failover. It can't commit a job in the same transaction as your Postgres data by itself, but the TypeScript client has [an outbox](sdk/typescript/README.md#postgres-outbox) for that.
 
 ## Security
 

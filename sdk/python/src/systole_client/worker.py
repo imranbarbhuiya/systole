@@ -276,7 +276,8 @@ class AsyncWorker:
                         opened = loop.time()
                     if event in ("open", "ready", "refresh"):
                         self._work = True
-                        self._wake.set()
+                        if len(self._runs) < self._concurrency:
+                            self._wake.set()
                     elif event == "cancelled":
                         for run in self._runs:
                             if run.job.id == data.get("id"):
@@ -325,7 +326,7 @@ class AsyncWorker:
             self._runs[run] = self._loop.create_task(self._execute(run))
             self._arm_lease_timer(run.next_tick)
 
-    def _refill(self, count: int) -> tuple[bytes, Callable[[list[Claim] | None], None]] | None:
+    def _refill(self, count: int) -> tuple[bytes, Callable[[list[Claim] | None, Exception | None], None]] | None:
         if self._refilling or count > 100 or not self._work or self._stopping.is_set() or self._loop is None:
             return None
         self._work = False
@@ -334,13 +335,16 @@ class AsyncWorker:
         self._last_claim = asked
         claim_bytes = self._claim_prefix + f"{count}}}".encode("ascii")
 
-        def receive(jobs: list[Claim] | None) -> None:
+        def receive(jobs: list[Claim] | None, error: Exception | None = None) -> None:
             self._refilling = False
+            if error is not None:
+                self._report(error)
             if jobs is None or len(jobs) == count:
                 self._work = True
             if jobs:
                 self._start_jobs(jobs, asked)
-            self._wake.set()
+            if len(self._runs) < self._concurrency or self._stopping.is_set():
+                self._wake.set()
 
         return claim_bytes, receive
 
@@ -478,7 +482,8 @@ class AsyncWorker:
             del self._runs[run]
             if not self._runs:
                 self._clear_lease_timer()
-            self._wake.set()
+            if len(self._runs) < self._concurrency:
+                self._wake.set()
 
     async def _finish(self, run: Run) -> None:
         failure: Exception | None = None

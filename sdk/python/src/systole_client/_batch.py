@@ -127,7 +127,8 @@ def enqueuer(http: Transport, keyed: bool) -> Batch[Enqueued]:
     return Batch(send, 4)
 
 
-RefillCallback = Callable[[int], tuple[bytes, Callable[[list[Claim] | None], None]] | None]
+RefillReceive = Callable[[list[Claim] | None, Exception | None], None]
+RefillCallback = Callable[[int], tuple[bytes, RefillReceive] | None]
 
 
 def completer(http: Transport, timeout: float, refill: RefillCallback | None = None) -> Batch[None]:
@@ -146,7 +147,7 @@ def completer(http: Transport, timeout: float, refill: RefillCallback | None = N
                             "POST", "/v1/complete", _body(batch, claim_bytes), retries=0, timeout=timeout
                         )
                     except SystoleError as exc:
-                        receive(None)
+                        receive(None, None)
                         if not exc._bad_request and exc.code != "forbidden":
                             raise
                         if exc.code == "invalid":
@@ -176,17 +177,20 @@ def completer(http: Transport, timeout: float, refill: RefillCallback | None = N
                 if next_refill is not None:
                     _, receive = next_refill
                     if "jobs" in answer and answer["jobs"] is not None:
-                        jobs = wire_items(answer, "jobs", claim)
-                        if len(jobs) > len(batch) or not all_ok:
-                            receive(None)
-                            raise unexpected("a matching refill claim")
-                        receive(jobs)
+                        try:
+                            jobs = wire_items(answer, "jobs", claim)
+                            if len(jobs) > len(batch) or not all_ok:
+                                raise unexpected("a matching refill claim")
+                        except SystoleError as refill_err:
+                            receive(None, refill_err)
+                        else:
+                            receive(jobs, None)
                     else:
-                        receive(None)
+                        receive(None, None)
                 return
             except SystoleError as exc:
                 if next_refill is not None:
-                    next_refill[1](None)
+                    next_refill[1](None, None)
                 if not exc.outcome_unknown and exc.code != "overloaded":
                     if len(batch) > 1 and exc._bad_request:
                         half = len(batch) // 2

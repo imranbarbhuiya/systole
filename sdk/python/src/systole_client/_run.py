@@ -301,9 +301,10 @@ class Run:
             return False
 
     def check(self) -> None:
-        if not self.ended and not self.quieting and (not self._beat or self._beat.done()):
+        if not self.ended and not self.quieting:
             self._schedule(None)
-            self._beat = self.loop.create_task(self._heartbeat())
+            if not self._beat or self._beat.done():
+                self._beat = self.loop.create_task(self._heartbeat())
 
     async def _heartbeat(self, progress: int | None = None) -> None:
         if self.ended or self.quieting:

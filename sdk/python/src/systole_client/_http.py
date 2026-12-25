@@ -61,8 +61,6 @@ class Transport:
         self.token = os.getenv("SYSTOLE_TOKEN") if token is None else token
         if self.token:
             check_controls(self.token, "Bearer token")
-            if not self.token.isascii():
-                raise ValueError("Bearer token must contain only ASCII characters")
         self.timeout = timeout
         self.retries = retries
         self._loop: asyncio.AbstractEventLoop | None = None

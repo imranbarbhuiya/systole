@@ -814,9 +814,11 @@ class Fake(unittest.IsolatedAsyncioTestCase):
 
 class Units(unittest.IsolatedAsyncioTestCase):
     def test_token_controls(self) -> None:
-        for token in ("test\n", "test\t", "test\x7f", "test\x85", "tokén", "tok🚀"):
+        for token in ("test\n", "test\t", "test\x7f", "test\x85"):
             with self.subTest(token=token), self.assertRaisesRegex(ValueError, "token"):
                 AsyncClient(token=token)
+        # Non-ASCII tokens remain accepted in Python (matching 0.4.0).
+        AsyncClient(token="tokén")
         with patch.dict(os.environ, SYSTOLE_TOKEN="test\r"), self.assertRaises(ValueError):
             Client()
 
@@ -1069,7 +1071,7 @@ class Units(unittest.IsolatedAsyncioTestCase):
         await srv.start_server()
         try:
             async with AsyncClient(str(srv.make_url("/")), token="test", retries=0) as client:
-                worker = AsyncWorker(client, ["test"], concurrency=1, lease_ms=1000)
+                worker = AsyncWorker(client, ["test"], concurrency=1, lease_ms=3000)
 
                 @worker.handler("test")
                 async def handle(value: int, ctx: AsyncContext) -> int:
@@ -1082,13 +1084,285 @@ class Units(unittest.IsolatedAsyncioTestCase):
                     return value
 
                 async with worker:
-                    await asyncio.wait_for(done.wait(), 3.0)
+                    await asyncio.wait_for(done.wait(), 5.0)
                     hang.set()
                 elapsed = lost_at[0] - started_at[0]
-                self.assertLess(elapsed, 1.07, f"expected lease expiry near 1.0 s, took {elapsed:.3f} s")
+                self.assertLess(elapsed, 3.2, f"expected lease expiry near 3.0 s, took {elapsed:.3f} s")
         finally:
             hang.set()
             await srv.close()
+
+    async def test_progress_during_unanswered_heartbeat_no_hot_loop(self) -> None:
+        # P1: ctx.progress() moves expires while a timer heartbeat is out; _tick_leases must not spin.
+        done = asyncio.Event()
+        hang = asyncio.Event()
+        served = 0
+        progress_seen = asyncio.Event()
+
+        async def route(req: web.Request) -> web.StreamResponse:
+            nonlocal served
+            if req.path.startswith("/v1/events"):
+                resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await resp.prepare(req)
+                await resp.write(b": hi\n\n")
+                await done.wait()
+                return resp
+            if req.path == "/v1/next":
+                return refused("not_found", 404)
+            if req.path == "/v1/claim":
+                served += 1
+                return web.json_response({"jobs": [claim(1)] if served == 1 else []})
+            if req.path.endswith("/heartbeat"):
+                body = await req.json()
+                if "progress" in body:
+                    progress_seen.set()
+                    return web.json_response({"cancelled": False})
+                await hang.wait()
+                return web.json_response({"cancelled": False})
+            if req.path == "/v1/complete":
+                body = await req.json()
+                return web.json_response({"results": [{"ok": True} for _ in body["jobs"]]})
+            return web.json_response({"ok": True})
+
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", route)
+        srv = TestServer(app)
+        await srv.start_server()
+        try:
+            async with AsyncClient(str(srv.make_url("/")), token="test", retries=0) as client:
+                worker = AsyncWorker(client, ["test"], concurrency=1, lease_ms=3000)
+                ticks = 0
+                orig_tick = worker._tick_leases
+
+                def count_ticks() -> None:
+                    nonlocal ticks
+                    ticks += 1
+                    orig_tick()
+
+                worker._tick_leases = count_ticks  # type: ignore[method-assign]
+
+                @worker.handler("test")
+                async def handle(value: int, ctx: AsyncContext) -> int:
+                    await asyncio.sleep(2.5)
+                    await ctx.progress(1)
+                    await asyncio.sleep(0.7)
+                    done.set()
+                    return value
+
+                async with worker:
+                    await asyncio.wait_for(done.wait(), 6.0)
+                    hang.set()
+                self.assertTrue(progress_seen.is_set())
+                self.assertLess(ticks, 25, f"lease timer spun hot: {ticks} ticks")
+        finally:
+            hang.set()
+            done.set()
+            await srv.close()
+
+    async def test_unreadable_refill_reported_and_p6_refill_lease_overload_stop_wait(self) -> None:
+        # P4 (unreadable refill reported via on_error without failing saved completion)
+        # + P6 (refill lease counted from asked; /v1/next not retried immediately after overloaded;
+        #       failed /v1/next during stop returns early without reporting error or sleeping).
+        # 1. Unreadable refill answer: saved completion succeeds once, on_error receives unexpected_response.
+        completes = 0
+        errors1: list[tuple[Exception, object]] = []
+        done1 = asyncio.Event()
+        served1 = 0
+
+        async def route1(req: web.Request) -> web.StreamResponse:
+            nonlocal completes, served1
+            if req.path.startswith("/v1/events"):
+                resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await resp.prepare(req)
+                await resp.write(b": hi\n\n")
+                await done1.wait()
+                return resp
+            if req.path == "/v1/next":
+                return refused("not_found", 404)
+            if req.path == "/v1/claim":
+                served1 += 1
+                return web.json_response({"jobs": [claim(1)] if served1 == 1 else []})
+            if req.path == "/v1/complete":
+                completes += 1
+                return web.json_response({"results": [{"ok": True}], "jobs": [{"id": 12345}]})
+            return web.json_response({"ok": True})
+
+        app1 = web.Application()
+        app1.router.add_route("*", "/{path:.*}", route1)
+        srv1 = TestServer(app1)
+        await srv1.start_server()
+        try:
+            async with AsyncClient(str(srv1.make_url("/")), token="test", retries=0) as client:
+                worker = AsyncWorker(client, ["test"], concurrency=1, on_error=lambda e, j: errors1.append((e, j)))
+
+                @worker.handler("test")
+                async def h1(v: int, ctx: AsyncContext) -> int:
+                    return v
+
+                async with worker:
+                    await asyncio.sleep(0.25)
+                done1.set()
+            self.assertEqual(completes, 1, "saved completion must not retry on bad refill")
+            self.assertTrue(any(j is None and isinstance(e, SystoleError) and e.code == "unexpected_response" for e, j in errors1))
+            self.assertTrue(all(j is None for _, j in errors1))
+        finally:
+            done1.set()
+            await srv1.close()
+
+        # 2. Refill lease counted from asked (not from answer): slow complete+refill (~0.75 s on 2.0 s lease).
+        done2 = asyncio.Event()
+        hang2 = asyncio.Event()
+        served2 = 0
+        refill_elapsed: list[float] = []
+
+        async def route2(req: web.Request) -> web.StreamResponse:
+            nonlocal served2
+            if req.path.startswith("/v1/events"):
+                resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await resp.prepare(req)
+                await resp.write(b": hi\n\n")
+                await done2.wait()
+                return resp
+            if req.path == "/v1/next":
+                return refused("not_found", 404)
+            if req.path == "/v1/claim":
+                served2 += 1
+                return web.json_response({"jobs": [claim(1)] if served2 == 1 else []})
+            if req.path == "/v1/complete":
+                body = await req.json()
+                if "claim" in body and served2 == 1:
+                    served2 += 1
+                    await asyncio.sleep(0.75)
+                    return web.json_response({"results": [{"ok": True}], "jobs": [claim(2)]})
+                return web.json_response({"results": [{"ok": True}]})
+            if req.path.endswith("/heartbeat"):
+                await hang2.wait()
+                return web.json_response({"cancelled": False})
+            return web.json_response({"ok": True})
+
+        app2 = web.Application()
+        app2.router.add_route("*", "/{path:.*}", route2)
+        srv2 = TestServer(app2)
+        await srv2.start_server()
+        try:
+            async with AsyncClient(str(srv2.make_url("/")), token="test", retries=0) as client:
+                worker = AsyncWorker(client, ["test"], concurrency=1, lease_ms=2000)
+
+                @worker.handler("test")
+                async def h2(v: int, ctx: AsyncContext) -> int:
+                    if v == 1:
+                        return 1
+                    t0 = asyncio.get_running_loop().time()
+                    await ctx.wait_cancelled()
+                    refill_elapsed.append(asyncio.get_running_loop().time() - t0)
+                    done2.set()
+                    return 2
+
+                async with worker:
+                    await asyncio.wait_for(done2.wait(), 4.0)
+                    hang2.set()
+            self.assertEqual(len(refill_elapsed), 1)
+            self.assertLess(refill_elapsed[0], 1.6, f"refill lease must count from asked, not answer ({refill_elapsed[0]:.3f} s)")
+        finally:
+            hang2.set()
+            done2.set()
+            await srv2.close()
+
+        # 3. Overloaded /v1/next backs off (not retried immediately); failed /v1/next during stop returns early.
+        next_calls = 0
+        claim_calls = 0
+        done3 = asyncio.Event()
+        overloaded_once = asyncio.Event()
+
+        async def route3(req: web.Request) -> web.StreamResponse:
+            nonlocal next_calls, claim_calls
+            if req.path.startswith("/v1/events"):
+                resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await resp.prepare(req)
+                await resp.write(b": hi\n\n")
+                await done3.wait()
+                return resp
+            if req.path == "/v1/next":
+                next_calls += 1
+                overloaded_once.set()
+                return refused("overloaded", 503)
+            if req.path == "/v1/claim":
+                claim_calls += 1
+                return web.json_response({"jobs": []})
+            return web.json_response({"ok": True})
+
+        app3 = web.Application()
+        app3.router.add_route("*", "/{path:.*}", route3)
+        srv3 = TestServer(app3)
+        await srv3.start_server()
+        try:
+            async with AsyncClient(str(srv3.make_url("/")), token="test", retries=0) as client:
+                worker = AsyncWorker(client, ["test"], concurrency=1, lease_ms=1000, poll_interval_ms=300)
+
+                @worker.handler("test")
+                async def h3(v: int, ctx: AsyncContext) -> int:
+                    return v
+
+                async with worker:
+                    await asyncio.wait_for(overloaded_once.wait(), 2.0)
+                    await asyncio.sleep(0.5)
+                done3.set()
+            self.assertEqual(next_calls, 1, f"/v1/next must back off after overloaded, saw {next_calls} calls")
+            self.assertGreaterEqual(claim_calls, 1)
+        finally:
+            done3.set()
+            await srv3.close()
+
+        # 4. Failed /v1/next during stop returns immediately without reporting error or sleeping.
+        in_next = asyncio.Event()
+        drop_next = asyncio.Event()
+        errors4: list[Exception] = []
+        done4 = asyncio.Event()
+
+        async def route4(req: web.Request) -> web.StreamResponse:
+            if req.path.startswith("/v1/events"):
+                resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await resp.prepare(req)
+                await resp.write(b": hi\n\n")
+                await done4.wait()
+                return resp
+            if req.path == "/v1/claim":
+                return web.json_response({"jobs": []})
+            if req.path == "/v1/next":
+                in_next.set()
+                await drop_next.wait()
+                assert req.transport is not None
+                req.transport.close()
+                return web.Response()
+            return web.json_response({"ok": True})
+
+        app4 = web.Application()
+        app4.router.add_route("*", "/{path:.*}", route4)
+        srv4 = TestServer(app4)
+        await srv4.start_server()
+        try:
+            async with AsyncClient(str(srv4.make_url("/")), token="test", retries=0) as client:
+                worker = AsyncWorker(client, ["test"], concurrency=1, lease_ms=2000, poll_interval_ms=1000, on_error=lambda e, _: errors4.append(e))
+
+                @worker.handler("test")
+                async def h4(v: int, ctx: AsyncContext) -> int:
+                    return v
+
+                await worker.start()
+                await asyncio.wait_for(in_next.wait(), 2.0)
+                t0 = asyncio.get_running_loop().time()
+                stop_task = asyncio.create_task(worker.stop(timeout=5))
+                await asyncio.sleep(0.02)
+                drop_next.set()
+                await asyncio.wait_for(stop_task, 1.0)
+                dt = asyncio.get_running_loop().time() - t0
+                done4.set()
+            self.assertEqual(errors4, [], f"failed /v1/next during stop must not report errors: {errors4}")
+            self.assertLess(dt, 0.25, f"failed /v1/next during stop must return early, took {dt:.3f} s")
+        finally:
+            drop_next.set()
+            done4.set()
+            await srv4.close()
 
     async def test_connection_cap_and_heartbeat_priority(self) -> None:
         # Cap normal connections at 100, and heartbeats must not starve behind 100 slow requests.

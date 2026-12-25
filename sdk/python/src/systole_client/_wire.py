@@ -171,16 +171,45 @@ def ok(obj: dict[str, JSON]) -> None:
 
 
 def enqueued(obj: dict[str, JSON]) -> Enqueued:
-    return Enqueued(
-        read(obj, "id", str), read(obj, "duplicate", bool), optional(obj, "replaced", bool) or False
-    )
+    job_id = obj.get("id")
+    dup = obj.get("duplicate")
+    rep = obj.get("replaced")
+    if type(job_id) is not str:
+        raise unexpected("id")
+    if type(dup) is not bool:
+        raise unexpected("duplicate")
+    if rep is None:
+        return Enqueued(job_id, dup, False)
+    if type(rep) is not bool:
+        raise unexpected("replaced")
+    return Enqueued(job_id, dup, rep)
 
 
 def enqueued_many(obj: dict[str, JSON], count: int) -> list[Enqueued]:
-    jobs = items(obj, "jobs", enqueued)
-    if len(jobs) != count:
+    values = obj.get("jobs")
+    if type(values) is not list:
+        raise unexpected("jobs")
+    if len(values) != count:
         raise unexpected(f"{count} jobs")
-    return jobs
+    out: list[Enqueued] = []
+    append = out.append
+    for v in values:
+        if type(v) is not dict:
+            raise unexpected("an object")
+        job_id = v.get("id")
+        dup = v.get("duplicate")
+        rep = v.get("replaced")
+        if type(job_id) is not str:
+            raise unexpected("id")
+        if type(dup) is not bool:
+            raise unexpected("duplicate")
+        if rep is None:
+            append(Enqueued(job_id, dup, False))
+        elif type(rep) is bool:
+            append(Enqueued(job_id, dup, rep))
+        else:
+            raise unexpected("replaced")
+    return out
 
 
 def _step(obj: dict[str, JSON]) -> Step:
@@ -202,25 +231,78 @@ def _attempt(obj: dict[str, JSON]) -> Attempt:
 
 
 def claim(obj: dict[str, JSON]) -> Claim:
-    try:
-        job_id = check_name(read(obj, "id", str))
-    except ValueError as error:
-        raise unexpected("a valid job id") from error
+    raw_id = obj.get("id")
+    if type(raw_id) is not str:
+        raise unexpected("id")
+    if _CONTROLS.search(raw_id) or not 0 < len(raw_id.encode()) <= 200 or raw_id in (".", ".."):
+        raise unexpected("a valid job id")
+    queue = obj.get("queue")
+    group = obj.get("group")
+    name = obj.get("name")
+    attempt = obj.get("attempt")
+    max_attempts = obj.get("max_attempts")
+    lease = obj.get("lease")
+    lease_until = obj.get("lease_until")
+    steps_raw = obj.get("steps")
+    signals_raw = obj.get("signals")
+    after_raw = obj.get("after")
+    on_lost_raw = obj.get("on_lost")
+    traceparent = obj.get("traceparent")
+    if (
+        type(queue) is not str
+        or (group is not None and type(group) is not str)
+        or type(name) is not str
+        or type(attempt) is not int
+        or type(max_attempts) is not int
+        or type(lease) is not str
+        or type(lease_until) is not int
+        or type(steps_raw) is not list
+        or type(signals_raw) is not list
+        or (traceparent is not None and type(traceparent) is not str)
+    ):
+        # Fall back to field-by-field helpers to produce the exact expected field name in the error.
+        return Claim(
+            raw_id,
+            read(obj, "queue", str),
+            optional(obj, "group", str),
+            read(obj, "name", str),
+            read(obj, "attempt", int),
+            read(obj, "max_attempts", int),
+            read(obj, "lease", str),
+            obj.get("payload"),
+            read(obj, "lease_until", int),
+            items(obj, "steps", _step),
+            items(obj, "signals", _signal),
+            _after(obj),
+            _on_lost(obj),
+            optional(obj, "traceparent", str),
+        )
+    if on_lost_raw is None:
+        on_lost: OnLost | Literal["unknown"] | None = None
+    elif on_lost_raw == "retry" or on_lost_raw == "hold":
+        on_lost = cast(OnLost, on_lost_raw)
+    elif type(on_lost_raw) is str:
+        on_lost = "unknown"
+    else:
+        raise unexpected("on_lost")
+    steps = [_step(fields(v)) for v in steps_raw] if steps_raw else []
+    signals = [_signal(fields(v)) for v in signals_raw] if signals_raw else []
+    after = None if after_raw is None else items(obj, "after", _awaited)
     return Claim(
-        job_id,
-        read(obj, "queue", str),
-        optional(obj, "group", str),
-        read(obj, "name", str),
-        read(obj, "attempt", int),
-        read(obj, "max_attempts", int),
-        read(obj, "lease", str),
+        raw_id,
+        queue,
+        group,
+        name,
+        attempt,
+        max_attempts,
+        lease,
         obj.get("payload"),
-        read(obj, "lease_until", int),
-        items(obj, "steps", _step),
-        items(obj, "signals", _signal),
-        _after(obj),
-        _on_lost(obj),
-        optional(obj, "traceparent", str),
+        lease_until,
+        steps,
+        signals,
+        after,
+        on_lost,
+        traceparent,
     )
 
 

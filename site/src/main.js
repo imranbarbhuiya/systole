@@ -203,6 +203,12 @@ for (const b of document.querySelectorAll(".cmd")) {
 
 if (matchMedia("(min-width:1000px)").matches) for (const d of document.querySelectorAll("aside details")) d.open = true;
 
+// ---- The scrollbar
+if ("bleed" in root.dataset) {
+  const no = () => delete root.dataset.bleed; // the browser's own is back
+  import("./blood.js").then(({ open }) => { const bar = open({ root, isNight, drip: () => sound?.drip() }); theme.addEventListener("click", bar.redraw); }).catch(no);
+}
+
 // ---- Messages
 let hush = 0;
 function toast(text) {

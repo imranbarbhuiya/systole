@@ -23,7 +23,7 @@ cpSync(join(here, "public"), dist, { recursive: true });
 const js = await Bun.build({ entrypoints: [join(here, "src/main.js")], outdir: join(dist, "a"), minify: true, splitting: true, target: "browser", naming: "[name]-[hash].[ext]" });
 if (!js.success) throw new AggregateError(js.logs, "The script didn't build");
 const script = "/a/" + js.outputs.find((o) => o.kind === "entry-point").path.split("/").pop();
-const theme = `try{const t=localStorage.getItem("systole-theme");if(t)document.documentElement.dataset.theme=t}catch{}`;
+const theme = `try{const t=localStorage.getItem("systole-theme");if(t)document.documentElement.dataset.theme=t}catch{}if(matchMedia("(hover:hover) and (pointer:fine) and (forced-colors:none) and (prefers-reduced-motion:no-preference)").matches)document.documentElement.dataset.bleed=""`;
 const styles = await Bun.build({ entrypoints: [join(here, "src/style.css")], minify: true, external: ["/fonts/*", "/*.svg"] });
 if (!styles.success) throw new AggregateError(styles.logs, "The styles didn't build");
 const css = (await styles.outputs[0].text()).trim();

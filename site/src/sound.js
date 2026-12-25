@@ -38,6 +38,7 @@ export function open() {
       o.connect(g).connect(main); o.start();
       line = { o, g };
     },
+    drip() { note("sine", 520, ac.currentTime + 0.01, 0.09, 0.05, 1300); },
     /** lub-dub */
     heart(gain = 0.9) { const t = ac.currentTime + 0.01; note("sine", 120, t, 0.16, gain, 42); note("sine", 96, t + 0.17, 0.13, gain * 0.6, 40); },
     /** One beat of the race: a beat is `length` seconds, and more of the band joins as `level` rises. */

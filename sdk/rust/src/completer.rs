@@ -1,12 +1,15 @@
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use crate::error::{Code, Error, StopReason};
-use crate::model::{Json, Refusal};
+use crate::model::{Claimed, Json, Refusal};
 use crate::run::Run;
 use crate::time::backoff;
 use crate::transport::{Call, Transport};
@@ -14,6 +17,41 @@ use crate::transport::{Call, Transport};
 const MAX_ITEMS: usize = 1_000;
 /// Half of what the server takes.
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Shared flags coordinating refill claims between [`Worker`](crate::Worker) and [`Completer`].
+pub(crate) struct RefillState {
+    pub(crate) may_have_work: AtomicBool,
+    pub(crate) stopping: AtomicBool,
+    pub(crate) refilling: AtomicBool,
+    /// Jobs already claimed by a refill response and queued on the delivery channel, not yet in `runs`.
+    pub(crate) pending_jobs: AtomicUsize,
+}
+
+impl RefillState {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(RefillState {
+            may_have_work: AtomicBool::new(true),
+            stopping: AtomicBool::new(false),
+            refilling: AtomicBool::new(false),
+            pending_jobs: AtomicUsize::new(0),
+        })
+    }
+}
+
+pub(crate) struct RefillConfig {
+    pub(crate) queues: Vec<String>,
+    pub(crate) worker: String,
+    pub(crate) lease_ms: i64,
+    pub(crate) max_claim: usize,
+    pub(crate) state: Arc<RefillState>,
+    pub(crate) tx: mpsc::UnboundedSender<RefillDelivery>,
+}
+
+pub(crate) struct RefillDelivery {
+    pub(crate) jobs: Vec<Claimed>,
+    pub(crate) asked_at: Instant,
+    pub(crate) limit: usize,
+}
 
 /// Sends results in batches without ever waiting to fill one: whatever finishes while a request is
 /// out goes with the next.
@@ -40,13 +78,25 @@ struct Completion<'a> {
 }
 
 #[derive(Serialize)]
+struct ClaimBody<'a> {
+    queues: &'a [String],
+    limit: usize,
+    worker: &'a str,
+    lease_ms: i64,
+}
+
+#[derive(Serialize)]
 struct Batch<'a> {
     jobs: Vec<Completion<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim: Option<ClaimBody<'a>>,
 }
 
 #[derive(Deserialize)]
 struct Answer {
     results: Vec<Outcome>,
+    #[serde(default)]
+    jobs: Option<Vec<Claimed>>,
 }
 
 /// `{"ok":true}` or an error. Anything else is not our server's.
@@ -61,9 +111,9 @@ const PATH: &str = "/v1/complete";
 
 impl Completer {
     /// Also returns what does the sending. It ends when every `Completer` is gone.
-    pub(crate) fn new(transport: Arc<Transport>, timeout: Duration) -> (Self, impl Future<Output = ()> + Send) {
+    pub(crate) fn new(transport: Arc<Transport>, timeout: Duration, refill: RefillConfig) -> (Self, impl Future<Output = ()> + Send) {
         let (items, queue) = mpsc::unbounded_channel();
-        (Completer { items }, send_all(transport, timeout, queue))
+        (Completer { items }, send_all(transport, timeout, queue, refill))
     }
 
     /// Returns once the server has answered, or a try got no answer and the lease has ended. The
@@ -81,9 +131,10 @@ impl Completer {
     }
 }
 
-async fn send_all(transport: Arc<Transport>, timeout: Duration, mut items: mpsc::UnboundedReceiver<Item>) {
+async fn send_all(transport: Arc<Transport>, timeout: Duration, mut items: mpsc::UnboundedReceiver<Item>, refill: RefillConfig) {
     let mut queue = VecDeque::new();
     let mut failures = 0;
+    let mut refill_supported = true;
     loop {
         if queue.is_empty() {
             let Some(item) = items.recv().await else { return };
@@ -95,9 +146,50 @@ async fn send_all(transport: Arc<Transport>, timeout: Duration, mut items: mpsc:
             queue.push_back(item);
         }
         let mut batch = take(&mut queue);
-        match send(&transport, timeout, &batch).await {
-            Ok(results) => {
+        let want_refill = refill_supported
+            && batch.len() <= refill.max_claim
+            && !batch.iter().any(|item| item.unsure)
+            && !refill.state.stopping.load(Ordering::Acquire)
+            && refill.state.may_have_work.swap(false, Ordering::AcqRel);
+        let claimed_refill = if want_refill {
+            if refill.state.refilling.swap(true, Ordering::AcqRel) {
+                refill.state.may_have_work.store(true, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        let asked_at = Instant::now();
+        let outcome = if claimed_refill {
+            match send(&transport, timeout, &batch, Some(&refill)).await {
+                Ok(ans) => Ok(ans),
+                Err(error) if error.permanent() || error.code() == Some(&Code::Forbidden) => {
+                    if error.code() == Some(&Code::Invalid) {
+                        refill_supported = false;
+                    }
+                    refill.state.refilling.store(false, Ordering::Release);
+                    refill.state.may_have_work.store(true, Ordering::Release);
+                    send(&transport, timeout, &batch, None).await
+                }
+                Err(error) => {
+                    refill.state.refilling.store(false, Ordering::Release);
+                    refill.state.may_have_work.store(true, Ordering::Release);
+                    Err(error)
+                }
+            }
+        } else {
+            send(&transport, timeout, &batch, None).await
+        };
+
+        match outcome {
+            Ok((results, jobs)) => {
                 failures = 0;
+                let count = batch.len();
+                let mut outcomes = Vec::with_capacity(count);
+                let mut all_ok = true;
                 for (item, result) in batch.into_iter().zip(results) {
                     let outcome = match result {
                         Outcome { ok: true, error: None } => Ok(()),
@@ -108,11 +200,41 @@ async fn send_all(transport: Arc<Transport>, timeout: Duration, mut items: mpsc:
                             Ok(())
                         }
                         Outcome { ok: false, error: Some(Refusal { code, message }) } => {
+                            all_ok = false;
                             Err(Error::Api { code: Code::parse(&code), status: 200, message, request: request() })
                         }
-                        _ => Err(odd("a result is neither saved nor refused")),
+                        _ => {
+                            all_ok = false;
+                            Err(odd("a result is neither saved nor refused"))
+                        }
                     };
-                    let _ = item.reply.send(outcome);
+                    outcomes.push((item.reply, outcome));
+                }
+                if claimed_refill {
+                    // Hand off refill jobs before waking completing tasks so slots pass directly
+                    // to the replacements and the ordinary claim loop cannot over-claim.
+                    if let Some(jobs) = jobs {
+                        if all_ok && jobs.len() <= count {
+                            let n = jobs.len();
+                            if n == count {
+                                refill.state.may_have_work.store(true, Ordering::Release);
+                            }
+                            if n > 0 {
+                                refill.state.pending_jobs.fetch_add(n, Ordering::AcqRel);
+                                if refill.tx.send(RefillDelivery { jobs, asked_at, limit: count }).is_err() {
+                                    refill.state.pending_jobs.fetch_sub(n, Ordering::AcqRel);
+                                }
+                            }
+                        } else {
+                            refill.state.may_have_work.store(true, Ordering::Release);
+                        }
+                    } else {
+                        refill.state.may_have_work.store(true, Ordering::Release);
+                    }
+                    refill.state.refilling.store(false, Ordering::Release);
+                }
+                for (reply, outcome) in outcomes {
+                    let _ = reply.send(outcome);
                 }
             }
             Err(error) if error.worth_repeating(true) => {
@@ -143,13 +265,19 @@ async fn send_all(transport: Arc<Transport>, timeout: Duration, mut items: mpsc:
     }
 }
 
-async fn send(transport: &Transport, timeout: Duration, batch: &[Item]) -> Result<Vec<Outcome>, Error> {
+async fn send(
+    transport: &Transport,
+    timeout: Duration,
+    batch: &[Item],
+    refill: Option<&RefillConfig>,
+) -> Result<(Vec<Outcome>, Option<Vec<Claimed>>), Error> {
     let jobs = batch.iter().map(|item| Completion { id: &item.run.info.id, lease: &item.run.lease, result: &item.result }).collect();
-    let answer: Answer = transport.once(&Call::post(PATH).body(&Batch { jobs })?, timeout).await?;
+    let claim = refill.map(|cfg| ClaimBody { queues: &cfg.queues, limit: batch.len(), worker: &cfg.worker, lease_ms: cfg.lease_ms });
+    let answer: Answer = transport.once(&Call::post(PATH).body(&Batch { jobs, claim })?, timeout).await?;
     if answer.results.len() != batch.len() {
         return Err(odd("the number of results is wrong"));
     }
-    Ok(answer.results)
+    Ok((answer.results, answer.jobs))
 }
 
 fn take(queue: &mut VecDeque<Item>) -> Vec<Item> {

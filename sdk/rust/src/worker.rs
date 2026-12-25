@@ -3,18 +3,19 @@ use std::fmt;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::client::Client;
-use crate::completer::Completer;
-use crate::error::{Error, JobError, JobResult, MAX_NAME, Outcome, Retry, StopReason, check_name};
+use crate::completer::{Completer, RefillConfig, RefillDelivery, RefillState};
+use crate::error::{Code, Error, JobError, JobResult, MAX_NAME, Outcome, Retry, StopReason, check_name};
 use crate::events::{Hint, listen};
 use crate::model::{Claimed, Jobs, Json};
 use crate::run::{Context, JobInfo, Run, lock};
@@ -460,7 +461,17 @@ impl Worker {
     pub async fn run_until<F: Future>(self, shutdown: F) {
         let Worker { shared, settings } = self;
         let results_timeout = (settings.lease / 2).min(Duration::from_secs(10));
-        let (completer, sending) = Completer::new(Arc::clone(&shared.transport), results_timeout);
+        let refill_state = RefillState::new();
+        let (refill_tx, mut refill_rx) = mpsc::unbounded_channel::<RefillDelivery>();
+        let refill_cfg = RefillConfig {
+            queues: settings.queues.clone(),
+            worker: settings.name.clone(),
+            lease_ms: millis(settings.lease),
+            max_claim: MAX_CLAIM,
+            state: Arc::clone(&refill_state),
+            tx: refill_tx,
+        };
+        let (completer, sending) = Completer::new(Arc::clone(&shared.transport), results_timeout, refill_cfg);
         let _sending = AbortOnDrop(tokio::spawn(sending));
         let events = AbortOnDrop(tokio::spawn(follow_events(Arc::clone(&shared), settings.queues.clone())));
         let mut events = Some(events);
@@ -469,7 +480,11 @@ impl Worker {
         let mut phase = Phase::Working;
         let mut claiming = None;
         let mut claim_started = false;
-        let mut may_have_work = true;
+        let mut waiting = false;
+        let mut wait_supported = true;
+        let mut wait_failures: u32 = 0;
+        let mut reported_wait = false;
+        let mut retry_wait_at: Option<Instant> = None;
         let mut next_poll = Instant::now();
         let mut failures = 0;
         let mut retry_at = None;
@@ -477,36 +492,86 @@ impl Worker {
 
         loop {
             let working = matches!(phase, Phase::Working);
-            let free = settings.concurrency.saturating_sub(runs.len());
-            if working && claiming.is_none() && retry_at.is_none() && free > 0 && may_have_work {
-                // Before the request, so that an event during it leads to another claim.
-                may_have_work = false;
-                next_poll = Instant::now() + settings.poll_interval;
-                claiming = Some(Box::pin(claim(&shared.transport, &settings, free.min(MAX_CLAIM))));
+            let pending = refill_state.pending_jobs.load(Ordering::Acquire);
+            let free = settings.concurrency.saturating_sub(runs.len() + pending);
+            let may_have_work = refill_state.may_have_work.load(Ordering::Acquire);
+            let refilling = refill_state.refilling.load(Ordering::Acquire);
+            let idle = !may_have_work
+                && runs.is_empty()
+                && pending == 0
+                && !refilling
+                && settings.poll_interval >= (settings.lease / 4).min(Duration::from_secs(3));
+            let now = Instant::now();
+            let wait_ready = wait_supported && retry_wait_at.is_none_or(|at| now >= at);
+            let should_wait = idle && wait_ready;
+
+            if working && claiming.is_none() && retry_at.is_none() && free > 0 && (may_have_work || should_wait) {
+                if may_have_work {
+                    refill_state.may_have_work.store(false, Ordering::Release);
+                }
+                let use_wait = !may_have_work && should_wait;
+                next_poll = now + settings.poll_interval;
+                claiming = Some(Box::pin(claim(&shared.transport, &settings, free.min(MAX_CLAIM), use_wait)));
                 claim_started = false;
+                waiting = use_wait;
             }
-            if !working && claiming.is_none() && runs.is_empty() {
+            if !working && claiming.is_none() && runs.is_empty() && pending == 0 && !refilling {
                 return;
             }
             let deadline = match phase {
                 Phase::Working => None,
                 Phase::Finishing { until } | Phase::Stopping { until } => Some(until),
             };
+            let poll_or_retry = if idle && wait_supported {
+                match retry_wait_at {
+                    Some(at) if at < next_poll => at,
+                    _ => next_poll,
+                }
+            } else {
+                next_poll
+            };
             tokio::select! {
                 biased;
                 _ = &mut shutdown, if working => {
+                    refill_state.stopping.store(true, Ordering::Release);
                     events.take();
                     if !claim_started {
                         claiming = None; // Nothing was sent yet, and now nothing will be.
+                        waiting = false;
                     }
                     phase = Phase::Finishing { until: Instant::now() + settings.shutdown_timeout };
                 }
+                Some(RefillDelivery { jobs, asked_at, limit }) = refill_rx.recv() => {
+                    let count = jobs.len();
+                    if working && count >= limit {
+                        refill_state.may_have_work.store(true, Ordering::Release);
+                    }
+                    for job in jobs {
+                        let (run, payload) = Run::new(Arc::clone(&shared.transport), job, settings.lease, asked_at);
+                        let payload = working.then_some(payload);
+                        runs.spawn(Arc::clone(&shared).look_after(run, payload, completer.clone()));
+                    }
+                    if count > 0 {
+                        refill_state.pending_jobs.fetch_sub(count, Ordering::AcqRel);
+                    }
+                }
                 claimed = async { claim_started = true; until_ready(&mut claiming).await } => {
+                    let was_waiting = waiting;
                     claiming = None;
+                    waiting = false;
                     match claimed {
                         Ok(Claim { jobs, asked_at, limit }) => {
                             failures = 0;
-                            may_have_work |= jobs.len() >= limit;
+                            if was_waiting {
+                                wait_failures = 0;
+                                reported_wait = false;
+                            } else if wait_failures == 2 {
+                                retry_wait_at = Some(Instant::now() + Duration::from_millis(55_000 + (random() % 10_001)));
+                                wait_failures = 0;
+                            }
+                            if jobs.len() >= limit {
+                                refill_state.may_have_work.store(true, Ordering::Release);
+                            }
                             for job in jobs {
                                 let (run, payload) = Run::new(Arc::clone(&shared.transport), job, settings.lease, asked_at);
                                 let payload = working.then_some(payload);
@@ -514,10 +579,28 @@ impl Worker {
                             }
                         }
                         Err(error) => {
-                            if failures == 0 {
+                            if was_waiting && !working {
+                                continue;
+                            }
+                            if was_waiting && matches!(error.code(), Some(Code::NotFound | Code::Overloaded)) {
+                                if error.code() == Some(&Code::NotFound) {
+                                    wait_supported = false;
+                                } else {
+                                    retry_wait_at = Some(Instant::now() + Duration::from_millis(55_000 + (random() % 10_001)));
+                                }
+                                wait_failures = 0;
+                                continue;
+                            }
+                            if failures == 0 && !(was_waiting && reported_wait) {
                                 shared.report(None, WorkerErrorKind::Server(error)); // Once per outage.
                             }
-                            may_have_work = true;
+                            if was_waiting {
+                                reported_wait = true;
+                                wait_failures = wait_failures.saturating_add(1);
+                            } else {
+                                wait_failures = 0;
+                            }
+                            refill_state.may_have_work.store(true, Ordering::Release);
                             let wait = backoff(failures, Duration::from_millis(250), Duration::from_secs(15));
                             retry_at = Some(Instant::now() + wait);
                             failures = failures.saturating_add(1);
@@ -525,8 +608,12 @@ impl Worker {
                     }
                 }
                 Some(_) = runs.join_next() => {}
-                () = shared.wake.notified(), if working => may_have_work = true,
-                () = sleep_until(next_poll), if working && free > 0 && claiming.is_none() && !may_have_work => may_have_work = true,
+                () = shared.wake.notified(), if working => refill_state.may_have_work.store(true, Ordering::Release),
+                () = sleep_until(poll_or_retry), if working && free > 0 && claiming.is_none() && !may_have_work => {
+                    if !idle || retry_wait_at.is_none_or(|at| Instant::now() < at) {
+                        refill_state.may_have_work.store(true, Ordering::Release);
+                    }
+                }
                 () = at(retry_at), if retry_at.is_some() => retry_at = None,
                 () = at(deadline), if deadline.is_some() => {
                     if let Phase::Stopping { .. } = phase {
@@ -564,7 +651,7 @@ struct Claim {
     limit: usize,
 }
 
-async fn claim(transport: &Transport, settings: &Settings, limit: usize) -> Result<Claim, Error> {
+async fn claim(transport: &Transport, settings: &Settings, limit: usize, wait: bool) -> Result<Claim, Error> {
     #[derive(Serialize)]
     struct Body<'a> {
         queues: &'a [String],
@@ -576,7 +663,8 @@ async fn claim(transport: &Transport, settings: &Settings, limit: usize) -> Resu
     let asked_at = Instant::now();
     // Not repeated at once: if the answer got lost, its jobs are leased until the lease ends.
     let timeout = settings.lease.min(Duration::from_secs(10));
-    let answer: Jobs<Claimed> = transport.once(&Call::post("/v1/claim").body(&body)?, timeout).await?;
+    let path = if wait { "/v1/next" } else { "/v1/claim" };
+    let answer: Jobs<Claimed> = transport.once(&Call::post(path).body(&body)?, timeout).await?;
     Ok(Claim { jobs: answer.jobs, asked_at, limit })
 }
 

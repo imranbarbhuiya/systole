@@ -60,9 +60,14 @@ async fn never_claims_more_than_its_free_slots() {
     let (active, limits, most) = (Counter::default(), Seen::new(), Seen::new());
     let (running, seen) = (active.clone(), limits.clone());
     network.fault(move |sent| {
-        if sent.path == "/v1/claim" {
+        if sent.path == "/v1/claim" || sent.path == "/v1/next" {
             let body: serde_json::Value = serde_json::from_str(&sent.body).unwrap();
             seen.push(body["limit"].as_u64().unwrap() <= 3 - running.get());
+        } else if sent.path == "/v1/complete" {
+            let body: serde_json::Value = serde_json::from_str(&sent.body).unwrap();
+            if let Some(claim) = body.get("claim") {
+                seen.push(claim["limit"].as_u64().unwrap() <= 3 - running.get());
+            }
         }
         Fault::None
     });
@@ -140,7 +145,113 @@ async fn an_idle_worker_waits_for_events_and_survives_a_cut_stream() {
     network.cut_streams();
     let second = client.enqueue(job("job")).await.unwrap().id;
     finished(&client, &second).await;
-    assert_eq!(network.count("/v1/events"), 2);
+    until("the stream reconnects", async || network.count("/v1/events") == 2).await;
+}
+
+#[tokio::test]
+async fn completing_refills_free_slots_and_falls_back_on_old_servers() {
+    let server = Server::start().await;
+    if !older_than(4) {
+        let network = Network::to(&server).await;
+        let client = network.client();
+        let ids = client.enqueue_many((0..12).map(|n| job("job").payload(&n))).await.unwrap();
+        let working = work(&client, |worker| {
+            worker.concurrency(2).handle("job", |n: usize, _| async move {
+                sleep(ms(10)).await;
+                Ok(n)
+            })
+        });
+        for (n, added) in ids.iter().enumerate() {
+            assert_eq!(finished(&client, &added.id).await.result.parse::<usize>().unwrap(), n);
+        }
+        let refills = network.sent().iter().filter(|sent| sent.path == "/v1/complete" && sent.body.contains("\"claim\"")).count();
+        assert!(refills >= 1, "expected at least one refill complete, saw {refills}");
+        let claims = network.count("/v1/claim");
+        assert!(claims <= 4, "expected refills to avoid repeated /v1/claim, saw {claims}");
+        let reports = working.reports.clone();
+        working.stop().await;
+        assert!(reports.kinds().is_empty(), "{:?}", reports.kinds());
+    }
+
+    // An older server that rejects `claim` on `/v1/complete` gets plain completes from then on.
+    let old_net = Network::to(&server).await;
+    old_net.fault(|sent| {
+        if sent.path == "/v1/complete" && sent.body.contains("\"claim\"") {
+            Fault::Instead(answer("400 Bad Request", r#"{"error":{"code":"invalid","message":"unknown field claim"}}"#))
+        } else {
+            Fault::None
+        }
+    });
+    let old_client = old_net.client();
+    let ids = old_client.enqueue_many((0..4).map(|n| job("job").payload(&n))).await.unwrap();
+    let working = work(&old_client, |worker| worker.concurrency(1).handle("job", |n: usize, _| async move { Ok(n) }));
+    for (n, added) in ids.iter().enumerate() {
+        assert_eq!(finished(&old_client, &added.id).await.result.parse::<usize>().unwrap(), n);
+    }
+    let rejected = old_net.sent().iter().filter(|sent| sent.path == "/v1/complete" && sent.body.contains("\"claim\"")).count();
+    assert_eq!(rejected, 1, "should stop asking for refill after first 400 invalid");
+    let reports = working.reports.clone();
+    working.stop().await;
+    assert!(reports.kinds().is_empty(), "{:?}", reports.kinds());
+}
+
+#[tokio::test]
+async fn an_idle_worker_waits_on_next_and_falls_back_on_404_and_overload() {
+    let server = Server::start().await;
+
+    // 1. Against a server with /v1/next, an idle worker waits on /v1/next and wakes immediately.
+    if !older_than(4) {
+        let network = Network::to(&server).await;
+        let client = network.client();
+        let working = work(&client, |worker| worker.poll_interval(NEVER).handle("job", |(): (), _| async { Ok("via-next") }));
+        until("the worker waits on /v1/next", async || network.count("/v1/next") >= 1).await;
+        let claims_before = network.count("/v1/claim");
+        let id = client.enqueue(job("job")).await.unwrap().id;
+        assert_eq!(finished(&client, &id).await.result.get(), "\"via-next\"");
+        assert_eq!(network.count("/v1/claim"), claims_before);
+        let reports = working.reports.clone();
+        working.stop().await;
+        assert!(reports.kinds().is_empty(), "{:?}", reports.kinds());
+    }
+
+    // 2. A 404 on /v1/next disables waiting claims permanently with no error reported.
+    let net404 = Network::to(&server).await;
+    net404.fault(|sent| {
+        if sent.path == "/v1/next" {
+            Fault::Instead(answer("404 Not Found", r#"{"error":{"code":"not_found","message":"not found"}}"#))
+        } else {
+            Fault::None
+        }
+    });
+    let client404 = net404.client();
+    let working = work(&client404, |worker| worker.poll_interval(NEVER).handle("job", |(): (), _| async { Ok("via-events") }));
+    until("404 fallback observed", async || net404.count("/v1/next") == 1 && net404.count("/v1/events") == 1).await;
+    sleep(ms(100)).await;
+    let id = client404.enqueue(job("job")).await.unwrap().id;
+    assert_eq!(finished(&client404, &id).await.result.get(), "\"via-events\"");
+    assert_eq!(net404.count("/v1/next"), 1, "must not retry /v1/next after 404");
+    let reports = working.reports.clone();
+    working.stop().await;
+    assert!(reports.kinds().is_empty(), "{:?}", reports.kinds());
+
+    // 3. An overloaded /v1/next backs off silently without reporting an error.
+    let net503 = Network::to(&server).await;
+    net503.fault(|sent| {
+        if sent.path == "/v1/next" {
+            Fault::Instead(answer("503 Service Unavailable", r#"{"error":{"code":"overloaded","message":"too many waiters"}}"#))
+        } else {
+            Fault::None
+        }
+    });
+    let client503 = net503.client();
+    let working = work(&client503, |worker| worker.poll_interval(NEVER).handle("job", |(): (), _| async { Ok("after-503") }));
+    until("overload fallback observed", async || net503.count("/v1/next") == 1 && net503.count("/v1/events") == 1).await;
+    let id = client503.enqueue(job("job")).await.unwrap().id;
+    assert_eq!(finished(&client503, &id).await.result.get(), "\"after-503\"");
+    assert_eq!(net503.count("/v1/next"), 1, "must back off /v1/next after overload");
+    let reports = working.reports.clone();
+    working.stop().await;
+    assert!(reports.kinds().is_empty(), "{:?}", reports.kinds());
 }
 
 #[tokio::test]

@@ -66,7 +66,6 @@ export default ({ bench: b, run }) => {
 <section class="s w"><h2>Not for everyone</h2><ul class="pick">
 <li><b>You need failover.</b> Systole is one process on one machine.</li>
 <li><b>Jobs must commit with your Postgres data.</b> River, Graphile Worker and pg-boss do that directly. Systole's TypeScript client has <a href="/docs/typescript#postgres-outbox">an outbox</a> for it.</li>
-<li><b>You need years of production use.</b> Take Sidekiq, BullMQ or Celery.</li>
 <li><b>It faces a network.</b> It has no TLS of its own yet, so put Caddy or nginx in front.</li></ul></section>
 
 <section class="s w"><h2>Try it in a minute</h2><p class="in">One download, no account, nothing to configure. Delete two things and it is gone.</p>

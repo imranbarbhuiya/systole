@@ -20,7 +20,7 @@ It is built from the rest of the repository, so most changes need nothing here:
 
 The address, the install commands and the list of docs are in `site.js`. The page text is in `pages/`. A test fails when a new benchmark makes a sentence untrue.
 
-`public/dashboard.webp` and `public/card.png` are screenshots, taken by hand.
+`public/dashboard.webp` is a screenshot, taken by hand. `bun scripts/images.mjs` draws `card.png`, which links to the site show, and the icons made from `favicon.svg`.
 
 There is more here than it says on the page. Hold <kbd>→</kbd>.
 

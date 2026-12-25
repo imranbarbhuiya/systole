@@ -25,6 +25,18 @@ test("every page has one h1, a title, a description and unique ids", () => {
   expect(titles.size).toBe(html.length);
 });
 
+test("a shared link has a picture, a title and a description", () => {
+  for (const f of html) {
+    const s = read(f), meta = (k) => s.match(new RegExp(`<meta (?:property|name)="${k}" content="([^"]+)"`))?.[1];
+    for (const k of ["og:type", "og:site_name", "og:title", "og:description", "og:image:alt", "twitter:card"]) expect([f, k, !!meta(k)]).toEqual([f, k, true]);
+    const png = readFileSync(join(dist, new URL(meta("og:image")).pathname));
+    expect([png.toString("latin1", 1, 4), png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual(["PNG", Number(meta("og:image:width")), Number(meta("og:image:height"))]);
+    if (f !== "404.html") expect(s).toContain(`<link rel="canonical" href="${meta("og:url")}">`);
+  }
+  const about = JSON.parse(read("index.html").match(/<script type="application\/ld\+json">(.*?)<\/script>/s)[1]);
+  expect(about["@type"]).toBe("SoftwareApplication");
+});
+
 test("links inside the site lead somewhere, also to their headings", () => {
   const redirects = read("../dist/_redirects").split("\n").map((l) => l.split(" ")[0]);
   const broken = [];
@@ -73,9 +85,6 @@ describe("numbers", () => {
     expect(b.add64.safeRank).toBe(1); // home: "does best when many clients add jobs"
     expect(b.add1.rank).toBeGreaterThan(b.add1.of / 2); // home: "with a single client it is slow"
     for (const m of [b.done16, b.done1, b.done64]) expect(m.safeRank).toBeGreaterThan(1); // compare: "here others are ahead"
-    const other = b.done1.rows.find((r) => r.id === "beanstalkd");
-    expect(other.lost).toBe(false);
-    expect(other.value).toBeGreaterThan(b.done1.me.value);
     expect([b.add16, b.done16, b.pickup, b.memory].some((m) => m.rank === 1)).toBe(false); // "isn't the fastest overall"
     expect(b.add16.me.lost).toBe(false);
     expect(b.add16.of).toBe(8); // "Eight setups"

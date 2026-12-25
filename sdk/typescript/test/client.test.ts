@@ -272,11 +272,11 @@ test("plain HTTP reads a split UTF-8 response, rejects redirects and aborts inco
     assert.equal(request.headers.authorization, "Bearer secret");
     assert.equal(request.headers["user-agent"], "systole");
     request.resume();
-    if (request.url === "/v1/jobs" && requests.length === 1) {
+    if (request.url === "/api%20v1/v1/jobs" && requests.length === 1) {
       const bytes = Buffer.from('{"duplicate":false,"id":"☀"}');
       response.write(bytes.subarray(0, -3));
       response.end(bytes.subarray(-3));
-    } else if (request.url === "/v1/jobs") {
+    } else if (request.url === "/api%20v1/v1/jobs") {
       response.writeHead(307, { Location: "/elsewhere" }).end();
     } else {
       response.writeHead(200).write("{");
@@ -288,10 +288,10 @@ test("plain HTTP reads a split UTF-8 response, rejects redirects and aborts inco
   const address = server.address();
   assert.ok(address && typeof address === "object");
   const url = "http://127.0.0.1:" + address.port;
-  const client = new Systole({ url, token: "secret", retries: 0 });
+  const client = new Systole({ url: url + "/api%20v1/", token: "secret", retries: 0, timeoutMs: 1_000 });
   assert.equal((await client.enqueue({ queue: "reply" })).id, "☀");
   await assert.rejects(client.enqueue({ queue: "redirect" }), code("network"));
   const short = new Systole({ url, token: "secret", timeoutMs: 200, retries: 0 });
   await assert.rejects(short.jobs.get("1"), code("network"));
-  assert.deepEqual(requests, ["/v1/jobs", "/v1/jobs", "/v1/jobs/1"]);
+  assert.deepEqual(requests, ["/api%20v1/v1/jobs", "/api%20v1/v1/jobs", "/v1/jobs/1"]);
 });

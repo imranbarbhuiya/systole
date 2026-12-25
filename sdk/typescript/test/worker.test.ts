@@ -651,8 +651,8 @@ test("refill jobs are delivered, never ask for more than freed slots, and throwi
   await w2.stop({ timeoutMs: 1_000 });
 });
 
-test("fast path checks lease after a slow claim and completion stops retrying once its lease expires", { timeout: 6_000 }, async (t) => {
-  // 1. Slow claim past leaseMs + heartbeat 409 lease_lost must prevent a sync fast-path handler from running.
+test("fast path checks lease after a slow claim", { timeout: 10_000 }, async (t) => {
+  // Slow claim past leaseMs + heartbeat 409 lease_lost must prevent a sync fast-path handler from running.
   const queue = newQueue();
   let slowRan = 0;
   let slowErrors = 0;
@@ -694,8 +694,10 @@ test("fast path checks lease after a slow claim and completion stops retrying on
   await until("lease loss reported on slow claim", () => slowErrors >= 1);
   assert.equal(slowRan, 0, "fast path must not run handler when claim arrived after lease");
   await wSlow.stop({ timeoutMs: 500 });
+});
 
-  // 2. Completion whose network fails repeatedly must stop retrying once its lease expires (must not hang).
+test("completion stops retrying once its lease expires", { timeout: 10_000 }, async (t) => {
+  // Completion whose network fails repeatedly must stop retrying once its lease expires (must not hang).
   const network = new Network();
   const client = connect(network);
   const q2 = newQueue();

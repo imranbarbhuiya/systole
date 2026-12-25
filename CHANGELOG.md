@@ -4,7 +4,7 @@
 
 - **TypeScript client and worker**: plain HTTP calls and event streams on Node and Bun use a persistent `node:net` HTTP/1.1 pool instead of `node:http` or `fetch` (so request mocks, proxy variables and APM hooks won't see plain-HTTP calls unless you pass `fetch`). Lazy per-job `Run` state, a single shared worker lease timer, a zero-promise completion fast path, and direct wire reading halve worker peak memory and improve throughput and pickup latency.
 - **TypeScript worker context**: `ctx` methods (`step`, `sleep`, `waitForSignal`, `progress`) and `signal` moved to the prototype — destructure or pass `ctx`, don't spread it (`{ ...ctx }`).
-- **TypeScript client**: dropped Deno support; Node 22+ and Bun remain supported.
+- **TypeScript client**: supports Node 22+ and Bun, as well as fetch-based runtimes without Node APIs.
 - **Python client and worker**: plain HTTP calls and event streams use a persistent raw `asyncio` HTTP/1.1 pool; worker adds complete+refill, `POST /v1/next` waiting claims, lazy `Run` state and a single shared lease timer.
 - **Rust client and worker**: enables `TCP_NODELAY`, batches concurrent `Client::enqueue` calls into `/v1/jobs/batch`, and adds complete+refill and `POST /v1/next` waiting claims to `Worker`.
 

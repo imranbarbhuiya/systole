@@ -4,15 +4,15 @@ import asyncio
 import inspect
 import logging
 import os
+import queue
 import random
 import signal
 import threading
 import traceback
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from contextvars import ContextVar, copy_context
+from contextvars import Context as ContextVars, ContextVar, copy_context
 from functools import partial
 from types import FrameType
 from typing import Any, Self, TypedDict, TypeVar, Unpack, cast
@@ -20,7 +20,7 @@ from typing import Any, Self, TypedDict, TypeVar, Unpack, cast
 from . import _wire as wire
 from ._batch import completer
 from ._http import backoff
-from ._run import AsyncContext, Context, Parked, Run, call_blocking
+from ._run import AsyncContext, Context, Parked, Run
 from .client import AsyncClient, Client
 from .errors import (
     JobCancelledError,
@@ -117,7 +117,14 @@ class AsyncWorker:
         self._tracing = client._tracing
         self._handlers: dict[str, Handler | AsyncHandler] = {}
         self._handler_kind: dict[str, int] = {}  # 0=sync, 1=async, 2=unwrapped-async
-        self._pool = ThreadPoolExecutor(max_workers=self._concurrency, thread_name_prefix="systole-job")
+        self._sync_work: queue.SimpleQueue[
+            tuple[Run, Callable[[], object], ContextVars | None] | None
+        ] = queue.SimpleQueue()
+        self._sync_done: list[tuple[Run, object, BaseException | None]] = []
+        self._sync_done_lock = threading.Lock()
+        self._sync_done_wake = False
+        self._sync_threads: list[threading.Thread] = []
+        self._sync_waiters: dict[Run, asyncio.Future[object]] = {}
         self._claim_prefix = wire.encode({"queues": self._queues, "worker": self.name, "lease_ms": self._lease_ms})[:-1] + b',"limit":'
         self._refilling = False
         self._waiting = False
@@ -126,7 +133,9 @@ class AsyncWorker:
         self._lease_timer_at = float("inf")
         self._loop: asyncio.AbstractEventLoop | None = None
         self._completer = completer(self._http, min(10, self._lease_ms / 2000), self._refill)
-        self._runs: dict[Run, asyncio.Task[None]] = {}
+        self._runs: dict[Run, asyncio.Task[None] | None] = {}
+        self._runs_empty = asyncio.Event()
+        self._runs_empty.set()
         self._stopping = asyncio.Event()
         self._wake = asyncio.Event()
         self._work = True
@@ -213,7 +222,13 @@ class AsyncWorker:
             if self._claiming:
                 await self._claiming
             while self._runs:
-                await asyncio.wait(list(self._runs.values()))
+                tasks = [t for t in self._runs.values() if t is not None]
+                if tasks:
+                    await asyncio.wait(tasks)
+                elif self._runs:
+                    self._runs_empty.clear()
+                    if self._runs:
+                        await self._runs_empty.wait()
             if self._reports:
                 await asyncio.wait(self._reports)
 
@@ -226,14 +241,15 @@ class AsyncWorker:
                 run.interrupt(WorkerStoppedError("Worker stopping"))
             finished, _ = await asyncio.wait([done], timeout=1)
             if not finished:
-                for run, task in self._runs.items():
+                for run, task in list(self._runs.items()):
                     then = "be held" if run.goes_on else "resume"
                     reason = WorkerStoppedError(
                         f"Handler still running. The job will {then} when its lease ends."
                     )
                     self._report(reason, run.job)
                     run.close(reason)
-                    task.cancel()
+                    if task is not None:
+                        task.cancel()
                 done.cancel()
         try:
             await done
@@ -242,7 +258,7 @@ class AsyncWorker:
         finally:
             self._clear_lease_timer()
             await self._completer.close()
-            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._stop_sync_threads()
 
     def _report(self, error: Exception, job: JobInfo | None = None) -> None:
         if not self._on_error:
@@ -318,13 +334,189 @@ class AsyncWorker:
         if earliest < float("inf"):
             self._arm_lease_timer(earliest)
 
+    def _sync_worker_loop(self) -> None:
+        _active_worker.set(self)
+        work = self._sync_work
+        lock = self._sync_done_lock
+        loop = self._loop
+        assert loop is not None
+        while True:
+            item = work.get()
+            if item is None:
+                return
+            run, invoke, ctx_vars = item
+            result: object = None
+            error: BaseException | None = None
+            try:
+                if ctx_vars is None:
+                    result = invoke()
+                else:
+                    result = ctx_vars.run(invoke)
+            except BaseException as exc:  # noqa: BLE001 - hand off every handler exit cleanly
+                error = exc
+            with lock:
+                self._sync_done.append((run, result, error))
+                if not self._sync_done_wake:
+                    self._sync_done_wake = True
+                    try:
+                        loop.call_soon_threadsafe(self._drain_sync_done)
+                    except RuntimeError:
+                        pass
+
+    def _submit_sync(self, run: Run, invoke: Callable[[], object], ctx_vars: ContextVars | None) -> None:
+        self._sync_work.put((run, invoke, ctx_vars))
+        if len(self._sync_threads) < self._concurrency and len(self._sync_threads) < len(self._runs):
+            t = threading.Thread(
+                target=self._sync_worker_loop,
+                name=f"systole-job-{len(self._sync_threads)}",
+                daemon=False,
+            )
+            self._sync_threads.append(t)
+            t.start()
+
+    def _stop_sync_threads(self) -> None:
+        for _ in self._sync_threads:
+            self._sync_work.put(None)
+        self._sync_threads.clear()
+
+    def _release_run(self, run: Run) -> None:
+        run.close(LeaseLostError("The worker released the job"))
+        self._runs.pop(run, None)
+        if not self._runs:
+            self._clear_lease_timer()
+            self._runs_empty.set()
+        if len(self._runs) < self._concurrency:
+            self._wake.set()
+
+    def _drain_sync_done(self) -> None:
+        with self._sync_done_lock:
+            self._sync_done_wake = False
+            finished = self._sync_done
+            if finished:
+                self._sync_done = []
+        assert self._loop is not None
+        for run, result, error in finished:
+            waiter = self._sync_waiters.pop(run, None)
+            if waiter is not None:
+                if not waiter.done():
+                    if error is not None:
+                        if isinstance(error, (StopIteration, SystemExit, KeyboardInterrupt)):
+                            wrapped = RuntimeError(f"{type(error).__name__}: {error}")
+                            wrapped.__cause__ = error
+                            waiter.set_exception(wrapped)
+                        else:
+                            waiter.set_exception(error)
+                    else:
+                        waiter.set_result(result)
+                continue
+            if (
+                error is None
+                and not inspect.isawaitable(result)
+                and run._parking is None
+                and run.ended is None
+                and not run.goes_on
+                and not run.expired
+            ):
+                run.settling = True
+                try:
+                    body = wire.encode({"id": run.job.id, "lease": run.job.lease, "result": result})
+                except (ValueError, TypeError, RecursionError) as enc_err:
+                    self._runs[run] = self._loop.create_task(self._finish_sync_result(run, None, enc_err, bad_result=True))
+                    continue
+                if len(body) <= 1024 * 1024:
+                    self._complete_sync_fast(run, body)
+                    continue
+            self._runs[run] = self._loop.create_task(self._finish_sync_result(run, result, error))
+
+    def _complete_sync_fast(self, run: Run, body: bytes) -> None:
+        assert self._loop is not None
+
+        def on_done(err: Exception | None) -> None:
+            if err is None:
+                run.outcome = "completed"
+                self._release_run(run)
+            elif isinstance(err, SystoleError) and err._bad_request:
+                assert self._loop is not None
+                self._runs[run] = self._loop.create_task(self._fail_bad_result(run, err))
+            else:
+                if not isinstance(err, (Parked, JobCancelledError)):
+                    self._report(err, run.job)
+                self._release_run(run)
+
+        try:
+            self._completer.add_callback(body, lambda: run.lapsed, on_done)
+        except RuntimeError as err:
+            self._report(err, run.job)
+            self._release_run(run)
+
+    async def _fail_bad_result(self, run: Run, error: Exception) -> None:
+        try:
+            self._report(error, run.job)
+            await run.write("fail", error=f"Can't save result: {error}", retry=False)
+            run.outcome, run.failure = "failed", error
+        except (Parked, JobCancelledError):
+            pass
+        except Exception as exc:
+            self._report(exc, run.job)
+        finally:
+            self._release_run(run)
+
+    async def _finish_sync_result(
+        self, run: Run, result: object, error: BaseException | None, *, bad_result: bool = False
+    ) -> None:
+        token = _active_worker.set(self)
+        try:
+            if bad_result and isinstance(error, Exception):
+                self._report(error, run.job)
+                await run.write("fail", error=f"Can't save result: {error}", retry=False)
+                run.outcome, run.failure = "failed", error
+                return
+            await self._finish(run, precomputed=(result, error))
+        except (Parked, JobCancelledError):
+            pass
+        except asyncio.CancelledError:
+            if isinstance(run.ended, LeaseLostError):
+                self._report(run.ended, run.job)
+            elif run.ended is None:
+                raise
+        except Exception as exc:
+            self._report(exc, run.job)
+        except BaseExceptionGroup as group:
+            _, rest = group.split(Parked)
+            if rest is not None:
+                if not isinstance(rest, Exception):
+                    raise rest
+                self._report(rest, run.job)
+        finally:
+            _active_worker.reset(token)
+            if run.span is not None:
+                cancelled = isinstance(run.ended, JobCancelledError)
+                run.span.end(run.outcome or ("cancelled" if cancelled else "lease_lost"), run.failure)
+            self._release_run(run)
+
     def _start_jobs(self, jobs: list[Claim], asked: float) -> None:
         assert self._loop is not None
         now = self._loop.time()
+        stopping = self._stopping.is_set()
         for job in jobs:
             run = Run(self._http, job, self._lease_ms, asked, now, self._loop, self._arm_lease_timer)
-            self._runs[run] = self._loop.create_task(self._execute(run))
-            self._arm_lease_timer(run.next_tick)
+            self._runs_empty.clear()
+            fn = self._handlers.get(job.name)
+            if (
+                fn is not None
+                and self._handler_kind.get(job.name, 0) == 0
+                and self._tracing is None
+                and not stopping
+                and not run.expired
+                and not self._validators
+            ):
+                self._runs[run] = None
+                self._arm_lease_timer(run.next_tick)
+                ctx_vars = None if self._blocking_callback else copy_context()
+                self._submit_sync(run, partial(cast(Handler, fn), job.payload, Context(run)), ctx_vars)
+            else:
+                self._runs[run] = self._loop.create_task(self._execute(run))
+                self._arm_lease_timer(run.next_tick)
 
     def _refill(self, count: int) -> tuple[bytes, Callable[[list[Claim] | None, Exception | None], None]] | None:
         if self._refilling or count > 100 or not self._work or self._stopping.is_set() or self._loop is None:
@@ -435,8 +627,10 @@ class AsyncWorker:
             invoke = partial(cast(AsyncHandler, fn), payload, AsyncContext(run))
         else:
             invoke = partial(cast(Handler, fn), payload, Context(run))
-        context = copy_context()
-        result = await run.loop.run_in_executor(self._pool, lambda: context.run(call_blocking, invoke))
+        waiter: asyncio.Future[object] = run.loop.create_future()
+        self._sync_waiters[run] = waiter
+        self._submit_sync(run, invoke, copy_context())
+        result = await waiter
         if inspect.isawaitable(result):
             return await result
         return result
@@ -478,23 +672,23 @@ class AsyncWorker:
             if run.span is not None:
                 cancelled = isinstance(run.ended, JobCancelledError)
                 run.span.end(run.outcome or ("cancelled" if cancelled else "lease_lost"), run.failure)
-            run.close(LeaseLostError("The worker released the job"))
-            del self._runs[run]
-            if not self._runs:
-                self._clear_lease_timer()
-            if len(self._runs) < self._concurrency:
-                self._wake.set()
+            self._release_run(run)
 
-    async def _finish(self, run: Run) -> None:
+    async def _finish(self, run: Run, precomputed: tuple[object, BaseException | None] | None = None) -> None:
         failure: Exception | None = None
         result: object = None
         try:
-            if run.span is None:
+            if precomputed is not None:
+                raw_result, raw_error = precomputed
+                if raw_error is not None:
+                    raise raw_error
+                result = await raw_result if inspect.isawaitable(raw_result) else raw_result
+            elif run.span is None:
                 result = await self._handle(run)
             else:
                 with run.span.active():
                     result = await self._handle(run)
-        except (asyncio.CancelledError, SystemExit, KeyboardInterrupt) as cause:
+        except (asyncio.CancelledError, SystemExit, KeyboardInterrupt, StopIteration) as cause:
             task = asyncio.current_task()
             if isinstance(cause, asyncio.CancelledError) and task and task.cancelling():
                 raise

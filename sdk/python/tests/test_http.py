@@ -1736,3 +1736,285 @@ class Units(unittest.IsolatedAsyncioTestCase):
         finally:
             done2.set()
             await srv2.close()
+
+    def test_threaded_enqueue_batching_promises_and_sync_worker_fast_path(self) -> None:
+        # Verifies threaded Client.enqueue fast queue (batching, close(), fork, loop thread,
+        # KeyboardInterrupt while waiting, tracing, forbidden isolation) and threaded Worker fast path.
+        import signal
+        import threading
+        import warnings
+        from concurrent.futures import ThreadPoolExecutor
+
+        from systole_client import Context, Worker
+
+        batch_requests = 0
+        single_requests = 0
+        hang_next = threading.Event()
+        release_hang = threading.Event()
+        in_hang = threading.Event()
+        seen_traceparents: list[object] = []
+
+        async def route(req: web.Request) -> web.StreamResponse:
+            nonlocal batch_requests, single_requests
+            if req.path == "/v1/jobs/batch":
+                batch_requests += 1
+                body = await req.json()
+                if any(j["queue"] == "forbid" for j in body["jobs"]):
+                    return refused("forbidden", 403)
+                for j in body["jobs"]:
+                    seen_traceparents.append(j.get("traceparent"))
+                return web.json_response(
+                    {"jobs": [{"id": f"j-{j['payload']}", "duplicate": False} for j in body["jobs"]]}, status=201
+                )
+            if req.path == "/v1/jobs":
+                single_requests += 1
+                body = await req.json()
+                if hang_next.is_set():
+                    in_hang.set()
+                    await asyncio.to_thread(release_hang.wait, 5)
+                if body["queue"] == "forbid":
+                    return refused("forbidden", 403)
+                seen_traceparents.append(body.get("traceparent"))
+                return web.json_response({"id": f"j-{body['payload']}", "duplicate": False}, status=201)
+            return web.json_response({"ok": True})
+
+        # Run aiohttp TestServer on a background loop so blocking Client threads can talk to it.
+        srv_loop = asyncio.new_event_loop()
+        srv_ready = threading.Event()
+        srv_stop = threading.Event()
+        url_holder: list[str] = []
+
+        def run_server() -> None:
+            async def serve() -> None:
+                app = web.Application()
+                app.router.add_route("*", "/{path:.*}", route)
+                srv = TestServer(app)
+                await srv.start_server()
+                url_holder.append(str(srv.make_url("/")))
+                srv_ready.set()
+                await asyncio.to_thread(srv_stop.wait)
+                await srv.close()
+
+            srv_loop.run_until_complete(serve())
+            srv_loop.close()
+
+        t_srv = threading.Thread(target=run_server, daemon=True)
+        t_srv.start()
+        self.assertTrue(srv_ready.wait(5))
+        base_url = url_holder[0]
+        try:
+            # 1. 32 concurrent threads share /v1/jobs/batch, isolate forbidden, and return exact per-caller ids.
+            with Client(base_url, token="test", retries=0) as client:
+                barrier = threading.Barrier(32)
+
+                def add_one(idx: int) -> Enqueued | str:
+                    barrier.wait()
+                    q = "forbid" if idx == 15 else "work"
+                    try:
+                        return client.enqueue(q, payload=idx)
+                    except SystoleError as err:
+                        return err.code
+
+                with ThreadPoolExecutor(32) as pool:
+                    out = list(pool.map(add_one, range(32)))
+                for idx, res in enumerate(out):
+                    if idx == 15:
+                        self.assertEqual(res, "forbidden")
+                    else:
+                        self.assertEqual(res, Enqueued(f"j-{idx}", False))
+                self.assertGreater(batch_requests, 0, "concurrent threaded enqueues must share batch requests")
+
+                # 2. Calling Client.enqueue from its own event loop thread raises RuntimeError.
+                loop_err: list[BaseException] = []
+                loop_done = threading.Event()
+
+                def on_loop() -> None:
+                    try:
+                        client.enqueue("work", payload="bad")
+                    except BaseException as exc:
+                        loop_err.append(exc)
+                    finally:
+                        loop_done.set()
+
+                client._loop.call_soon_threadsafe(on_loop)
+                self.assertTrue(loop_done.wait(2))
+                self.assertEqual(len(loop_err), 1)
+                self.assertIsInstance(loop_err[0], RuntimeError)
+                self.assertIn("event loop", str(loop_err[0]))
+
+                # 3. Calling Client.enqueue after fork raises RuntimeError mentioning fork.
+                if hasattr(os, "fork"):
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", DeprecationWarning)
+                        pid = os.fork()
+                    if pid == 0:
+                        signal.alarm(3)
+                        code = 1
+                        try:
+                            client.enqueue("work", payload="forked")
+                        except RuntimeError as exc:
+                            code = 0 if "fork" in str(exc) else 2
+                        finally:
+                            os._exit(code)
+                    self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+
+                # 4. KeyboardInterrupt while waiting interrupts promptly, and next enqueue on same thread works.
+                if threading.current_thread() is threading.main_thread():
+                    hang_next.set()
+                    in_hang.clear()
+                    release_hang.clear()
+
+                    def send_sigint() -> None:
+                        if in_hang.wait(2):
+                            os.kill(os.getpid(), signal.SIGINT)
+
+                    kicker = threading.Thread(target=send_sigint, daemon=True)
+                    kicker.start()
+                    with self.assertRaises(KeyboardInterrupt):
+                        client.enqueue("work", payload="interrupted")
+                    hang_next.clear()
+                    release_hang.set()
+                    kicker.join(2)
+                    self.assertEqual(client.enqueue("work", payload="after-int"), Enqueued("j-after-int", False))
+
+            # 5. Client.close() while another thread is blocked inside enqueue reports outcome_unknown.
+            hang_next.set()
+            in_hang.clear()
+            release_hang.clear()
+            c2 = Client(base_url, token="test", retries=0)
+            close_err: list[BaseException] = []
+
+            def blocked_enqueue() -> None:
+                try:
+                    c2.enqueue("work", payload="closing")
+                except BaseException as exc:
+                    close_err.append(exc)
+
+            t_call = threading.Thread(target=blocked_enqueue, daemon=True)
+            t_call.start()
+            self.assertTrue(in_hang.wait(2))
+            c2.close()
+            release_hang.set()
+            t_call.join(3)
+            self.assertFalse(t_call.is_alive())
+            self.assertEqual(len(close_err), 1)
+            self.assertIsInstance(close_err[0], SystoleError)
+            assert isinstance(close_err[0], SystoleError)
+            self.assertTrue(close_err[0].outcome_unknown)
+            hang_next.clear()
+
+            # 6. Tracing on Client.enqueue injects traceparent and records added/failed spans.
+            span_events: list[str] = []
+
+            class FakeSpan:
+                traceparents = ["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"]
+
+                def added(self, added: list[Enqueued]) -> None:
+                    span_events.append(f"added:{added[0].id}")
+
+                def failed(self, error: BaseException) -> None:
+                    span_events.append(f"failed:{type(error).__name__}")
+
+            class FakeTracing:
+                def add(self, kind: str, bodies: list[dict[str, object]], server: tuple[str, int]) -> FakeSpan:
+                    span_events.append(f"start:{kind}")
+                    return FakeSpan()
+
+                def attempt(self, job: object, worker: str, server: tuple[str, int]) -> None:
+                    return None
+
+            seen_traceparents.clear()
+            with Client(base_url, token="test", retries=0, tracing=FakeTracing()) as traced:  # type: ignore[arg-type]
+                res = traced.enqueue("work", payload="traced")
+                self.assertEqual(res, Enqueued("j-traced", False))
+                with self.assertRaises(SystoleError):
+                    traced.enqueue("forbid", payload="bad")
+            self.assertEqual(seen_traceparents[0], "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            self.assertEqual(span_events, ["start:one", "added:j-traced", "start:one", "failed:SystoleError"])
+        finally:
+            release_hang.set()
+            srv_stop.set()
+            t_srv.join(timeout=3)
+
+        # 7. Threaded Worker sync fast path: completes batch + refill, handles JobError and stop() from handler.
+        srv2_loop = asyncio.new_event_loop()
+        srv2_ready = threading.Event()
+        srv2_stop = threading.Event()
+        url2: list[str] = []
+        failed_jobs: list[str] = []
+        completed_ids: list[str] = []
+        claimed_seq = 0
+
+        async def route_worker(req: web.Request) -> web.StreamResponse:
+            nonlocal claimed_seq
+            if req.path.startswith("/v1/events"):
+                resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await resp.prepare(req)
+                await resp.write(b": hi\n\n")
+                await asyncio.to_thread(srv2_stop.wait)
+                return resp
+            if req.path == "/v1/next":
+                return refused("not_found", 404)
+            body = await req.json()
+            if req.path == "/v1/claim":
+                if claimed_seq >= 4:
+                    return web.json_response({"jobs": []})
+                batch_jobs = []
+                for _ in range(min(body["limit"], 4 - claimed_seq)):
+                    claimed_seq += 1
+                    batch_jobs.append(claim(claimed_seq))
+                return web.json_response({"jobs": batch_jobs})
+            if req.path == "/v1/complete":
+                for j in body["jobs"]:
+                    completed_ids.append(j["id"])
+                return web.json_response({"results": [{"ok": True} for _ in body["jobs"]]})
+            if req.path.endswith("/fail"):
+                failed_jobs.append(req.path)
+                return web.json_response({"state": "failed"})
+            return web.json_response({"ok": True})
+
+        def run_server2() -> None:
+            async def serve2() -> None:
+                app = web.Application()
+                app.router.add_route("*", "/{path:.*}", route_worker)
+                srv = TestServer(app)
+                await srv.start_server()
+                url2.append(str(srv.make_url("/")))
+                srv2_ready.set()
+                await asyncio.to_thread(srv2_stop.wait)
+                await srv.close()
+
+            srv2_loop.run_until_complete(serve2())
+            srv2_loop.close()
+
+        t_srv2 = threading.Thread(target=run_server2, daemon=True)
+        t_srv2.start()
+        self.assertTrue(srv2_ready.wait(5))
+        try:
+            ran: list[int] = []
+            ran_lock = threading.Lock()
+            all_seen = threading.Event()
+            with Client(url2[0], token="test", retries=0) as c_w:
+                worker = Worker(c_w, ["test"], concurrency=4, on_error=lambda *_: None)
+
+                @worker.handler("test")
+                def sync_handle(v: int, ctx: Context) -> int:
+                    with ran_lock:
+                        ran.append(v)
+                        if len(ran) == 4:
+                            all_seen.set()
+                    if v == 2:
+                        raise StopIteration("boom")
+                    if v == 4:
+                        worker.stop()
+                    return v * 10
+
+                worker.start()
+                self.assertTrue(all_seen.wait(5))
+                worker.stop(timeout=5)
+            self.assertEqual(sorted(ran), [1, 2, 3, 4])
+            self.assertEqual(sorted(completed_ids), ["1", "3", "4"])
+            self.assertEqual(failed_jobs, ["/v1/jobs/2/fail"])
+        finally:
+            srv2_stop.set()
+            t_srv2.join(timeout=3)

@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
@@ -12,11 +13,30 @@ from .models import Claim, Enqueued
 T = TypeVar("T")
 
 
+def _never() -> bool:
+    return False
+
+
+class SyncWaiter(Generic[T]):
+    """Lightweight cross-thread waiter for `Client.enqueue`, avoiding per-call Futures and Tasks."""
+
+    __slots__ = ("body", "event", "result", "error")
+
+    def __init__(self, body: bytes, event: threading.Event):
+        self.body = body
+        self.event = event
+        self.result: T | None = None
+        self.error: BaseException | None = None
+
+
 @dataclass(slots=True)
 class Item(Generic[T]):
     body: bytes
-    future: asyncio.Future[T]
+    future: asyncio.Future[T] | None
     over: Callable[[], bool]
+    waiter: SyncWaiter[T] | None = None
+    on_done: Callable[[Exception | None], None] | None = None
+    done: bool = False
 
 
 def _body(items: list[Item[T]], claim_body: bytes | None = None) -> bytes:
@@ -26,10 +46,39 @@ def _body(items: list[Item[T]], claim_body: bytes | None = None) -> bytes:
     return b'{"jobs":[' + joined + b"]}"
 
 
+def _resolve(item: Item[T], value: T) -> None:
+    if item.done:
+        return
+    item.done = True
+    fut = item.future
+    if fut is not None:
+        if not fut.done():
+            fut.set_result(value)
+    elif item.waiter is not None:
+        item.waiter.result = value
+        item.waiter.event.set()
+    elif item.on_done is not None:
+        item.on_done(None)
+
+
+def _fail_one(item: Item[T], error: Exception) -> None:
+    if item.done:
+        return
+    item.done = True
+    fut = item.future
+    if fut is not None:
+        if not fut.done():
+            fut.set_exception(error)
+    elif item.waiter is not None:
+        item.waiter.error = error
+        item.waiter.event.set()
+    elif item.on_done is not None:
+        item.on_done(error)
+
+
 def _reject(items: Iterable[Item[T]], error: Exception) -> None:
     for item in items:
-        if not item.future.done():
-            item.future.set_exception(error)
+        _fail_one(item, error)
 
 
 class Batch(Generic[T]):
@@ -43,7 +92,7 @@ class Batch(Generic[T]):
         self.closed = False
         self.scheduled = False
 
-    def add(self, body: bytes, over: Callable[[], bool] = lambda: False) -> asyncio.Future[T]:
+    def add(self, body: bytes, over: Callable[[], bool] = _never) -> asyncio.Future[T]:
         """`over` says when a failed try was the last one."""
         if self.closed:
             raise RuntimeError("Client closed")
@@ -55,6 +104,31 @@ class Batch(Generic[T]):
             loop.call_soon(self._start)
         return future
 
+    def add_callback(self, body: bytes, over: Callable[[], bool], on_done: Callable[[Exception | None], None]) -> Item[T]:
+        """Queue an item settled via callback without allocating an asyncio.Future."""
+        if self.closed:
+            raise RuntimeError("Client closed")
+        item: Item[T] = Item(body, None, over, None, on_done)
+        self.pending.append(item)
+        if not self.scheduled and len(self.tasks) < self.parallel:
+            self.scheduled = True
+            asyncio.get_running_loop().call_soon(self._start)
+        return item
+
+    def add_sync_many(self, waiters: list[SyncWaiter[T]]) -> None:
+        """Queue cross-thread waiters drained on the loop thread and start immediately if a slot is free."""
+        if self.closed:
+            error = SystoleError("network", "Client closed before receiving a reply")
+            for waiter in waiters:
+                waiter.error = error
+                waiter.event.set()
+            return
+        append = self.pending.append
+        for waiter in waiters:
+            append(Item(waiter.body, None, _never, waiter))
+        if not self.scheduled and len(self.tasks) < self.parallel:
+            self._start()
+
     def _start(self) -> None:
         self.scheduled = False
         while self.pending and len(self.tasks) < self.parallel:
@@ -65,8 +139,9 @@ class Batch(Generic[T]):
                 if batch and size > 8 * 1024 * 1024:
                     break
                 item = self.pending.popleft()
-                if not item.future.cancelled():
-                    batch.append(item)
+                if item.done or (item.future is not None and item.future.cancelled()):
+                    continue
+                batch.append(item)
             if batch:
                 task = asyncio.create_task(self._flush(batch))
                 self.tasks[task] = batch
@@ -80,8 +155,12 @@ class Batch(Generic[T]):
         try:
             await self.send(batch)
         except asyncio.CancelledError:
+            error = SystoleError("network", "Client closed before receiving a reply")
             for item in batch:
-                item.future.cancel()
+                if item.future is not None:
+                    item.future.cancel()
+                else:
+                    _fail_one(item, error)
             raise
         except Exception as exc:
             _reject(batch, exc)
@@ -121,8 +200,7 @@ def enqueuer(http: Transport, keyed: bool) -> Batch[Enqueued]:
             _reject(batch, exc)
             return
         for item, job in zip(batch, jobs, strict=True):
-            if not item.future.done():
-                item.future.set_result(job)
+            _resolve(item, job)
 
     return Batch(send, 4)
 
@@ -161,19 +239,19 @@ def completer(http: Transport, timeout: float, refill: RefillCallback | None = N
                     raise unexpected("one result per completion")
                 all_ok = True
                 for value, item in zip(results, batch, strict=True):
-                    if item.future.done():
+                    if item.done or (item.future is not None and item.future.done()):
                         if fields(value).get("ok") is not True:
                             all_ok = False
                         continue
                     if fields(value).get("ok") is True:
-                        item.future.set_result(None)
+                        _resolve(item, None)
                     else:
                         all_ok = False
                         error = refusal(value)
                         if unsure and error.code == "lease_lost":
-                            item.future.set_result(None)
+                            _resolve(item, None)
                         else:
-                            item.future.set_exception(error)
+                            _fail_one(item, error)
                 if next_refill is not None:
                     _, receive = next_refill
                     if "jobs" in answer and answer["jobs"] is not None:
@@ -195,7 +273,7 @@ def completer(http: Transport, timeout: float, refill: RefillCallback | None = N
                     if len(batch) > 1 and exc._bad_request:
                         half = len(batch) // 2
                         await send(batch[:half], unsure)
-                        await send([item for item in batch[half:] if not item.future.done()], unsure)
+                        await send([item for item in batch[half:] if not item.done and (item.future is None or not item.future.done())], unsure)
                     else:
                         _reject(batch, exc)
                     return
@@ -206,6 +284,6 @@ def completer(http: Transport, timeout: float, refill: RefillCallback | None = N
                 )
                 await asyncio.sleep(backoff(failures, 0.1, 2))
                 failures += 1
-                batch = [item for item in batch if not item.future.done()]
+                batch = [item for item in batch if not item.done and (item.future is None or not item.future.done())]
 
     return Batch(send, 1)

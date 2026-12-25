@@ -11,7 +11,7 @@ from typing import Any, Concatenate, Literal, ParamSpec, Self, TypeVar, Unpack
 from urllib.parse import urlencode
 
 from . import _wire as wire
-from ._batch import enqueuer
+from ._batch import SyncWaiter, enqueuer
 from ._http import Transport
 from ._tracing import Tracing
 from ._wire import encode, segment
@@ -81,6 +81,26 @@ class AsyncClient:
             wire.validate(validator, wire.decode(encode(job.get("payload"))))
         return body
 
+    def _job_for_enqueue(self, queue: str, payload: object, options: Mapping[str, object]) -> dict[str, object]:
+        wire.check_name(queue)
+        body: dict[str, object] = {"queue": queue, "payload": payload}
+        if options:
+            body.update(options)
+            for field in ("name", "group", "unique_key"):
+                if isinstance(value := options.get(field), str):
+                    wire.check_controls(value, field)
+            if isinstance(at := options.get("run_at"), datetime):
+                body["run_at"] = int(at.timestamp() * 1000)
+            if "traceparent" in body and body["traceparent"] is None:
+                del body["traceparent"]  # So that ctx.traceparent can be passed on as it is.
+        if self._validators:
+            name = body.get("name", "")
+            validator = self._validators.get(name) if isinstance(name, str) else None
+            if validator is not None:
+                # Check the same value the worker will see. Only the handler gets the transformed value.
+                wire.validate(validator, wire.decode(encode(payload)))
+        return body
+
     async def enqueue(self, queue: str, payload: object = None, **options: Unpack[JobOptions]) -> Enqueued:
         """Add a job. Concurrent calls share requests and each gets its own answer.
 
@@ -90,7 +110,7 @@ class AsyncClient:
         W3C trace context the job belongs to. With tracing it is set for you, and one that you give wins.
         These need server 0.3.
         """
-        return await self._add(self._job({"queue": queue, "payload": payload, **options}))
+        return await self._add(self._job_for_enqueue(queue, payload, options))
 
     async def enqueue_many(self, jobs: Iterable[NewJob]) -> list[Enqueued]:
         """Add up to 1,000 jobs atomically and return their ids in order."""
@@ -352,6 +372,9 @@ class Client:
         self._loop = asyncio.new_event_loop()
         self._calls = SyncCalls(self._loop)
         self._shutdown = asyncio.Event()
+        self._enqueue_queues: tuple[list[SyncWaiter[Enqueued]], list[SyncWaiter[Enqueued]]] = ([], [])
+        self._enqueue_wake = False
+        self._local = threading.local()
         self._thread = threading.Thread(target=self._serve, name="systole", daemon=True)
         self._thread.start()
 
@@ -363,6 +386,85 @@ class Client:
             finally:
                 self._calls.close()
                 runner.run(self._client.close())
+                self._reject_pending_enqueues()
+
+    def _reject_pending_enqueues(self) -> None:
+        with self._calls._lock:
+            q0, q1 = self._enqueue_queues
+            self._enqueue_queues = ([], [])
+            self._enqueue_wake = False
+        if q0 or q1:
+            error = SystoleError("network", "Client closed before receiving a reply")
+            for waiter in (*q0, *q1):
+                waiter.error = error
+                waiter.event.set()
+
+    def _drain_enqueues(self) -> None:
+        with self._calls._lock:
+            self._enqueue_wake = False
+            q0, q1 = self._enqueue_queues
+            if q0 or q1:
+                self._enqueue_queues = ([], [])
+        if q0:
+            self._client._batches[0].add_sync_many(q0)
+        if q1:
+            self._client._batches[1].add_sync_many(q1)
+
+    def enqueue(self, queue: str, payload: object = None, **options: Unpack[JobOptions]) -> Enqueued:
+        """Add a job. Concurrent calls share requests and each gets its own answer.
+
+        on_lost="hold" holds the job when its worker gets lost, for work that must not silently run
+        twice. on_duplicate="replace" puts the new values into the job that has the unique_key, as long
+        as no worker has had it. after keeps the job blocked until others are done. traceparent is the
+        W3C trace context the job belongs to. With tracing it is set for you, and one that you give wins.
+        These need server 0.3.
+        """
+        if self._calls.inherited:
+            raise RuntimeError("Create a new client after fork")
+        if threading.current_thread() is self._thread:
+            raise RuntimeError("A blocking call would stop the client's event loop")
+        body = self._client._job_for_enqueue(queue, payload, options)
+        span = None
+        if self._client._tracing is not None:
+            span = self._client._tracing.add("one", [body], self._client._http.server)
+            if span is not None:
+                traceparent = span.traceparents[0]
+                if traceparent is not None and body.get("traceparent") is None:
+                    body["traceparent"] = traceparent
+        try:
+            raw = encode(body)
+            event: threading.Event | None = getattr(self._local, "event", None)
+            if event is None:
+                event = threading.Event()
+                self._local.event = event
+            else:
+                event.clear()
+            waiter: SyncWaiter[Enqueued] = SyncWaiter(raw, event)
+            keyed = 1 if body.get("unique_key") is not None else 0
+            with self._calls._lock:
+                if self._calls._closed or self._loop.is_closed():
+                    raise RuntimeError("Client closed")
+                self._enqueue_queues[keyed].append(waiter)
+                if not self._enqueue_wake:
+                    self._enqueue_wake = True
+                    self._loop.call_soon_threadsafe(self._drain_enqueues)
+            try:
+                event.wait()
+            except BaseException:
+                # The in-flight waiter still owns this event; give this thread a fresh one.
+                self._local.event = threading.Event()
+                raise
+            if waiter.error is not None:
+                raise waiter.error
+            assert waiter.result is not None
+            answer = waiter.result
+        except BaseException as error:
+            if span is not None:
+                span.failed(error)
+            raise
+        if span is not None:
+            span.added([answer])
+        return answer
 
     def __enter__(self) -> Self:
         return self
@@ -379,7 +481,6 @@ class Client:
             self._loop.call_soon_threadsafe(self._shutdown.set)
         self._thread.join()
 
-    enqueue = _blocking(AsyncClient.enqueue)
     enqueue_many = _blocking(AsyncClient.enqueue_many)
     enqueue_many_then = _blocking(AsyncClient.enqueue_many_then)
     get_job = _blocking(AsyncClient.get_job)

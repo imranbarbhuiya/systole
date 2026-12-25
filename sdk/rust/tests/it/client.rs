@@ -371,3 +371,142 @@ async fn concurrent_enqueues_share_requests_and_bad_ones_fail_alone() {
     assert!(network.count("/v1/jobs/batch") >= 1);
     assert!(network.sent().len() < 16, "expected batching, got {} requests", network.sent().len());
 }
+
+#[tokio::test]
+async fn concurrent_enqueues_isolate_forbidden_and_proxy_413_and_preserve_order_and_skip_dropped() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::sync::oneshot;
+
+    // 1. Real server app token for queue "a" only: enqueue a, b, a concurrently -> both a jobs added, only b forbidden.
+    let server = Server::start().await;
+    if !older_than(3) {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
+        let req_body = r#"{"queues":["a"],"access":["enqueue","read"]}"#;
+        let req = format!(
+            "PUT /v1/tokens/only-a HTTP/1.1\r\nhost: 127.0.0.1:{}\r\nauthorization: Bearer {TOKEN}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{req_body}",
+            server.port,
+            req_body.len(),
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        let (_, json_str) = text.split_once("\r\n\r\n").unwrap();
+        let created: serde_json::Value = serde_json::from_str(json_str).unwrap();
+        let app_token = created["token"].as_str().unwrap().to_string();
+
+        let scoped = Client::builder().url(server.url()).token(&app_token).retries(0).build().unwrap();
+        let (r1, r2, r3) = tokio::join!(
+            scoped.enqueue(NewJob::new("a").payload(&"first")),
+            scoped.enqueue(NewJob::new("b").payload(&"denied")),
+            scoped.enqueue(NewJob::new("a").payload(&"third")),
+        );
+        let j1 = r1.unwrap();
+        assert_eq!(code(r2), Code::Forbidden);
+        let j3 = r3.unwrap();
+        assert_eq!(get(&scoped, &j1.id).await.payload.parse::<String>().unwrap(), "first");
+        assert_eq!(get(&scoped, &j3.id).await.payload.parse::<String>().unwrap(), "third");
+    }
+
+    // 2. Proxy HTTP 413 on /v1/jobs/batch splits until single /v1/jobs succeed.
+    let network = Network::to(&server).await;
+    network.fault(|req| {
+        if req.path == "/v1/jobs/batch" { Fault::Instead(answer("413 Payload Too Large", "<html>too large</html>")) } else { Fault::None }
+    });
+    let client = Client::builder().url(format!("http://127.0.0.1:{}", network.port)).token(TOKEN).retries(0).build().unwrap();
+    let (a, b) = tokio::join!(client.enqueue(NewJob::new("q").payload(&10u32)), client.enqueue(NewJob::new("q").payload(&20u32)));
+    let a = a.unwrap();
+    let b = b.unwrap();
+    assert_eq!(get(&client, &a.id).await.payload.parse::<u32>().unwrap(), 10);
+    assert_eq!(get(&client, &b.id).await.payload.parse::<u32>().unwrap(), 20);
+    assert!(network.count("/v1/jobs/batch") >= 1);
+
+    // 3. Batch results map back to the exact caller in order (catches reversed batch results).
+    let client = server.client();
+    let mut handles = Vec::new();
+    for i in 0..8u32 {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { (i, c.enqueue(NewJob::new("order-q").payload(&format!("item-{i}"))).await.unwrap()) }));
+    }
+    for h in handles {
+        let (i, enq) = h.await.unwrap();
+        let detail = get(&client, &enq.id).await;
+        assert_eq!(detail.payload.parse::<String>().unwrap(), format!("item-{i}"));
+    }
+
+    // 4. Dropped callers waiting in the enqueue queue are never sent to the server.
+    let net2 = Network::to(&server).await;
+    let gates: std::sync::Arc<std::sync::Mutex<Vec<oneshot::Sender<()>>>> = Default::default();
+    let gates_clone = gates.clone();
+    net2.fault(move |req| {
+        if req.path == "/v1/jobs" && req.body.contains("hold-slot") {
+            let (tx, rx) = oneshot::channel();
+            gates_clone.lock().unwrap().push(tx);
+            Fault::Slow(rx)
+        } else {
+            Fault::None
+        }
+    });
+    let c2 = Client::builder().url(format!("http://127.0.0.1:{}", net2.port)).token(TOKEN).retries(0).build().unwrap();
+    // Fill all 4 in-flight batch slots one at a time.
+    let mut holders = Vec::new();
+    for i in 0..4u32 {
+        let c = c2.clone();
+        holders.push(tokio::spawn(async move { c.enqueue(NewJob::new("drop-q").payload(&format!("hold-slot-{i}"))).await }));
+        // Wait until this request reaches the proxy so each occupies one of the 4 request slots.
+        let target = i as usize + 1;
+        for _ in 0..200 {
+            if gates.lock().unwrap().len() >= target {
+                break;
+            }
+            tokio::time::sleep(ms(5)).await;
+        }
+    }
+    assert_eq!(gates.lock().unwrap().len(), 4);
+    // Enqueue a 5th job while all 4 slots are busy, then drop its future before any slot frees.
+    let c_drop = c2.clone();
+    let mut dropped_task = tokio::spawn(async move { c_drop.enqueue(NewJob::new("drop-q").payload(&"never-send-me")).await });
+    tokio::time::sleep(ms(25)).await;
+    dropped_task.abort();
+    let _ = (&mut dropped_task).await;
+    // Release the 4 held slots and flush one sentinel enqueue so any queued dropped item would have been sent.
+    for tx in gates.lock().unwrap().drain(..) {
+        let _ = tx.send(());
+    }
+    for h in holders {
+        h.await.unwrap().unwrap();
+    }
+    c2.enqueue(NewJob::new("drop-q").payload(&"sentinel")).await.unwrap();
+    // Confirm the dropped job was never sent.
+    assert!(!net2.sent().iter().any(|s| s.body.contains("never-send-me")), "dropped enqueue caller was sent to server");
+}
+
+#[test]
+fn enqueue_recovers_after_runtime_drops_with_waiting_call() {
+    // Point B: dropping a current-thread runtime while an enqueue is scheduled must not wedge the Client.
+    let server_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let server = server_rt.block_on(Server::start());
+    let client = server.client();
+
+    {
+        let rt1 = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt1.block_on(async {
+            let c = client.clone();
+            tokio::spawn(async move {
+                let _ = c.enqueue(NewJob::new("q").payload(&"abandoned")).await;
+            });
+            // Let the spawned enqueue register itself and spawn the scheduler task, then drop rt1.
+            tokio::task::yield_now().await;
+        });
+        drop(rt1);
+    }
+
+    let rt2 = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let res = rt2
+        .block_on(async { tokio::time::timeout(Duration::from_secs(3), client.enqueue(NewJob::new("q").payload(&"recovered"))).await })
+        .expect("second runtime enqueue hung after first runtime dropped")
+        .expect("second runtime enqueue failed");
+    assert!(!res.id.is_empty());
+    drop(server);
+}

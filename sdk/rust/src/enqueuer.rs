@@ -70,15 +70,100 @@ impl Enqueuer {
         };
         if should_schedule {
             let inner = Arc::clone(&self.inner);
+            let mut guard = ScheduleGuard { inner: Arc::clone(&inner), active: true };
             tokio::spawn(async move {
                 // Jobs added in the same scheduler turn share the first request.
                 tokio::task::yield_now().await;
+                guard.disarm();
                 start(inner);
             });
         }
         answer.await.unwrap_or_else(|_| {
             Err(Error::Network { sent: true, request: "POST /v1/jobs".into(), source: "the enqueue task stopped before answering".into() })
         })
+    }
+}
+
+struct ScheduleGuard {
+    inner: Arc<Inner>,
+    active: bool,
+}
+
+impl ScheduleGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ScheduleGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let orphaned = {
+            let mut state = lock(&self.inner.state);
+            state.scheduled = false;
+            if state.requests == 0 { std::mem::take(&mut state.queue) } else { VecDeque::new() }
+        };
+        fail_unsent(orphaned);
+    }
+}
+
+struct RequestGuard {
+    inner: Arc<Inner>,
+    active: bool,
+}
+
+impl RequestGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let orphaned = {
+            let mut state = lock(&self.inner.state);
+            state.requests = state.requests.saturating_sub(1);
+            if state.requests == 0 && !state.scheduled { std::mem::take(&mut state.queue) } else { VecDeque::new() }
+        };
+        fail_unsent(orphaned);
+    }
+}
+
+struct BatchGuard {
+    items: Vec<Item>,
+    sent: bool,
+}
+
+impl BatchGuard {
+    fn take(&mut self) -> Vec<Item> {
+        std::mem::take(&mut self.items)
+    }
+}
+
+impl Drop for BatchGuard {
+    fn drop(&mut self) {
+        for item in self.items.drain(..) {
+            let _ = item.reply.send(Err(Error::Network {
+                sent: self.sent,
+                request: "POST /v1/jobs".into(),
+                source: "the enqueue task stopped before answering".into(),
+            }));
+        }
+    }
+}
+
+fn fail_unsent(items: VecDeque<Item>) {
+    for item in items {
+        let _ = item.reply.send(Err(Error::Network {
+            sent: false,
+            request: "POST /v1/jobs".into(),
+            source: "the enqueue task stopped before sending".into(),
+        }));
     }
 }
 
@@ -98,8 +183,12 @@ fn start(inner: Arc<Inner>) {
     }
     for batch in to_send {
         let inner = Arc::clone(&inner);
+        let mut guard = RequestGuard { inner: Arc::clone(&inner), active: true };
+        let mut pending_batch = BatchGuard { items: batch, sent: false };
         tokio::spawn(async move {
+            let batch = pending_batch.take();
             send_batch(&inner, batch, false).await;
+            guard.disarm();
             {
                 let mut state = lock(&inner.state);
                 state.requests = state.requests.saturating_sub(1);
@@ -127,26 +216,32 @@ fn take(queue: &mut VecDeque<Item>) -> Vec<Item> {
     batch
 }
 
-fn send_batch<'a>(inner: &'a Inner, mut items: Vec<Item>, answer_lost: bool) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+fn send_batch<'a>(inner: &'a Inner, items: Vec<Item>, answer_lost: bool) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
-        let len = items.len();
+        let mut guard = BatchGuard { items, sent: answer_lost };
+        let len = guard.items.len();
         if len == 1 {
-            if let Some(only) = items.pop() {
-                let call = Call::post("/v1/jobs").raw_body(only.body).repeatable(inner.repeatable);
-                let outcome = inner
-                    .transport
-                    .call::<Enqueued>(call)
-                    .await
-                    .map_err(|err| if answer_lost && !err.outcome_unknown() { err.after_unknown() } else { err });
+            let body = match guard.items.first() {
+                Some(only) => only.body.clone(),
+                None => return,
+            };
+            guard.sent = true;
+            let call = Call::post("/v1/jobs").raw_body(body).repeatable(inner.repeatable);
+            let outcome = inner
+                .transport
+                .call::<Enqueued>(call)
+                .await
+                .map_err(|err| if answer_lost && !err.outcome_unknown() { err.after_unknown() } else { err });
+            if let Some(only) = guard.items.pop() {
                 let _ = only.reply.send(outcome);
             }
             return;
         }
 
-        let total_bytes: usize = items.iter().map(|item| item.body.len() + 1).sum();
+        let total_bytes: usize = guard.items.iter().map(|item| item.body.len() + 1).sum();
         let mut body = Vec::with_capacity(total_bytes + 12);
         body.extend_from_slice(b"{\"jobs\":[");
-        for (idx, item) in items.iter().enumerate() {
+        for (idx, item) in guard.items.iter().enumerate() {
             if idx > 0 {
                 body.push(b',');
             }
@@ -154,6 +249,7 @@ fn send_batch<'a>(inner: &'a Inner, mut items: Vec<Item>, answer_lost: bool) -> 
         }
         body.extend_from_slice(b"]}");
 
+        guard.sent = true;
         let call = Call::post("/v1/jobs/batch").raw_body(body.into()).repeatable(inner.repeatable);
         let read = |text: &[u8]| {
             let Jobs { jobs } = serde_json::from_slice::<Jobs<Enqueued>>(text)?;
@@ -164,22 +260,27 @@ fn send_batch<'a>(inner: &'a Inner, mut items: Vec<Item>, answer_lost: bool) -> 
         };
         match inner.transport.call_with(call, read).await {
             Ok(jobs) => {
-                for (item, job) in items.into_iter().zip(jobs) {
+                for (item, job) in std::mem::take(&mut guard.items).into_iter().zip(jobs) {
                     let _ = item.reply.send(Ok(job));
                 }
             }
             Err(error) => {
                 let lost = answer_lost || error.outcome_unknown();
-                if matches!(error.code(), Some(Code::Invalid | Code::TooLarge | Code::Conflict)) {
+                if matches!(error.code(), Some(Code::Invalid | Code::TooLarge | Code::Conflict | Code::Forbidden))
+                    || matches!(error, Error::UnexpectedResponse { status: 413, .. })
+                {
                     // The server added none of them. Halve until the bad one is alone with its error.
+                    let mut left = std::mem::take(&mut guard.items);
                     let half = len / 2;
-                    let right = items.split_off(half);
-                    send_batch(inner, items, lost).await;
+                    let right = left.split_off(half);
+                    let mut right_guard = BatchGuard { items: right, sent: lost };
+                    send_batch(inner, left, lost).await;
+                    let right = std::mem::take(&mut right_guard.items);
                     send_batch(inner, right, lost).await;
                     return;
                 }
                 let final_err = if answer_lost && !error.outcome_unknown() { error.after_unknown() } else { error };
-                let mut iter = items.into_iter();
+                let mut iter = std::mem::take(&mut guard.items).into_iter();
                 if let Some(first) = iter.next() {
                     let copies: Vec<Error> = (0..iter.len()).map(|_| clone_batch_error(&final_err)).collect();
                     let _ = first.reply.send(Err(final_err));

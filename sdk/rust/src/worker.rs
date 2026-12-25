@@ -559,6 +559,10 @@ impl Worker {
                     let was_waiting = waiting;
                     claiming = None;
                     waiting = false;
+                    if was_waiting && !working {
+                        // Start the shutdown timer after an open `/v1/next` finishes so put-back has room to run.
+                        phase = Phase::Finishing { until: Instant::now() + settings.shutdown_timeout };
+                    }
                     match claimed {
                         Ok(Claim { jobs, asked_at, limit }) => {
                             failures = 0;
@@ -615,7 +619,7 @@ impl Worker {
                     }
                 }
                 () = at(retry_at), if retry_at.is_some() => retry_at = None,
-                () = at(deadline), if deadline.is_some() => {
+                () = at(deadline), if deadline.is_some() && !waiting => {
                     if let Phase::Stopping { .. } = phase {
                         // Only a handler that blocks its thread, or a server that doesn't answer, gets here.
                         for run in lock(&shared.live).values() {

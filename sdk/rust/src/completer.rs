@@ -96,7 +96,7 @@ struct Batch<'a> {
 struct Answer {
     results: Vec<Outcome>,
     #[serde(default)]
-    jobs: Option<Vec<Claimed>>,
+    jobs: Option<Box<serde_json::value::RawValue>>,
 }
 
 /// `{"ok":true}` or an error. Anything else is not our server's.
@@ -277,7 +277,9 @@ async fn send(
     if answer.results.len() != batch.len() {
         return Err(odd("the number of results is wrong"));
     }
-    Ok((answer.results, answer.jobs))
+    // Parse refill jobs separately so an unreadable claimed job never turns saved completions into errors.
+    let jobs = answer.jobs.and_then(|raw| serde_json::from_str::<Option<Vec<Claimed>>>(raw.get()).ok().flatten());
+    Ok((answer.results, jobs))
 }
 
 fn take(queue: &mut VecDeque<Item>) -> Vec<Item> {

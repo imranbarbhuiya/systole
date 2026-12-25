@@ -909,3 +909,284 @@ async fn a_result_of_exactly_1_mib_fits_and_one_that_is_redacted_at_once_is_null
     assert_eq!((found.job.state, found.job.redacted, found.result.get()), (JobState::Completed, true, "null"));
     assert_eq!(found.result.parse::<Option<String>>().unwrap(), None);
 }
+
+#[tokio::test]
+async fn refill_guards_stop_lost_answer_lease_origin_and_malformed_refill_jobs() {
+    if older_than(4) {
+        return;
+    }
+    let server = Server::start().await;
+
+    // 1. Stop during a held refill: refill job must NOT run and must return with attempt 0.
+    {
+        let network = Network::to(&server).await;
+        let client = network.client();
+        let j1 = client.enqueue(job("work").payload(&1u32)).await.unwrap().id;
+        let j2 = client.enqueue(job("work").payload(&2u32)).await.unwrap().id;
+        let (hold_tx, hold_rx) = oneshot::channel::<()>();
+        let (seen_refill_tx, seen_refill_rx) = oneshot::channel::<()>();
+        let hold_rx = Arc::new(std::sync::Mutex::new(Some(hold_rx)));
+        let seen_tx = Arc::new(std::sync::Mutex::new(Some(seen_refill_tx)));
+        network.fault(move |req| {
+            if req.path == "/v1/complete" && req.body.contains("\"claim\"") {
+                if let Some(tx) = seen_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = hold_rx.lock().unwrap().take() {
+                    return Fault::Slow(rx);
+                }
+            }
+            Fault::None
+        });
+        let ran = Seen::new();
+        let ran_h = ran.clone();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let worker = Worker::builder(client.clone())
+            .queue("q")
+            .concurrency(1)
+            .handle("work", move |v: u32, _| {
+                let ran_h = ran_h.clone();
+                async move {
+                    ran_h.push(v.to_string());
+                    Ok(v)
+                }
+            })
+            .build()
+            .unwrap();
+        let run_task = tokio::spawn(worker.run_until(async {
+            let _ = stop_rx.await;
+        }));
+        seen_refill_rx.await.unwrap();
+        let _ = stop_tx.send(());
+        sleep(ms(30)).await;
+        let _ = hold_tx.send(());
+        run_task.await.unwrap();
+        assert_eq!(ran.all(), vec!["1"]);
+        assert_eq!(get(&client, &j1).await.job.state, JobState::Completed);
+        let d2 = get(&client, &j2).await;
+        assert!(matches!(d2.job.state, JobState::Waiting | JobState::Ready));
+        assert_eq!(d2.job.attempt, 0, "refill job arriving after stop must be put back with attempt 0");
+    }
+
+    // 2. Lost refill answer repeats /v1/complete WITHOUT `claim`, and stopping completion sends no `claim`.
+    {
+        let network = Network::to(&server).await;
+        let client = network.client();
+        let j1 = client.enqueue(NewJob::new("q2").name("work").payload(&1u32)).await.unwrap().id;
+        let _j2 = client.enqueue(NewJob::new("q2").name("work").payload(&2u32)).await.unwrap().id;
+        let dropped_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d_flag = dropped_once.clone();
+        network.fault(move |req| {
+            if req.path == "/v1/complete" && req.body.contains("\"claim\"") && !d_flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return Fault::Unanswered;
+            }
+            Fault::None
+        });
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let worker = Worker::builder(client.clone())
+            .queue("q2")
+            .concurrency(1)
+            .lease(ms(1_000))
+            .handle("work", |v: u32, _| async move { Ok(v) })
+            .build()
+            .unwrap();
+        let handle = tokio::spawn(worker.run_until(async {
+            let _ = stop_rx.await;
+        }));
+        assert_eq!(finished(&client, &j1).await.job.state, JobState::Completed);
+        until("retry complete sent", async || network.count("/v1/complete") >= 2).await;
+        let _ = stop_tx.send(());
+        handle.await.unwrap();
+        let completes: Vec<String> = network.sent().into_iter().filter(|s| s.path == "/v1/complete").map(|s| s.body).collect();
+        assert!(completes.len() >= 2, "expected retry after lost complete");
+        assert!(completes[0].contains("\"claim\""));
+        assert!(!completes[1].contains("\"claim\""), "retry after lost refill answer must not send claim: {}", completes[1]);
+
+        // Stopping while a handler finishes -> /v1/complete must NOT include `claim`.
+        let net_stop = Network::to(&server).await;
+        let c_stop = net_stop.client();
+        let j3 = c_stop.enqueue(NewJob::new("q3").name("slow").payload(&3u32)).await.unwrap().id;
+        let _j4 = c_stop.enqueue(NewJob::new("q3").name("slow").payload(&4u32)).await.unwrap().id;
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (finish_tx, finish_rx) = oneshot::channel::<()>();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        let finish_rx = Arc::new(std::sync::Mutex::new(Some(finish_rx)));
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let worker = Worker::builder(c_stop.clone())
+            .queue("q3")
+            .concurrency(1)
+            .handle("slow", move |v: u32, _| {
+                let started_tx = started_tx.clone();
+                let finish_rx = finish_rx.clone();
+                async move {
+                    if let Some(tx) = started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = finish_rx.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    Ok(v)
+                }
+            })
+            .build()
+            .unwrap();
+        let handle = tokio::spawn(worker.run_until(async {
+            let _ = stop_rx.await;
+        }));
+        started_rx.await.unwrap();
+        let _ = stop_tx.send(());
+        sleep(ms(30)).await;
+        let _ = finish_tx.send(());
+        handle.await.unwrap();
+        assert_eq!(get(&c_stop, &j3).await.job.state, JobState::Completed);
+        let stop_completes: Vec<String> = net_stop.sent().into_iter().filter(|s| s.path == "/v1/complete").map(|s| s.body).collect();
+        assert_eq!(stop_completes.len(), 1);
+        assert!(!stop_completes[0].contains("\"claim\""), "stopping completion must not include claim");
+    }
+
+    // 3. Refill lease counts from `asked_at`, not when the refill answer arrives.
+    {
+        let network = Network::to(&server).await;
+        let client = network.client();
+        let _j1 = client.enqueue(NewJob::new("q4").name("work").payload(&1u32)).await.unwrap().id;
+        let _j2 = client.enqueue(NewJob::new("q4").name("work").payload(&2u32)).await.unwrap().id;
+        let delayed_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d_flag = delayed_once.clone();
+        network.fault(move |req| {
+            if req.path == "/v1/complete" && req.body.contains("\"claim\"") && !d_flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let (tx, rx) = oneshot::channel();
+                tokio::spawn(async move {
+                    sleep(ms(700)).await;
+                    let _ = tx.send(());
+                });
+                return Fault::Slow(rx);
+            }
+            if req.path.ends_with("/heartbeat") {
+                return Fault::Lost;
+            }
+            Fault::None
+        });
+        let (lost_tx, lost_rx) = oneshot::channel::<Duration>();
+        let lost_tx = Arc::new(std::sync::Mutex::new(Some(lost_tx)));
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let worker = Worker::builder(client.clone())
+            .queue("q4")
+            .concurrency(1)
+            .lease(ms(2_000))
+            .handle("work", move |v: u32, ctx| {
+                let lost_tx = lost_tx.clone();
+                async move {
+                    if v == 1 {
+                        return Ok(1u32);
+                    }
+                    let t0 = Instant::now();
+                    let _ = ctx.cancelled().await;
+                    if let Some(tx) = lost_tx.lock().unwrap().take() {
+                        let _ = tx.send(t0.elapsed());
+                    }
+                    Ok(v)
+                }
+            })
+            .build()
+            .unwrap();
+        let handle = tokio::spawn(worker.run_until(async {
+            let _ = stop_rx.await;
+        }));
+        let elapsed = tokio::time::timeout(Duration::from_secs(4), lost_rx).await.unwrap().unwrap();
+        let _ = stop_tx.send(());
+        handle.await.unwrap();
+        assert!(elapsed < ms(1_600), "refill lease counted from answer instead of asked_at: {elapsed:?}");
+    }
+
+    // 4. Point L: unreadable claimed job in /v1/complete `jobs` must not turn saved completions into errors.
+    {
+        let network = Network::to(&server).await;
+        let client = network.client();
+        let j1 = client.enqueue(NewJob::new("q5").name("work").payload(&1u32)).await.unwrap().id;
+        network.rewrite(
+            |req, body| {
+                if req.path == "/v1/complete" { r#"{"results":[{"ok":true}],"jobs":[{"not_a_job":true}]}"#.into() } else { body }
+            },
+        );
+        let errs = Seen::new();
+        let errs_h = errs.clone();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let worker = Worker::builder(client.clone())
+            .queue("q5")
+            .concurrency(1)
+            .on_error(move |e| errs_h.push(e.to_string()))
+            .handle("work", |v: u32, _| async move { Ok(v) })
+            .build()
+            .unwrap();
+        let handle = tokio::spawn(worker.run_until(async {
+            let _ = stop_rx.await;
+        }));
+        assert_eq!(finished(&client, &j1).await.job.state, JobState::Completed);
+        let _ = stop_tx.send(());
+        handle.await.unwrap();
+        assert!(errs.all().is_empty(), "malformed refill job turned saved completion into error: {:?}", errs.all());
+    }
+}
+
+#[tokio::test]
+async fn run_until_waits_for_open_next_even_with_zero_shutdown_timeouts() {
+    // Point J: an open `/v1/next` must finish before `run_until` returns even when shutdown_timeout and stop_grace are zero.
+    if older_than(4) {
+        return;
+    }
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    let client = network.client();
+    let (next_seen_tx, next_seen_rx) = oneshot::channel::<()>();
+    let (next_release_tx, next_release_rx) = oneshot::channel::<()>();
+    let next_seen_tx = Arc::new(std::sync::Mutex::new(Some(next_seen_tx)));
+    let next_release_rx = Arc::new(std::sync::Mutex::new(Some(next_release_rx)));
+    network.fault(move |req| {
+        if req.path == "/v1/next" {
+            if let Some(tx) = next_seen_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = next_release_rx.lock().unwrap().take() {
+                return Fault::Slow(rx);
+            }
+        }
+        Fault::None
+    });
+    let ran = Counter::default();
+    let ran_h = ran.clone();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let worker = Worker::builder(client.clone())
+        .queue("zero-q")
+        .concurrency(1)
+        .shutdown_timeout(Duration::ZERO)
+        .stop_grace(Duration::ZERO)
+        .handle("work", move |v: u32, _| {
+            let ran_h = ran_h.clone();
+            async move {
+                ran_h.add();
+                Ok(v)
+            }
+        })
+        .build()
+        .unwrap();
+    let run_task = tokio::spawn(worker.run_until(async {
+        let _ = stop_rx.await;
+    }));
+    next_seen_rx.await.unwrap();
+    // Enqueue a job so the held /v1/next has a job to return when released.
+    let id = server.client().enqueue(NewJob::new("zero-q").name("work").payload(&7u32)).await.unwrap().id;
+    let t0 = Instant::now();
+    let _ = stop_tx.send(());
+    tokio::spawn(async move {
+        // Hold longer than DROP_TIME * 2 (2 s) so a missing `!waiting` guard returns early.
+        sleep(ms(2_300)).await;
+        let _ = next_release_tx.send(());
+    });
+    run_task.await.unwrap();
+    assert!(t0.elapsed() >= ms(2_200), "run_until returned before open /v1/next finished: {:?}", t0.elapsed());
+    assert_eq!(ran.get(), 0, "job from late /v1/next ran after stop");
+    let detail = get(&server.client(), &id).await;
+    assert!(matches!(detail.job.state, JobState::Waiting | JobState::Ready));
+    assert_eq!(detail.job.attempt, 0);
+}

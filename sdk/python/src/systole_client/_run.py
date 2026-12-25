@@ -45,7 +45,7 @@ class Run:
     __slots__ = (
         "http",
         "job",
-        "path",
+        "_path",
         "lease_ms",
         "loop",
         "claimed_at",
@@ -55,69 +55,125 @@ class Run:
         "lapsed",
         "quieting",
         "sending",
-        "silent",
-        "steps",
-        "unsaved",
-        "signals",
-        "used",
-        "running",
-        "parking",
+        "_silent",
+        "_steps",
+        "_unsaved",
+        "_signals",
+        "_used",
+        "_running",
+        "_parking",
         "settling",
         "ended",
         "reason",
-        "interrupted",
+        "_interrupted",
         "thread_event",
         "calls",
-        "thread_calls",
+        "_thread_calls",
         "_beat",
-        "_timer",
-        "_deadline",
+        "next_tick",
+        "_on_schedule",
         "completion",
         "span",
         "outcome",
         "failure",
     )
 
-    def __init__(self, http: Transport, job: Claim, lease_ms: int, asked: float):
+    def __init__(
+        self,
+        http: Transport,
+        job: Claim,
+        lease_ms: int,
+        asked: float,
+        now: float,
+        loop: asyncio.AbstractEventLoop,
+        on_schedule: Callable[[float], None],
+    ):
         self.http = http
         self.job = job
-        self.path = f"/v1/jobs/{wire.segment(job.id)}/"
+        self._path: str | None = None
         self.lease_ms = lease_ms
-        self.loop = asyncio.get_running_loop()
+        self.loop = loop
         self.claimed_at = job.lease_until - lease_ms
-        self.received = self.loop.time()
+        self.received = now
         self.expires = asked + lease_ms / 1000
         # The server holds this job when the lease ends, and still takes calls with the lease after that.
         self.goes_on = job.on_lost == "hold"
         self.lapsed = False  # Ended only by our own clock, so the server may still count the lease.
         self.quieting = False
         self.sending = 0
-        self.silent = asyncio.Event()
-        self.steps = {step.key: step.result for step in job.steps}
-        self.unsaved: dict[str, bytes] = {}
-        self.signals = {signal.name: signal.payload for signal in job.signals}
-        self.used: set[str] = set()
-        self.running: set[str] = set()
-        self.parking = asyncio.Lock()
+        self._silent: asyncio.Event | None = None
+        self._steps: dict[str, JSON] | None = {step.key: step.result for step in job.steps} if job.steps else None
+        self._unsaved: dict[str, bytes] | None = None
+        self._signals: dict[str, JSON] | None = (
+            {signal.name: signal.payload for signal in job.signals} if job.signals else None
+        )
+        self._used: set[str] | None = None
+        self._running: set[str] | None = None
+        self._parking: asyncio.Lock | None = None
         self.settling = False
         self.ended: BaseException | None = None
         self.reason: BaseException | None = None
-        self.interrupted = asyncio.Event()
+        self._interrupted: asyncio.Event | None = None
         self.thread_event: threading.Event | None = None
         self.calls: SyncCalls | None = None
-        self.thread_calls: set[asyncio.Task[object]] = set()
+        self._thread_calls: set[asyncio.Task[object]] | None = None
         self._beat: asyncio.Task[None] | None = None
-        self._timer = self.loop.call_at(asked + lease_ms / 3000, self.check)
-        self._deadline = self.loop.call_at(self.expires, self._expire)
+        self._on_schedule = on_schedule
+        self.next_tick = asked + lease_ms / 3000
         self.completion: asyncio.Future[None] | None = None
         self.span: AttemptSpan | None = None
         self.outcome: Outcome | None = None  # Once the server knows it, or the job is parked.
         self.failure: BaseException | None = None
 
+    @property
+    def path(self) -> str:
+        if self._path is None:
+            self._path = f"/v1/jobs/{wire.segment(self.job.id)}/"
+        return self._path
+
+    @property
+    def interrupted(self) -> asyncio.Event:
+        if self._interrupted is None:
+            self._interrupted = asyncio.Event()
+            if self.reason is not None:
+                self._interrupted.set()
+        return self._interrupted
+
+    @property
+    def parking(self) -> asyncio.Lock:
+        if self._parking is None:
+            self._parking = asyncio.Lock()
+        return self._parking
+
+    @property
+    def steps(self) -> dict[str, JSON]:
+        if self._steps is None:
+            self._steps = {}
+        return self._steps
+
+    @property
+    def unsaved(self) -> dict[str, bytes]:
+        if self._unsaved is None:
+            self._unsaved = {}
+        return self._unsaved
+
+    @property
+    def signals(self) -> dict[str, JSON]:
+        if self._signals is None:
+            self._signals = {}
+        return self._signals
+
+    @property
+    def thread_calls(self) -> set[asyncio.Task[object]]:
+        if self._thread_calls is None:
+            self._thread_calls = set()
+        return self._thread_calls
+
     def interrupt(self, reason: BaseException) -> None:
         if self.reason is None:
             self.reason = reason
-            self.interrupted.set()
+            if self._interrupted is not None:
+                self._interrupted.set()
             if self.span is not None:
                 self.span.stopped = reason
             if self.thread_event is not None:
@@ -126,28 +182,52 @@ class Run:
     def close(self, reason: BaseException) -> None:
         if self.ended is None:
             self.ended = reason
+            self.next_tick = float("inf")
             self.interrupt(reason)
-            self._timer.cancel()
-            self._deadline.cancel()
-            if self._beat and self._beat is not asyncio.current_task(self.loop):
+            if self._beat is not None and self._beat is not asyncio.current_task(self.loop):
                 self._beat.cancel()
-            if self.completion and not self.lapsed:
+            if self.completion is not None and not self.lapsed:
                 self.completion.cancel()
             # A thread blocked on the loop must be released before the client closes.
-            if self.calls:
+            if self.calls is not None:
                 self.calls.close()
-            for task in self.thread_calls:
-                if task is not asyncio.current_task(self.loop):
-                    task.cancel()
+            if self._thread_calls:
+                current = asyncio.current_task(self.loop)
+                for task in self._thread_calls:
+                    if task is not current:
+                        task.cancel()
 
     @property
     def expired(self) -> bool:
         """Is the lease over by our own clock?"""
         return self.loop.time() >= self.expires
 
+    def _schedule(self, beat_delay: float | None = None) -> None:
+        if self.ended is not None:
+            self.next_tick = float("inf")
+            return
+        beat_at = float("inf") if (self.quieting or beat_delay is None) else self.loop.time() + beat_delay
+        end_at = float("inf") if self.goes_on else self.expires
+        at = beat_at if beat_at < end_at else end_at
+        self.next_tick = at
+        if at < float("inf"):
+            self._on_schedule(at)
+
+    def on_timer(self, now: float) -> None:
+        if self.ended is not None:
+            self.next_tick = float("inf")
+            return
+        if now >= self.expires and not self.goes_on:
+            self._expire()
+            return
+        if self.quieting:
+            self._schedule(None)
+        else:
+            self.check()
+
     def _expire(self) -> None:
         if not self.expired:
-            self._deadline = self.loop.call_at(self.expires, self._expire)
+            self._schedule(None)
         elif self.ended is None and not self.goes_on:
             self.lapsed = True
             self.close(LeaseLostError("No heartbeat was confirmed before the lease ended"))
@@ -187,8 +267,8 @@ class Run:
             return await self.http.request(*args, retries=0, **options)
         finally:
             self.sending -= 1
-            if not self.sending:
-                self.silent.set()
+            if not self.sending and self._silent is not None:
+                self._silent.set()
 
     async def _quiet(self) -> None:
         """Stop the heartbeats and wait for every request that is out.
@@ -197,10 +277,12 @@ class Run:
         be lost.
         """
         self.quieting = True
-        self._timer.cancel()
+        self._schedule(None)
         while self.sending:
-            self.silent.clear()
-            await self.silent.wait()
+            if self._silent is None:
+                self._silent = asyncio.Event()
+            self._silent.clear()
+            await self._silent.wait()
 
     async def hold(self, error: str) -> bool:
         """Leave the job for a person, because nobody knows whether its work happened.
@@ -219,9 +301,10 @@ class Run:
             return False
 
     def check(self) -> None:
-        if not self.ended and not self.quieting and (not self._beat or self._beat.done()):
-            self._timer.cancel()
-            self._beat = self.loop.create_task(self._heartbeat())
+        if not self.ended and not self.quieting:
+            self._schedule(None)
+            if not self._beat or self._beat.done():
+                self._beat = self.loop.create_task(self._heartbeat())
 
     async def _heartbeat(self, progress: int | None = None) -> None:
         if self.ended or self.quieting:
@@ -235,7 +318,7 @@ class Run:
         asked = self.loop.time()
         delay = self.lease_ms / 3000
         try:
-            answer = await self._send("POST", self.path + "heartbeat", wire.encode(body), timeout=delay)
+            answer = await self._send("POST", self.path + "heartbeat", wire.encode(body), timeout=delay, priority=True)
             if wire.read(answer, "cancelled", bool):
                 self.close(JobCancelledError("The job was cancelled"))
             elif not self.ended and (self.goes_on or not self.expired):
@@ -243,13 +326,13 @@ class Run:
         except SystoleError as error:
             if error.code in ("lease_lost", "not_found"):
                 # The final write may have won the race with this heartbeat.
-                if not self.settling and not self.parking.locked():
+                if not self.settling and not (self._parking is not None and self._parking.locked()):
                     self.close(LeaseLostError("The server took back the lease"))
             elif progress is not None and not (error.outcome_unknown or error.code == "overloaded"):
                 raise
             delay = self.lease_ms / 10000
         if progress is None and not self.ended and not self.quieting:
-            self._timer = self.loop.call_later(delay, self.check)
+            self._schedule(delay)
 
     async def progress(self, value: int) -> None:
         if type(value) is not int or not 0 <= value <= 100:
@@ -310,9 +393,11 @@ class Run:
                 failures += 1
 
     def _use(self, key: str) -> None:
-        if key in self.used:
+        if self._used is None:
+            self._used = set()
+        if key in self._used:
             raise JobError(f"Key {key!r} used twice. Give each step and sleep its own key.", retry=False)
-        self.used.add(key)
+        self._used.add(key)
 
     @contextmanager
     def step(self, key: str) -> Iterator[None]:
@@ -321,17 +406,20 @@ class Run:
             raise LeaseLostError("The lease expired before starting this step")
         if self.reason:
             raise self.reason
-        if self.parking.locked() or self.settling:
+        if (self._parking is not None and self._parking.locked()) or self.settling:
             raise JobError("Can't start a step while the job is parking or finishing", retry=False)
         self._use(key)
-        self.running.add(key)
+        if self._running is None:
+            self._running = set()
+        self._running.add(key)
         try:
             yield
         except BaseException:
-            self.used.remove(key)
+            assert self._used is not None
+            self._used.remove(key)
             raise
         finally:
-            self.running.remove(key)
+            self._running.remove(key)
 
     def step_span(self, key: str) -> AbstractContextManager[None]:
         return nullcontext() if self.span is None else self.span.step(key)
@@ -366,14 +454,14 @@ class Run:
             self.ensure_lease()
             if self.reason:
                 raise self.reason
-            if self.running or self.settling:
+            if self._running or self.settling:
                 raise JobError("Can't park during a step or after returning", retry=False)
             marker = f"$timeout:{key}"
             if signal:
-                if marker in self.steps:
+                if self._steps is not None and marker in self._steps:
                     return SignalResult(True)
-                if key in self.signals:
-                    return SignalResult(False, self.signals[key])
+                if self._signals is not None and key in self._signals:
+                    return SignalResult(False, self._signals[key])
                 deadline_key = f"$wait:{key}"
             else:
                 deadline_key = f"$sleep:{key}"
@@ -385,7 +473,8 @@ class Run:
                 try:
                     await self.save(deadline_key)
                 except BaseException:
-                    self.used.discard(deadline_key)  # The handler may ask again.
+                    if self._used is not None:
+                        self._used.discard(deadline_key)  # The handler may ask again.
                     raise
             deadline = self.steps[deadline_key]
             if type(deadline) is not int:

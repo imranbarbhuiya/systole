@@ -163,7 +163,7 @@ test("bad rows stay in the table with their error, and the rest go on", real, as
   assert.deepEqual(problems.map(({ row }) => row?.job).toSorted(), Object.values(bad).toSorted());
 
   // What the README says to do with one.
-  await pool.query(`UPDATE ${table} SET job = replace(job, '101', '100') WHERE id = $1`, [left[0]!.id]);
+  await pool.query(`UPDATE ${table} SET job = replace(job, '"priority":101', '"priority":100') WHERE id = $1`, [left[0]!.id]);
   await pool.query(`UPDATE ${table} SET ready_at = now(), error = NULL WHERE id = $1`, [left[0]!.id]);
   await until("the repaired row is sent", async () => (await rows(table)).length === 4);
   assert.equal((await jobsIn(shared.client(), queue)).at(-1)?.name, "fixed");

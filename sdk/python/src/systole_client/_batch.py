@@ -1,46 +1,124 @@
 import asyncio
+import threading
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
+from contextvars import Context as ContextVars
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
 from ._http import Transport, backoff
-from ._wire import enqueued, enqueued_many, fields, refusal, unexpected
+from ._wire import claim, enqueued, enqueued_many, fields, items as wire_items, refusal, unexpected
 from .errors import LeaseLostError, SystoleError
-from .models import Enqueued
+from .models import Claim, Enqueued
 
 T = TypeVar("T")
+
+
+def _never() -> bool:
+    return False
+
+
+class SyncWaiter(Generic[T]):
+    """Lightweight cross-thread waiter for `Client.enqueue`, avoiding per-call Futures and Tasks."""
+
+    __slots__ = ("body", "done", "error", "lock", "result")
+
+    def __init__(self, body: bytes, lock: threading.Lock):
+        self.body = body
+        self.lock = lock
+        self.done = False
+        self.result: T | None = None
+        self.error: BaseException | None = None
+
+    def resolve(self, value: T) -> None:
+        if self.done:
+            return
+        self.result = value
+        self.done = True
+        try:
+            self.lock.release()
+        except RuntimeError:
+            pass
+
+    def fail(self, error: BaseException) -> None:
+        if self.done:
+            return
+        self.error = error
+        self.done = True
+        try:
+            self.lock.release()
+        except RuntimeError:
+            pass
 
 
 @dataclass(slots=True)
 class Item(Generic[T]):
     body: bytes
-    future: asyncio.Future[T]
+    future: asyncio.Future[T] | None
     over: Callable[[], bool]
+    waiter: SyncWaiter[T] | None = None
+    on_done: Callable[[Exception | None], None] | None = None
+    done: bool = False
 
 
-def _body(items: list[Item[T]]) -> bytes:
-    return b'{"jobs":[' + b",".join(item.body for item in items) + b"]}"
+def _body(items: list[Item[T]], claim_body: bytes | None = None) -> bytes:
+    joined = b",".join(item.body for item in items)
+    if claim_body is not None:
+        return b'{"jobs":[' + joined + b'],"claim":' + claim_body + b"}"
+    return b'{"jobs":[' + joined + b"]}"
+
+
+def _resolve(item: Item[T], value: T) -> None:
+    if item.done:
+        return
+    item.done = True
+    fut = item.future
+    if fut is not None:
+        if not fut.done():
+            fut.set_result(value)
+    elif item.waiter is not None:
+        item.waiter.resolve(value)
+    elif item.on_done is not None:
+        item.on_done(None)
+
+
+def _fail_one(item: Item[T], error: Exception) -> None:
+    if item.done:
+        return
+    item.done = True
+    fut = item.future
+    if fut is not None:
+        if not fut.done():
+            fut.set_exception(error)
+    elif item.waiter is not None:
+        item.waiter.fail(error)
+    elif item.on_done is not None:
+        item.on_done(error)
 
 
 def _reject(items: Iterable[Item[T]], error: Exception) -> None:
     for item in items:
-        if not item.future.done():
-            item.future.set_exception(error)
+        _fail_one(item, error)
 
 
 class Batch(Generic[T]):
     """Take what is ready on the next loop turn, without a timer to fill a batch."""
 
-    def __init__(self, send: Callable[[list[Item[T]]], Awaitable[None]], parallel: int):
+    def __init__(
+        self,
+        send: Callable[[list[Item[T]]], Awaitable[None]],
+        parallel: int,
+        drain_sync: Callable[[], list[SyncWaiter[T]] | None] | None = None,
+    ):
         self.send = send
         self.parallel = parallel
+        self._drain_sync = drain_sync
         self.pending: deque[Item[T]] = deque()
         self.tasks: dict[asyncio.Task[None], list[Item[T]]] = {}
         self.closed = False
         self.scheduled = False
 
-    def add(self, body: bytes, over: Callable[[], bool] = lambda: False) -> asyncio.Future[T]:
+    def add(self, body: bytes, over: Callable[[], bool] = _never) -> asyncio.Future[T]:
         """`over` says when a failed try was the last one."""
         if self.closed:
             raise RuntimeError("Client closed")
@@ -49,12 +127,34 @@ class Batch(Generic[T]):
         self.pending.append(Item(body, future, over))
         if not self.scheduled and len(self.tasks) < self.parallel:
             self.scheduled = True
-            loop.call_soon(self._start)
+            loop.call_soon(self._start, context=ContextVars())
         return future
+
+    def add_callback(self, body: bytes, over: Callable[[], bool], on_done: Callable[[Exception | None], None]) -> Item[T]:
+        """Queue an item settled via callback without allocating an asyncio.Future."""
+        if self.closed:
+            raise RuntimeError("Client closed")
+        item: Item[T] = Item(body, None, over, None, on_done)
+        self.pending.append(item)
+        if not self.scheduled and len(self.tasks) < self.parallel:
+            self.scheduled = True
+            asyncio.get_running_loop().call_soon(self._start, context=ContextVars())
+        return item
 
     def _start(self) -> None:
         self.scheduled = False
-        while self.pending and len(self.tasks) < self.parallel:
+        if self.closed:
+            return
+        while len(self.tasks) < self.parallel:
+            if not self.pending:
+                if self._drain_sync is None:
+                    break
+                waiters = self._drain_sync()
+                if not waiters:
+                    break
+                append = self.pending.append
+                for waiter in waiters:
+                    append(Item(waiter.body, None, _never, waiter))
             size = 0
             batch: list[Item[T]] = []
             while self.pending and len(batch) < 1000:
@@ -62,10 +162,11 @@ class Batch(Generic[T]):
                 if batch and size > 8 * 1024 * 1024:
                     break
                 item = self.pending.popleft()
-                if not item.future.cancelled():
-                    batch.append(item)
+                if item.done or (item.future is not None and item.future.cancelled()):
+                    continue
+                batch.append(item)
             if batch:
-                task = asyncio.create_task(self._flush(batch))
+                task = asyncio.create_task(self._flush(batch), context=ContextVars())
                 self.tasks[task] = batch
                 task.add_done_callback(self._finished)
 
@@ -77,8 +178,12 @@ class Batch(Generic[T]):
         try:
             await self.send(batch)
         except asyncio.CancelledError:
+            error = SystoleError("network", "Client closed before receiving a reply")
             for item in batch:
-                item.future.cancel()
+                if item.future is not None:
+                    item.future.cancel()
+                else:
+                    _fail_one(item, error)
             raise
         except Exception as exc:
             _reject(batch, exc)
@@ -106,10 +211,11 @@ def enqueuer(http: Transport, keyed: bool) -> Batch[Enqueued]:
                 jobs = enqueued_many(answer, len(batch))
         except SystoleError as exc:
             exc._answer_lost |= answer_lost
-            if len(batch) > 1 and (exc._bad_request or exc.code == "conflict"):
+            if len(batch) > 1 and (exc._bad_request or exc.code in ("conflict", "forbidden")):
                 # The server added none of them. Halve until the bad job is alone with its error. After
                 # a lost answer the jobs have keys, or there would have been no second try. A conflict
-                # means that too many jobs wait for one that is in some `after`.
+                # means that too many jobs wait for one that is in some `after`; forbidden means the
+                # token cannot add to one of the queues.
                 half = len(batch) // 2
                 await send(batch[:half], exc.outcome_unknown)
                 await send(batch[half:], exc.outcome_unknown)
@@ -117,39 +223,80 @@ def enqueuer(http: Transport, keyed: bool) -> Batch[Enqueued]:
             _reject(batch, exc)
             return
         for item, job in zip(batch, jobs, strict=True):
-            if not item.future.done():
-                item.future.set_result(job)
+            _resolve(item, job)
 
     return Batch(send, 4)
 
 
-def completer(http: Transport, timeout: float) -> Batch[None]:
+RefillReceive = Callable[[list[Claim] | None, Exception | None], None]
+RefillCallback = Callable[[int], tuple[bytes, RefillReceive] | None]
+
+
+def completer(http: Transport, timeout: float, refill: RefillCallback | None = None) -> Batch[None]:
+    supported = refill is not None
+
     async def send(batch: list[Item[None]], unsure: bool = False) -> None:
+        nonlocal supported
         failures = 0
         while batch:
+            next_refill = refill(len(batch)) if (supported and refill is not None and not unsure) else None
             try:
-                answer = await http.request("POST", "/v1/complete", _body(batch), retries=0, timeout=timeout)
+                if next_refill is not None:
+                    claim_bytes, receive = next_refill
+                    try:
+                        answer = await http.request(
+                            "POST", "/v1/complete", _body(batch, claim_bytes), retries=0, timeout=timeout
+                        )
+                    except SystoleError as exc:
+                        receive(None, None)
+                        if not exc._bad_request and exc.code != "forbidden":
+                            raise
+                        if exc.code == "invalid":
+                            supported = False
+                        next_refill = None
+                        answer = await http.request("POST", "/v1/complete", _body(batch), retries=0, timeout=timeout)
+                else:
+                    answer = await http.request("POST", "/v1/complete", _body(batch), retries=0, timeout=timeout)
                 results = answer.get("results")
                 if not isinstance(results, list) or len(results) != len(batch):
                     raise unexpected("one result per completion")
+                all_ok = True
                 for value, item in zip(results, batch, strict=True):
-                    if item.future.done():
+                    if item.done or (item.future is not None and item.future.done()):
+                        if fields(value).get("ok") is not True:
+                            all_ok = False
                         continue
                     if fields(value).get("ok") is True:
-                        item.future.set_result(None)
+                        _resolve(item, None)
                     else:
+                        all_ok = False
                         error = refusal(value)
                         if unsure and error.code == "lease_lost":
-                            item.future.set_result(None)
+                            _resolve(item, None)
                         else:
-                            item.future.set_exception(error)
+                            _fail_one(item, error)
+                if next_refill is not None:
+                    _, receive = next_refill
+                    if "jobs" in answer and answer["jobs"] is not None:
+                        try:
+                            jobs = wire_items(answer, "jobs", claim)
+                            if len(jobs) > len(batch) or not all_ok:
+                                raise unexpected("a matching refill claim")
+                        except SystoleError as refill_err:
+                            receive(None, refill_err)
+                        else:
+                            receive(jobs, None)
+                    else:
+                        receive(None, None)
                 return
             except SystoleError as exc:
+                if next_refill is not None:
+                    next_refill[1](None, None)
                 if not exc.outcome_unknown and exc.code != "overloaded":
                     if len(batch) > 1 and exc._bad_request:
                         half = len(batch) // 2
                         await send(batch[:half], unsure)
-                        await send([item for item in batch[half:] if not item.future.done()], unsure)
+                        await send([item for item in batch[half:] if not item.done and (item.future is None or not item.future.done())], unsure)
                     else:
                         _reject(batch, exc)
                     return
@@ -160,6 +307,6 @@ def completer(http: Transport, timeout: float) -> Batch[None]:
                 )
                 await asyncio.sleep(backoff(failures, 0.1, 2))
                 failures += 1
-                batch = [item for item in batch if not item.future.done()]
+                batch = [item for item in batch if not item.done and (item.future is None or not item.future.done())]
 
     return Batch(send, 1)

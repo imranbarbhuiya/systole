@@ -1,62 +1,69 @@
 import { hasCode, isBadRequest, SystoleError, worthRepeating } from "./errors.ts";
 import { byteLength } from "./json.ts";
-import type { Completion, LeaseApi } from "./lease-api.ts";
-import { backoff, delay, soon } from "./time.ts";
+import type { LeaseApi } from "./lease-api.ts";
+import { Run } from "./run.ts";
+import { backoff, delay } from "./time.ts";
 import type { Claimed } from "./wire.ts";
 
 const MAX_ITEMS = 1_000;
 /** Half of what the server takes. */
 const MAX_BYTES = 8 * 1024 * 1024;
 
-interface Refill {
+export interface Refill {
   queues: readonly string[];
   worker: string;
-  receive: (jobs: Claimed[] | undefined) => void;
-}
-
-interface Item extends Completion {
-  bytes: number;
-  /** An earlier request with this result got no answer. */
-  unsure: boolean;
-  signal: AbortSignal;
-  resolve: () => void;
-  reject: (error: unknown) => void;
+  receive: (jobs: Claimed[] | undefined, error?: unknown) => void;
 }
 
 /**
  * Sends results in batches without ever waiting to fill one: whatever finishes while a request is
- * out goes with the next.
+ * out goes with the next. Stores pending state directly on `Run` to avoid per-job wrapper or
+ * closure allocations.
  */
 export class Completer {
   readonly #api: LeaseApi;
   readonly #refill: (count: number) => Refill | undefined;
+  readonly #onFastDone: (run: Run, error?: unknown) => void;
+  readonly #onSettled: () => void;
   #supported = true;
   readonly #timeoutMs: number;
-  #queue: Item[] = [];
+  #queue: Run[] = [];
   #sending = false;
   #failures = 0;
 
-  constructor(api: LeaseApi, timeoutMs: number, refill: (count: number) => Refill | undefined) {
+  constructor(
+    api: LeaseApi,
+    timeoutMs: number,
+    refill: (count: number) => Refill | undefined,
+    onFastDone: (run: Run, error?: unknown) => void,
+    onSettled: () => void,
+  ) {
     this.#refill = refill;
+    this.#onFastDone = onFastDone;
+    this.#onSettled = onSettled;
     this.#api = api;
     this.#timeoutMs = timeoutMs;
   }
 
   /**
-   * Resolves once the server has saved the result. Rejects with the signal's reason if a try gets no
-   * answer and the lease has ended. The server gets every result at least once, because it may keep
-   * a job for longer than we count on.
+   * Queues `run` for batched completion. When `onDone` is omitted, calls the worker's shared
+   * `#onFastDone` callback — zero Promise, Item, or closure allocation on the hot path.
    */
-  complete(completion: Completion, signal: AbortSignal): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const bytes = byteLength(completion.result ?? "") + 200;
-      this.#queue.push({ ...completion, bytes, unsure: false, signal, resolve, reject });
-      if (!this.#sending) {
-        this.#sending = true;
-        // Handlers that finish in the same turn share the first request.
-        soon(() => void this.#send());
-      }
-    });
+  complete(run: Run, result: string | undefined, onDone?: (error?: unknown) => void): void {
+    const bytes = result === undefined ? 200 : byteLength(result) + 200;
+    Run.prepareComplete(run, result, bytes, onDone);
+    this.#queue.push(run);
+    if (!this.#sending) {
+      this.#sending = true;
+      // Handlers that finish in the same turn share the first request.
+      queueMicrotask(() => void this.#send());
+    }
+  }
+
+  #notify(run: Run, error?: unknown): void {
+    const custom = Run.takeOnComplete(run);
+    if (custom) custom(error);
+    else this.#onFastDone(run, error);
   }
 
   async #send(): Promise<void> {
@@ -68,13 +75,21 @@ export class Completer {
     this.#sending = false;
   }
 
-  async #sendOnce(batch: Item[]) {
-    const next = this.#supported && !batch.some((item) => item.unsure) && this.#refill(batch.length);
+  async #sendOnce(
+    batch: Run[],
+  ): Promise<{ results: ({ code: import("./errors.ts").ApiErrorCode; message: string } | null)[]; next: Refill | undefined; refill: Claimed[] | undefined; refillError?: unknown }> {
+    let anyUnsure = false;
+    for (let i = 0; i < batch.length; i++) {
+      if (Run.unsure(batch[i]!)) {
+        anyUnsure = true;
+        break;
+      }
+    }
+    const next = this.#supported && !anyUnsure ? this.#refill(batch.length) : undefined;
     if (next) {
       try {
-        const { results, refill } = await this.#api.complete(batch, this.#timeoutMs, { queues: next.queues, worker: next.worker });
-        next.receive(refill);
-        return results;
+        const { results, refill, refillError } = await this.#api.complete(batch, this.#timeoutMs, { queues: next.queues, worker: next.worker });
+        return { results, next, refill, refillError };
       } catch (error) {
         next.receive(undefined);
         // Older servers refuse unknown fields. The token may also have lost a queue,
@@ -83,27 +98,24 @@ export class Completer {
         if (hasCode(error, "invalid")) this.#supported = false;
       }
     }
-    return (await this.#api.complete(batch, this.#timeoutMs)).results;
+    return { results: (await this.#api.complete(batch, this.#timeoutMs)).results, next: undefined, refill: undefined };
   }
 
-  async #deliver(batch: Item[]): Promise<void> {
+  async #deliver(batch: Run[]): Promise<void> {
+    let sent: { results: ({ code: import("./errors.ts").ApiErrorCode; message: string } | null)[]; next: Refill | undefined; refill: Claimed[] | undefined; refillError?: unknown };
     try {
-      const results = await this.#sendOnce(batch);
-      this.#failures = 0;
-      batch.forEach((item, i) => {
-        const refusal = results[i];
-        // After a lost answer, a refusal within the lease means that the first request got through.
-        if (refusal === null || (refusal?.code === "lease_lost" && item.unsure && !item.signal.aborted)) item.resolve();
-        else if (refusal === undefined) item.reject(new SystoleError("unexpected_response", "The server skipped a result"));
-        else item.reject(new SystoleError(refusal.code, `The result was refused: ${refusal.message}`));
-      });
+      sent = await this.#sendOnce(batch);
     } catch (error) {
       if (worthRepeating(error)) {
-        for (const item of batch) {
-          item.unsure ||= error.outcomeUnknown;
-          if (item.signal.aborted) item.reject(item.signal.reason);
+        const retry: Run[] = [];
+        for (let i = 0; i < batch.length; i++) {
+          const run = batch[i]!;
+          if (error.outcomeUnknown) Run.markUnsure(run);
+          if (Run.leaseAborted(run)) this.#notify(run, Run.leaseReason(run));
+          else retry.push(run);
         }
-        this.#queue.unshift(...batch.filter((item) => !item.signal.aborted)); // Fencing makes the repeat safe.
+        if (retry.length < batch.length) this.#onSettled();
+        if (retry.length > 0) this.#queue.unshift(...retry); // Fencing makes the repeat safe.
         await delay(backoff(this.#failures++, 100, 2_000));
       } else if (batch.length > 1 && isBadRequest(error)) {
         // One bad result makes the server refuse them all, so find it by halves.
@@ -111,19 +123,44 @@ export class Completer {
         await this.#deliver(batch.slice(0, half));
         await this.#deliver(batch.slice(half));
       } else {
-        for (const item of batch) item.reject(error);
+        for (let i = 0; i < batch.length; i++) this.#notify(batch[i]!, error);
+        this.#onSettled();
+      }
+      return;
+    }
+    this.#failures = 0;
+    const { results, next, refill, refillError } = sent;
+    for (let i = 0; i < batch.length; i++) {
+      const run = batch[i]!;
+      const refusal = results[i];
+      // After a lost answer, a refusal within the lease means that the first request got through.
+      if (refusal === null || (refusal?.code === "lease_lost" && Run.unsure(run) && !Run.leaseAborted(run))) {
+        this.#notify(run);
+      } else if (refusal === undefined) {
+        this.#notify(run, new SystoleError("unexpected_response", "The server skipped a result"));
+      } else {
+        this.#notify(run, new SystoleError(refusal.code, `The result was refused: ${refusal.message}`));
       }
     }
+    // Deliver replacements right after the completed slots are freed and before waking the claim loop or drain waiters.
+    if (next) next.receive(refill, refillError);
+    this.#onSettled();
   }
 
-  #take(): Item[] {
+  #take(): Run[] {
+    const queue = this.#queue;
+    const len = queue.length;
+    if (len === 0) return queue;
     let bytes = 0;
     let count = 0;
-    for (const item of this.#queue) {
-      bytes += item.bytes;
+    for (; count < len; count++) {
+      bytes += Run.resultBytes(queue[count]!);
       if (count === MAX_ITEMS || (count > 0 && bytes > MAX_BYTES)) break;
-      count++;
     }
-    return this.#queue.splice(0, count);
+    if (count === len) {
+      this.#queue = [];
+      return queue;
+    }
+    return queue.splice(0, count);
   }
 }

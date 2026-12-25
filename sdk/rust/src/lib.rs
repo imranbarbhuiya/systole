@@ -3,6 +3,7 @@
 
 mod client;
 mod completer;
+mod enqueuer;
 mod error;
 mod events;
 mod job;

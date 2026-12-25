@@ -5,10 +5,17 @@ from collections.abc import AsyncIterator
 from urllib.parse import urlsplit
 
 import aiohttp
+from yarl import URL
 
 from ._wire import check_controls, decode, fields, refusal, segment, unexpected
 from .errors import SystoleError
 from .models import JSON
+
+_MAX_CONNS = 100
+_KEEPALIVE_S = 30.0
+_MAX_URL_CACHE = 32
+_JSON_HEADERS = {"Content-Type": "application/json"}
+_SSE_HEADERS = {"Accept": "text/event-stream"}
 
 
 def backoff(failures: int, base: float = 0.2, cap: float = 5.0) -> float:
@@ -56,26 +63,63 @@ class Transport:
             check_controls(self.token, "Bearer token")
         self.timeout = timeout
         self.retries = retries
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._session: aiohttp.ClientSession | None = None
+        self._priority_session: aiohttp.ClientSession | None = None
+        self._default_timeout = aiohttp.ClientTimeout(total=timeout, ceil_threshold=float("inf"))
+        self._events_timeout = aiohttp.ClientTimeout(total=None, connect=timeout, sock_read=45)
+        self._urls: dict[str, URL] = {}
         self._closed = False
+
+    def _check_loop(self) -> None:
+        if self._closed:
+            raise RuntimeError("Client closed")
+        loop = asyncio.get_running_loop()
+        if self._loop is None:
+            self._loop = loop
+        elif self._loop is not loop:
+            raise RuntimeError("AsyncClient cannot be used from another event loop")
+
+    def _new_session(self) -> aiohttp.ClientSession:
+        headers = {"Accept": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        connector = aiohttp.TCPConnector(limit=_MAX_CONNS, keepalive_timeout=_KEEPALIVE_S)
+        return aiohttp.ClientSession(
+            connector=connector,
+            headers=headers,
+            cookie_jar=aiohttp.DummyCookieJar(),
+            middlewares=(_once,),
+        )
 
     @property
     def session(self) -> aiohttp.ClientSession:
-        if self._closed:
-            raise RuntimeError("Client closed")
+        self._check_loop()
         if self._session is None:
-            headers = {"Accept": "application/json"}
-            if self.token:
-                headers["Authorization"] = f"Bearer {self.token}"
-            self._session = aiohttp.ClientSession(
-                headers=headers,
-                cookie_jar=aiohttp.DummyCookieJar(),
-                middlewares=(_once,),
-            )
+            self._session = self._new_session()
         return self._session
+
+    @property
+    def _heartbeat_session(self) -> aiohttp.ClientSession:
+        self._check_loop()
+        if self._priority_session is None:
+            self._priority_session = self._new_session()
+        return self._priority_session
+
+    def _target(self, path: str) -> URL | str:
+        cached = self._urls.get(path)
+        if cached is not None:
+            return cached
+        if len(self._urls) < _MAX_URL_CACHE and "?" not in path and len(path) <= 40:
+            parsed = URL(self.url + path)
+            self._urls[path] = parsed
+            return parsed
+        return self.url + path
 
     async def close(self) -> None:
         self._closed = True
+        if self._priority_session is not None:
+            await self._priority_session.close()
         if self._session is not None:
             await self._session.close()
 
@@ -88,23 +132,30 @@ class Transport:
         repeatable: bool = False,
         retries: int | None = None,
         timeout: float | None = None,
+        priority: bool = False,
     ) -> dict[str, JSON]:
         attempts = self.retries if retries is None else retries
-        headers = {"Content-Type": "application/json"} if body is not None else None
-        deadline = aiohttp.ClientTimeout(total=timeout or self.timeout, ceil_threshold=float("inf"))
+        deadline = (
+            self._default_timeout
+            if (timeout is None or timeout == self.timeout)
+            else aiohttp.ClientTimeout(total=timeout, ceil_threshold=float("inf"))
+        )
+        headers = _JSON_HEADERS if body is not None else None
+        target = self._target(path)
         answer_lost = False
+        sess = self._heartbeat_session if priority else self.session
         for n in range(attempts + 1):
             try:
-                async with self.session.request(
+                async with sess.request(
                     method,
-                    self.url + path,
+                    target,
                     data=body,
                     headers=headers,
                     timeout=deadline,
                     allow_redirects=False,
                 ) as response:
                     return _answer(response.status, await response.read())
-            except (aiohttp.ClientError, TimeoutError) as exc:
+            except (aiohttp.ClientError, TimeoutError, OSError) as exc:
                 if not repeatable or n == attempts:
                     raise SystoleError("network", f"{method} {path}: {str(exc) or 'no answer'}") from exc
                 answer_lost = method != "GET"
@@ -123,12 +174,11 @@ class Transport:
         # A long filter may exceed the server's URL limit. Extra hints are harmless.
         if len(query) <= 8000:
             path += "?queues=" + query
-        timeout = aiohttp.ClientTimeout(total=None, connect=self.timeout, sock_read=45)
         try:
             async with self.session.get(
                 self.url + path,
-                headers={"Accept": "text/event-stream"},
-                timeout=timeout,
+                headers=_SSE_HEADERS,
+                timeout=self._events_timeout,
                 allow_redirects=False,
             ) as response:
                 if response.status != 200:
@@ -139,7 +189,7 @@ class Transport:
                 yield "open", {}
                 async for item in parse_events(response.content.iter_any()):
                     yield item
-        except (aiohttp.ClientError, TimeoutError) as exc:
+        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
             raise SystoleError("network", f"GET {path}: {str(exc) or 'no answer'}") from exc
 
 

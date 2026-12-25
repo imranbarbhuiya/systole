@@ -7,6 +7,7 @@ use reqwest::Method;
 use serde::Serialize;
 use serde::de::Error as _;
 
+use crate::enqueuer::Enqueuer;
 use crate::error::{Code, Error, MAX_NAME, check_name, check_text, percent_encode, segment};
 use crate::job::{NewJob, When};
 use crate::model::{Enqueued, EnqueuedThen, Job, JobDetail, JobState, Jobs, Queue, Queues, Schedule, Schedules, State};
@@ -17,6 +18,9 @@ use crate::transport::{Call, Transport};
 const MAX_BATCH: usize = 1_000;
 
 /// A connection to a Systole server. Clones share it, so clone it freely.
+///
+/// A `Client` belongs to one Tokio runtime (both its HTTP connections and its enqueue batcher are
+/// bound to that runtime); create a separate `Client` for each runtime.
 ///
 /// Calls that are safe to repeat are repeated after a network failure: reads, signals, settings, and
 /// an enqueue whose jobs all have a [`unique_key`](NewJob::unique_key). The others are repeated only
@@ -38,6 +42,8 @@ const MAX_BATCH: usize = 1_000;
 pub struct Client {
     pub(crate) transport: Arc<Transport>,
     pub(crate) tracer: Tracer,
+    enqueuer: Enqueuer,
+    unique_enqueuer: Enqueuer,
 }
 
 impl fmt::Debug for Client {
@@ -159,7 +165,9 @@ impl ClientBuilder {
         let tracer = self.tracing.map(|context| Tracer::new(context, transport.base())).unwrap_or_default();
         #[cfg(not(feature = "tracing"))]
         let tracer = Tracer;
-        Ok(Client { transport, tracer })
+        let enqueuer = Enqueuer::new(Arc::clone(&transport), false);
+        let unique_enqueuer = Enqueuer::new(Arc::clone(&transport), true);
+        Ok(Client { transport, tracer, enqueuer, unique_enqueuer })
     }
 }
 
@@ -217,7 +225,8 @@ impl Client {
     pub async fn enqueue(&self, mut job: NewJob) -> Result<Enqueued, Error> {
         job.check()?;
         let adding = self.tracer.add(&mut job);
-        let outcome = self.transport.call(Call::post("/v1/jobs").body(&job)?.repeatable(job.repeatable())).await;
+        let batcher = if job.repeatable() { &self.unique_enqueuer } else { &self.enqueuer };
+        let outcome = batcher.add(&job).await;
         adding.ended(&outcome, |added: &Enqueued| std::iter::once(added.id.as_str()));
         outcome
     }

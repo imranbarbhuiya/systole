@@ -37,24 +37,50 @@ export function decode(text: string): Json {
   return value;
 }
 
-const encoder = new TextEncoder();
+const hasBuffer = typeof Buffer === "function" && typeof Buffer.byteLength === "function";
+let encoder: TextEncoder | undefined;
 
 export function byteLength(text: string): number {
-  return encoder.encode(text).length;
+  if (hasBuffer) return Buffer.byteLength(text, "utf8");
+  return (encoder ??= new TextEncoder()).encode(text).length;
 }
 
-/** Checks a name or a key against the server's rules. */
+function badText(kind: string, value: string, maxBytes: number): TypeError {
+  return new TypeError(`${kind} must be 1 to ${maxBytes} bytes without control characters: ${JSON.stringify(value.slice(0, 80))}`);
+}
+
+/** Checks a name or a key against the server's rules in one allocation-free pass. */
 export function checkText(kind: string, value: string, maxBytes = 200): string {
-  const bytes = byteLength(value);
-  if (bytes < 1 || bytes > maxBytes || /[\u0000-\u001f\u007f-\u009f]/.test(value)) {
-    throw new TypeError(`${kind} must be 1 to ${maxBytes} bytes without control characters: ${JSON.stringify(value.slice(0, 80))}`);
+  const len = value.length;
+  if (len === 0) throw badText(kind, value, maxBytes);
+  let bytes = 0;
+  for (let i = 0; i < len; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 0x80) {
+      if (c < 0x20 || c === 0x7f) throw badText(kind, value, maxBytes);
+      bytes += 1;
+    } else if (c < 0x800) {
+      if (c <= 0x9f) throw badText(kind, value, maxBytes);
+      bytes += 2;
+    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+    if (bytes > maxBytes) throw badText(kind, value, maxBytes);
   }
   return value;
 }
 
 /** Also refuses `.` and `..`, because a URL can't carry them as a path segment. Not for a unique key, which never is one. */
 export function checkName(kind: string, value: string, maxBytes = 200): string {
-  if (value === "." || value === "..") throw new TypeError(`${kind} must not be "${value}"`);
+  if (value.charCodeAt(0) === 46 && (value === "." || value === "..")) throw new TypeError(`${kind} must not be "${value}"`);
   return checkText(kind, value, maxBytes);
 }
 

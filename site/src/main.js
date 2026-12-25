@@ -175,7 +175,14 @@ function killServer() {
   tape.cut(marks.kill - 350);
   if (still.matches) { tape.step(5200); draw(true); }
 }
-for (const b of document.querySelectorAll(".kill")) b.addEventListener("click", killServer);
+// The button bleeds until the server is back.
+let bleed = null;
+for (const b of document.querySelectorAll(".kill")) b.addEventListener("click", async () => {
+  killServer();
+  if (still.matches) return;
+  bleed ??= import("./wound.js").then(({ wound }) => wound({ button: b, strip: strip.parentElement, isDown: down, isNight })).catch(() => null);
+  (await bleed)?.hit();
+});
 
 // ---- Day and night, sound, copy
 const isNight = () => (root.dataset.theme ? root.dataset.theme === "night" : matchMedia("(prefers-color-scheme: dark)").matches);
@@ -270,17 +277,63 @@ const lines = [
   "I remember every job. it's only one file.",
   "zzz",
 ];
-let line = 0, dozing = 0;
+let line = 0, dozing = 0, pokes = 0, angry = false;
 nap.disabled = false;
+// Poke it too often and the other Dia looks out for a moment.
+async function snap() {
+  angry = true;
+  clearTimeout(dozing);
+  const { dread } = await import("../lib/dia.js");
+  nap.insertAdjacentHTML("beforeend", dread(""));
+  const beast = nap.lastElementChild;
+  beast.setAttribute("aria-hidden", "true"); beast.removeAttribute("role");
+  beast.getBoundingClientRect();
+  beast.dataset.mood = "no";
+  nap.classList.add("snap");
+  says.textContent = "WHAT.";
+  sound?.heart();
+  setTimeout(() => {
+    beast.remove(); nap.classList.remove("snap");
+    napper.dataset.mood = "sleep"; says.textContent = "zzz";
+    dozing = setTimeout(() => { says.textContent = ""; }, 4000);
+    pokes = 0; angry = false;
+  }, 1900);
+}
 nap.addEventListener("click", () => {
+  if (angry) return;
+  if (++pokes === 5 && !root.hasAttribute("data-rest")) { snap().catch(() => { angry = false; }); return; }
   says.textContent = lines[line];
   napper.dataset.mood = line === lines.length - 1 ? "sleep" : line % 3 === 2 ? "happy" : "awake";
   line = (line + 1) % lines.length;
   found("waiting");
   clearTimeout(dozing);
-  dozing = setTimeout(() => { says.textContent = ""; napper.dataset.mood = root.hasAttribute("data-rest") ? "happy" : "sleep"; }, 9000);
+  dozing = setTimeout(() => { pokes = 0; says.textContent = ""; napper.dataset.mood = root.hasAttribute("data-rest") ? "happy" : "sleep"; }, 9000);
 });
 if (store.get("systole-rest") && have.size === 9) rest(true);
+
+// Its eyes follow the pointer, and the button that has the focus.
+function lookAt(face, x, y, reach = 6) {
+  const r = face.getBoundingClientRect(), dx = x - r.left - r.width / 2, dy = y - r.top - r.height / 2, far = Math.hypot(dx, dy) || 1, by = (Math.min(1, far / 160) * reach) / far;
+  face.style.setProperty("--lx", `${(dx * by).toFixed(1)}px`);
+  face.style.setProperty("--ly", `${(dy * by).toFixed(1)}px`);
+}
+
+// The dead one, on the page that isn't there. It looks while you move, and plays dead when you stop.
+const poke = $("poke");
+if (poke) {
+  const body = poke.querySelector(".corpse"), tells = $("poke-says");
+  const last = ["thump.", "that was gas. hearts do that.", "attempt 6 of 5. still no.", "put it in the list of failures and walk away.", "I'm on my break. it's a long one."];
+  let n = 0, lie = 0;
+  const peek = () => { body.classList.add("up"); clearTimeout(lie); lie = setTimeout(() => body.classList.remove("up"), 1500); };
+  poke.disabled = false;
+  addEventListener("pointermove", (e) => { lookAt(body, e.clientX, e.clientY, 5.5); peek(); });
+  poke.addEventListener("focus", peek);
+  poke.addEventListener("click", () => {
+    body.classList.remove("beat"); body.getBoundingClientRect(); body.classList.add("beat");
+    tells.textContent = last[n++ % last.length];
+    sound?.heart();
+  });
+}
 
 const card = $("held");
 if (card) {
@@ -292,12 +345,7 @@ if (card) {
     face.dataset.mood = name;
     face.setAttribute("aria-label", names[name]);
   };
-  // Its eyes follow the pointer, and the button that has the focus.
-  const look = (x, y) => {
-    const r = face.getBoundingClientRect(), dx = x - r.left - r.width / 2, dy = y - r.top - r.height / 2, far = Math.hypot(dx, dy) || 1, by = Math.min(1, far / 160);
-    face.style.setProperty("--lx", `${((dx / far) * by * 6).toFixed(1)}px`);
-    face.style.setProperty("--ly", `${((dy / far) * by * 6).toFixed(1)}px`);
-  };
+  const look = (x, y) => lookAt(face, x, y);
   card.closest("section").addEventListener("pointermove", (e) => look(e.clientX, e.clientY));
   buttons.addEventListener("focusin", (e) => { const r = e.target.getBoundingClientRect(); look(r.left + r.width / 2, r.top + r.height / 2); });
   buttons.addEventListener("click", (e) => {

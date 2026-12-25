@@ -54,6 +54,10 @@ nav{display:flex;flex-wrap:wrap;gap:0 22px;font-size:15px}nav a{text-decoration:
 .bar dl{display:flex;flex-wrap:wrap;gap:4px 24px}.bar dl div{display:flex;gap:.5em}.bar dt{color:var(--mute)}.bar dd{min-width:2ch;font-variant-numeric:tabular-nums}
 @media(max-width:520px){.bar dl{gap:4px 13px}.bar dt,.bar dd{font-size:14px}}
 .kill{border:0;background:var(--red);color:var(--on);padding:9px 16px;font-size:15px}.kill:hover{background:var(--ink);color:var(--pa)}
+/* Killed, the button cracks and wound.js lets it bleed. It heals when the server is back. */
+.kill{position:relative}.crack{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.crack path{fill:none;stroke:#1a0206;stroke-width:2;vector-effect:non-scaling-stroke;stroke-linejoin:bevel;stroke-dasharray:1;stroke-dashoffset:1;transition:stroke-dashoffset .5s ease-in}.hurt .crack path{stroke-dashoffset:0;transition:stroke-dashoffset .12s ease-out}
+.kill.hurt,.kill.hurt:hover{background:#8f0d20;color:#fffdfb;animation:hurt .42s}@keyframes hurt{0%{transform:scale(.93,.86)}18%{transform:translate(-5px,2px) rotate(-1.6deg)}38%{transform:translate(4px,-1px) rotate(1.3deg)}58%{transform:translate(-3px,1px) rotate(-.7deg)}78%{transform:translate(2px,0)}}
+.spill{position:absolute;z-index:5;pointer-events:none}
 .src{color:var(--mute);font-size:13.5px}
 
 /* Sections */
@@ -89,7 +93,7 @@ pre{margin:0;background:var(--box);color:#f7ebe7;padding:18px 20px;overflow-x:au
 .dia{display:block;width:170px;height:176px;overflow:visible}.dia .bd *{fill:#e5485f;stroke:var(--ink);stroke-width:4;stroke-linejoin:round;stroke-linecap:round}
 .dia .sh{fill:none;stroke:#ffb3bf;stroke-width:5;stroke-linecap:round}.dia .ck *{fill:#ff8fa3}.dia .fc{display:none}
 .dia .fc path{fill:none;stroke:#2a0d13;stroke-width:4;stroke-linecap:round;stroke-linejoin:round}.dia .fc circle{fill:#2a0d13}.dia .fc .gl{fill:#fff}.dia .happy path:last-child,.dia .happy path{fill:none}
-.dia[data-mood=sleep] .sleep,.dia[data-mood=awake] .awake,.dia[data-mood=worry] .worry,.dia[data-mood=happy] .happy{display:block}
+.dia[data-mood=sleep] .sleep,.dia[data-mood=awake] .awake,.dia[data-mood=happy] .happy{display:block}
 .dia .zz{display:none;font:22px var(--head);fill:var(--mute)}.dia[data-mood=sleep] .zz{display:block}
 .held{display:grid;grid-template-columns:minmax(0,1fr);gap:28px 48px;align-items:center;margin-top:34px}@media(min-width:820px){.held{grid-template-columns:auto minmax(0,1fr)}}
 .held .dia{width:210px;height:217px}
@@ -171,5 +175,18 @@ html[data-bleed] .w{padding-right:max(clamp(16px,3.4vw,44px),36px)}
 html::-webkit-scrollbar-track{background:url(/pool.svg) bottom/16px 12px no-repeat var(--pa)}html::-webkit-scrollbar-track-piece:start{background:linear-gradient(90deg,#0000 5px,#8f0d20 5px 11px,#0000 11px)}
 html::-webkit-scrollbar-thumb{min-height:90px;border:solid #0000;border-width:20px 0 48px;border-image:url(/blood.svg) 20 0 48 fill}
 @supports not selector(::-webkit-scrollbar){html{scrollbar-color:#c9142f var(--pa)}}}
+/* The dead Dia. Grey, until somebody pokes it. */
+.morgue{display:grid;justify-items:center;gap:10px}.morgue .says{display:block;min-height:1.7em;text-align:center}.poke{border:0;background:none;padding:0}
+.corpse{width:min(80vw,330px);height:auto;--flesh:light-dark(#a39a98,#6d6462)}.corpse .bd *{fill:var(--flesh)}.corpse .cut *{fill:#2a0309;stroke:var(--ink);stroke-width:4}.corpse :is(.vn,.scar,.ln2){fill:none;stroke:#3b3130;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}.corpse .ln2{stroke:#1d1514;stroke-width:4}
+.corpse .puddle{fill:#7d0a1c}.corpse .pit{fill:#1a0206}.corpse .wh,.corpse .th{fill:#fff1d6}.corpse .pu{fill:#1a0206}.corpse .tongue{fill:#8d5560;stroke:#1d1514;stroke-width:3}
+.corpse .peek,.corpse .gasp{opacity:0}.corpse.up .peek{opacity:1}.corpse.up .shut{opacity:0}.corpse .tag path{fill:none;stroke:var(--ink);stroke-width:2}.corpse .tag rect{fill:#f3e3c3;stroke:#1d1514;stroke-width:2}.corpse .tag text{font:15px var(--head);text-anchor:middle;fill:#1d1514;letter-spacing:.06em}
+.corpse .pu{transform:rotate(86deg) translate(var(--lx,0),var(--ly,0)) rotate(-86deg);transform-origin:58px 94px}
+/* The other Dia, looking out of the sleeping one. */
+.nap{position:relative}.nap .dread{position:absolute;left:0;bottom:0;z-index:9}.nap.snap .dia:not(.dread){visibility:hidden}.nap.snap+div .says{width:max-content;transform-origin:0 100%;transform:translate(138px,-10px) scale(2)}
+@media(prefers-reduced-motion:no-preference){.nap.snap .dread{transform-origin:20% 100%;animation:lunge 1.9s both}@keyframes lunge{0%{transform:scale(1)}9%{transform:scale(1.12,.72)}20%,66%{transform:scale(2.7)}80%{transform:scale(1.5,1.7)}90%{transform:scale(.9,1.12)}to{transform:scale(1)}}
+.corpse .tag{transform-origin:196px 104px;animation:sway 3.4s ease-in-out infinite}@keyframes sway{0%,to{transform:rotate(3deg)}50%{transform:rotate(-4deg)}}
+.corpse.beat .bd *{animation:flush 1.25s}@keyframes flush{12%,42%{fill:#c9142f}}.corpse.beat .jolt{transform-origin:116px 152px;animation:jolt 1.25s}@keyframes jolt{6%{transform:scale(1.05,.86)}20%{transform:translateY(-34px) scale(.97,1.08) rotate(-7deg)}34%{transform:scale(1.09,.84)}44%{transform:translateY(-9px) rotate(3deg)}54%{transform:scale(1.04,.93)}66%{transform:none}}
+.corpse.beat .gasp{animation:gasp 1.25s}@keyframes gasp{0%,7%{opacity:0}8%,40%{opacity:1}41%{opacity:0}}.corpse.beat .peek{animation:wide 1.25s}@keyframes wide{0%,5%{opacity:0}6%,52%{opacity:1}53%{opacity:0}}.corpse.beat .tag{animation:fling 1.25s}@keyframes fling{20%{transform:rotate(-64deg)}42%{transform:rotate(38deg)}60%{transform:rotate(-18deg)}80%{transform:rotate(8deg)}}}
+@media print{.spill{display:none}}
 @media(forced-colors:active){.bars i,.st,.kill{forced-color-adjust:none}}
 @media print{.blood,.blood-grip{display:none}.strip,.night,.sw,#toast{display:none}}

@@ -312,6 +312,180 @@ export function readEnqueued(job: Fields): Enqueued {
   return { id: job.string("id"), duplicate: job.boolean("duplicate"), replaced: job.json("replaced") !== null && job.boolean("replaced") };
 }
 
+const EMPTY_STEPS: { key: string; result: Json }[] = [];
+const EMPTY_SIGNALS: { name: string; payload: Json }[] = [];
+
+function asRecord(value: unknown, what: string): Record<string, Json> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw bad(what);
+  return value as Record<string, Json>;
+}
+
+/** Allocation-free readers for the hot paths (enqueue, batch enqueue, claim, batch complete). */
+export function readEnqueuedRaw(value: unknown, what = "object"): Enqueued {
+  const rec = asRecord(value, what);
+  const id = rec["id"];
+  if (typeof id !== "string") throw bad("id");
+  const duplicate = rec["duplicate"];
+  if (typeof duplicate !== "boolean") throw bad("duplicate");
+  const replaced = rec["replaced"];
+  if (replaced !== undefined && replaced !== null && typeof replaced !== "boolean") throw bad("replaced");
+  return { id, duplicate, replaced: replaced === true };
+}
+
+export function readEnqueuedList(answer: Json): Enqueued[] {
+  const rec = asRecord(answer, "object");
+  const list = rec["jobs"];
+  if (!Array.isArray(list)) throw bad("jobs");
+  const out = new Array<Enqueued>(list.length);
+  for (let i = 0; i < list.length; i++) out[i] = readEnqueuedRaw(list[i], "jobs");
+  return out;
+}
+
+export function readClaimedRaw(value: unknown, what = "jobs"): Claimed {
+  const rec = asRecord(value, what);
+  const id = rec["id"];
+  const lease = rec["lease"];
+  const queue = rec["queue"];
+  const name = rec["name"];
+  const attempt = rec["attempt"];
+  const maxAttempts = rec["max_attempts"];
+  const leaseUntil = rec["lease_until"];
+  if (typeof id !== "string") throw bad("id");
+  if (typeof lease !== "string") throw bad("lease");
+  if (typeof queue !== "string") throw bad("queue");
+  if (typeof name !== "string") throw bad("name");
+  if (typeof attempt !== "number") throw bad("attempt");
+  if (typeof maxAttempts !== "number") throw bad("max_attempts");
+  if (typeof leaseUntil !== "number") throw bad("lease_until");
+
+  const groupVal = rec["group"];
+  let group: string | null;
+  if (groupVal === undefined || groupVal === null) group = null;
+  else if (typeof groupVal === "string") group = groupVal;
+  else throw bad("group");
+
+  const traceVal = rec["traceparent"];
+  let traceparent: string | null;
+  if (traceVal === undefined || traceVal === null) traceparent = null;
+  else if (typeof traceVal === "string") traceparent = traceVal;
+  else throw bad("traceparent");
+
+  const onLostVal = rec["on_lost"];
+  let onLost: OnLost | "unknown" | null;
+  if (onLostVal === undefined || onLostVal === null) onLost = null;
+  else if (onLostVal === "retry" || onLostVal === "hold") onLost = onLostVal;
+  else if (typeof onLostVal === "string") onLost = "unknown";
+  else throw bad("on_lost");
+
+  const stepsVal = rec["steps"];
+  if (!Array.isArray(stepsVal)) throw bad("steps");
+  let steps: { key: string; result: Json }[];
+  if (stepsVal.length === 0) {
+    steps = EMPTY_STEPS;
+  } else {
+    steps = new Array(stepsVal.length);
+    for (let i = 0; i < stepsVal.length; i++) {
+      const s = asRecord(stepsVal[i], "steps");
+      const key = s["key"];
+      if (typeof key !== "string") throw bad("key");
+      steps[i] = { key, result: s["result"] ?? null };
+    }
+  }
+
+  const signalsVal = rec["signals"];
+  if (!Array.isArray(signalsVal)) throw bad("signals");
+  let signals: { name: string; payload: Json }[];
+  if (signalsVal.length === 0) {
+    signals = EMPTY_SIGNALS;
+  } else {
+    signals = new Array(signalsVal.length);
+    for (let i = 0; i < signalsVal.length; i++) {
+      const s = asRecord(signalsVal[i], "signals");
+      const sname = s["name"];
+      if (typeof sname !== "string") throw bad("name");
+      signals[i] = { name: sname, payload: s["payload"] ?? null };
+    }
+  }
+
+  const afterVal = rec["after"];
+  let after: AwaitedJob[] | null;
+  if (afterVal === undefined || afterVal === null) {
+    after = null;
+  } else {
+    if (!Array.isArray(afterVal)) throw bad("after");
+    after = new Array(afterVal.length);
+    for (let i = 0; i < afterVal.length; i++) {
+      const o = asRecord(afterVal[i], "after");
+      const oid = o["id"];
+      const waiting = o["waiting"];
+      if (typeof oid !== "string") throw bad("id");
+      if (typeof waiting !== "boolean") throw bad("waiting");
+      const st = o["state"];
+      let state: JobState | null;
+      if (st === undefined || st === null) state = null;
+      else if (typeof st === "string") state = isState(st) ? st : "unknown";
+      else throw bad("state");
+      after[i] = { id: oid, state, waiting };
+    }
+  }
+
+  return {
+    id,
+    lease,
+    queue,
+    group,
+    name,
+    payload: rec["payload"] ?? null,
+    attempt,
+    maxAttempts,
+    leaseUntil,
+    steps,
+    signals,
+    after,
+    onLost,
+    traceparent,
+  };
+}
+
+export function readClaimedList(answer: Json): Claimed[] {
+  const rec = asRecord(answer, "object");
+  const list = rec["jobs"];
+  if (!Array.isArray(list)) throw bad("jobs");
+  const out = new Array<Claimed>(list.length);
+  for (let i = 0; i < list.length; i++) out[i] = readClaimedRaw(list[i], "jobs");
+  return out;
+}
+
+export function readCompleteResponse(answer: Json, withClaim: boolean): { results: ({ code: ApiErrorCode; message: string } | null)[]; refill: Claimed[] | undefined } {
+  const rec = asRecord(answer, "object");
+  const resList = rec["results"];
+  if (!Array.isArray(resList)) throw bad("results");
+  const results = new Array<{ code: ApiErrorCode; message: string } | null>(resList.length);
+  for (let i = 0; i < resList.length; i++) {
+    const item = asRecord(resList[i], "results");
+    const err = item["error"];
+    if (err === undefined || err === null) {
+      if (item["ok"] !== true) throw bad("ok");
+      results[i] = null;
+    } else {
+      const e = asRecord(err, "error");
+      const code = e["code"];
+      const message = e["message"];
+      if (typeof code !== "string" || !isApiErrorCode(code)) throw bad("code");
+      if (typeof message !== "string") throw bad("message");
+      results[i] = { code, message };
+    }
+  }
+  let refill: Claimed[] | undefined;
+  if (withClaim && rec["jobs"] !== undefined && rec["jobs"] !== null) {
+    const jobList = rec["jobs"];
+    if (!Array.isArray(jobList)) throw bad("jobs");
+    refill = new Array<Claimed>(jobList.length);
+    for (let i = 0; i < jobList.length; i++) refill[i] = readClaimedRaw(jobList[i], "jobs");
+  }
+  return { results, refill };
+}
+
 export function readClaimed(job: Fields): Claimed {
   return {
     id: job.string("id"),

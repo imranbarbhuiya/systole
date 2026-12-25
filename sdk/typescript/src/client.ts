@@ -8,6 +8,7 @@ import {
   Fields,
   readDetail,
   readEnqueued,
+  readEnqueuedList,
   readQueue,
   readSchedule,
   readSummary,
@@ -200,7 +201,23 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
    * could finish before the retry. With `onDuplicate: "replace"`, a second try can also undo what
    * somebody else put into the job in between.
    */
-  async enqueue(job: NewJob<Jobs>): Promise<Enqueued> {
+  enqueue(job: NewJob<Jobs>): Promise<Enqueued> {
+    if (!this.definitions && !this.#tracing) {
+      let json: string;
+      let hasKey: boolean;
+      try {
+        const opts = job as JobOptions & { name?: string | undefined; payload?: unknown };
+        hasKey = opts.uniqueKey !== undefined;
+        json = serializeJob(opts);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      return (hasKey ? this.#uniqueEnqueuer : this.#enqueuer).add(json);
+    }
+    return this.#enqueueSlow(job);
+  }
+
+  async #enqueueSlow(job: NewJob<Jobs>): Promise<Enqueued> {
     const body = await this.#jobBody(job);
     const enqueuer = body.unique_key === undefined ? this.#enqueuer : this.#uniqueEnqueuer;
     if (!this.#tracing) return enqueuer.add(encode(body));
@@ -211,9 +228,33 @@ export class Systole<Jobs extends JobDefinitions = UntypedJobs> {
    * Adds up to 1,000 jobs, all or none. The answers are in the same order. Tried again after a
    * network failure only when every job has a `uniqueKey`.
    */
-  async enqueueMany(jobs: readonly NewJob<Jobs>[]): Promise<Enqueued[]> {
-    if (jobs.length === 0) return [];
-    return (await this.#addMany(jobs)).jobs;
+  enqueueMany(jobs: readonly NewJob<Jobs>[]): Promise<Enqueued[]> {
+    const len = jobs.length;
+    if (len === 0) return Promise.resolve([]);
+    if (!this.definitions && !this.#tracing) {
+      if (len > MAX_BATCH) return Promise.reject(new TypeError(`At most ${MAX_BATCH} jobs at a time, not ${len}`));
+      let body: string;
+      let repeatable = true;
+      try {
+        const first = jobs[0] as JobOptions & { name?: string | undefined; payload?: unknown };
+        if (first.uniqueKey === undefined) repeatable = false;
+        body = `{"jobs":[${serializeJob(first)}`;
+        for (let i = 1; i < len; i++) {
+          const item = jobs[i] as JobOptions & { name?: string | undefined; payload?: unknown };
+          if (item.uniqueKey === undefined) repeatable = false;
+          body += `,${serializeJob(item)}`;
+        }
+        body += "]}";
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      return this.#transport.call({ method: "POST", path: "/v1/jobs/batch", body, repeatable }).then((answer) => {
+        const added = readEnqueuedList(answer);
+        if (added.length !== len) throw new SystoleError("unexpected_response", `The server answered for ${added.length} of ${len} jobs`);
+        return added;
+      });
+    }
+    return this.#addMany(jobs).then((r) => r.jobs);
   }
 
   /**
@@ -435,6 +476,32 @@ export async function traced<T>(
     span.failed(error);
     throw error;
   }
+}
+
+/** Serializes a job directly to JSON without intermediate object copies on the hot path. */
+function serializeJob(job: JobOptions & { name?: string | undefined; payload?: unknown }): string {
+  const queue = checkName("queue", job.queue);
+  let out = `{"queue":${JSON.stringify(queue)}`;
+  if (job.group !== undefined) out += `,"group":${JSON.stringify(job.group)}`;
+  if (job.name !== undefined) out += `,"name":${JSON.stringify(job.name)}`;
+  if (job.payload !== undefined) {
+    const payloadJson = JSON.stringify(job.payload);
+    if (payloadJson !== undefined) out += `,"payload":${payloadJson}`;
+  }
+  if (job.priority !== undefined) out += `,"priority":${JSON.stringify(job.priority)}`;
+  if (job.delayMs !== undefined) out += `,"delay_ms":${JSON.stringify(job.delayMs)}`;
+  if (job.runAt !== undefined) out += `,"run_at":${JSON.stringify(job.runAt instanceof Date ? job.runAt.getTime() : job.runAt)}`;
+  if (job.maxAttempts !== undefined) out += `,"max_attempts":${JSON.stringify(job.maxAttempts)}`;
+  if (job.backoff !== undefined) {
+    out += `,"backoff":${JSON.stringify({ kind: job.backoff.kind, base_ms: job.backoff.baseMs, max_ms: job.backoff.maxMs })}`;
+  }
+  if (job.uniqueKey !== undefined) out += `,"unique_key":${JSON.stringify(job.uniqueKey)}`;
+  if (job.uniqueForMs !== undefined) out += `,"unique_for_ms":${JSON.stringify(job.uniqueForMs)}`;
+  if (job.onDuplicate !== undefined) out += `,"on_duplicate":${JSON.stringify(job.onDuplicate)}`;
+  if (job.onLost !== undefined) out += `,"on_lost":${JSON.stringify(job.onLost)}`;
+  if (job.after !== undefined) out += `,"after":${JSON.stringify({ jobs: job.after.jobs, when: job.after.when })}`;
+  if (job.traceparent !== undefined && job.traceparent !== null) out += `,"traceparent":${JSON.stringify(job.traceparent)}`;
+  return out + "}";
 }
 
 /** Node and Bun both have `process.env`. Browsers and edge runtimes may not. */

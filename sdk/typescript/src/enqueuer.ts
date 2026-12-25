@@ -1,7 +1,7 @@
 import { hasCode, isBadRequest, SystoleError } from "./errors.ts";
 import type { Transport } from "./http.ts";
 import { byteLength } from "./json.ts";
-import { Fields, readEnqueued, type Enqueued } from "./wire.ts";
+import { readEnqueuedList, readEnqueuedRaw, type Enqueued } from "./wire.ts";
 
 const MAX_ITEMS = 1_000;
 /** Half of what the server takes. */
@@ -59,18 +59,21 @@ export class Enqueuer {
 
   async #send(items: Item[]): Promise<void> {
     try {
-      const [only] = items;
-      if (items.length === 1 && only) {
-        only.resolve(readEnqueued(new Fields(await this.#call("/v1/jobs", only.job))));
+      const len = items.length;
+      if (len === 1) {
+        const only = items[0]!;
+        only.resolve(readEnqueuedRaw(await this.#call("/v1/jobs", only.job)));
         return;
       }
-      const answer = await this.#call("/v1/jobs/batch", `{"jobs":[${items.map((item) => item.job).join(",")}]}`);
-      const jobs = new Fields(answer).list("jobs", readEnqueued);
-      items.forEach((item, i) => {
+      let body = `{"jobs":[${items[0]!.job}`;
+      for (let i = 1; i < len; i++) body += `,${items[i]!.job}`;
+      body += "]}";
+      const jobs = readEnqueuedList(await this.#call("/v1/jobs/batch", body));
+      for (let i = 0; i < len; i++) {
         const job = jobs[i];
-        if (job) item.resolve(job);
-        else item.reject(new SystoleError("unexpected_response", "The server skipped a job"));
-      });
+        if (job) items[i]!.resolve(job);
+        else items[i]!.reject(new SystoleError("unexpected_response", "The server skipped a job"));
+      }
     } catch (error) {
       // `conflict`: too many jobs wait for one that is in some `after`.
       if (items.length > 1 && (isBadRequest(error) || hasCode(error, "conflict"))) {
@@ -80,7 +83,7 @@ export class Enqueuer {
         await this.#send(items.slice(half));
         return;
       }
-      for (const item of items) item.reject(error);
+      for (let i = 0; i < items.length; i++) items[i]!.reject(error);
     }
   }
 
@@ -89,13 +92,18 @@ export class Enqueuer {
   }
 
   #take(): Item[] {
+    const queue = this.#queue;
+    const len = queue.length;
     let bytes = 0;
     let count = 0;
-    for (const item of this.#queue) {
-      bytes += item.bytes;
+    for (; count < len; count++) {
+      bytes += queue[count]!.bytes;
       if (count === MAX_ITEMS || (count > 0 && bytes > MAX_BYTES)) break;
-      count++;
     }
-    return this.#queue.splice(0, count);
+    if (count === len) {
+      this.#queue = [];
+      return queue;
+    }
+    return queue.splice(0, count);
   }
 }

@@ -4,7 +4,9 @@ import { createHmac } from "node:crypto";
 import { test } from "node:test";
 import { EventParser } from "../src/events.ts";
 import { WebhookVerificationError, verifyWebhook } from "../src/index.ts";
+import { byteLength, checkName, checkText } from "../src/json.ts";
 import { parseTraceparent } from "../src/traceparent.ts";
+import { readClaimedList, readCompleteResponse, readEnqueuedList, readEnqueuedRaw } from "../src/wire.ts";
 
 test("events parse the same however the chunks fall", () => {
   const stream = ': hi\n\nevent: ready\r\ndata: {"queue":"mail"}\r\n\r\nevent: cancelled\ndata: {"id":"1",\ndata: "queue":"mail"}\n\ndata: broken\n\n';
@@ -91,4 +93,40 @@ test("webhooks match a known signature", async () => {
   const options = { secret: "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", headers, toleranceSeconds: Infinity };
   await assert.rejects(verifyWebhook({ ...options, body: '{"test": 2432232314}' }), /the body is not a job/);
   await assert.rejects(verifyWebhook({ ...options, body: '{"test": 2432232315}' }), /No signature matches/);
+});
+
+test("checkText, checkName and byteLength enforce UTF-8 limits and control characters", () => {
+  assert.equal(byteLength("hello"), 5);
+  assert.equal(byteLength("é☀🎉"), 2 + 3 + 4);
+  assert.equal(checkText("k", "a".repeat(200)), "a".repeat(200));
+  assert.equal(checkText("k", "🎉".repeat(50)), "🎉".repeat(50));
+  assert.throws(() => checkText("k", ""), TypeError);
+  assert.throws(() => checkText("k", "a".repeat(201)), TypeError);
+  assert.throws(() => checkText("k", "🎉".repeat(50) + "a"), TypeError);
+  for (const bad of ["a\x00b", "a\nb", "a\x1fb", "a\x7fb", "a\u0080b", "a\u009fb"]) {
+    assert.throws(() => checkText("k", bad), TypeError);
+  }
+  assert.equal(checkText("k", "."), ".");
+  assert.equal(checkText("k", ".."), "..");
+  assert.throws(() => checkName("q", "."), TypeError);
+  assert.throws(() => checkName("q", ".."), TypeError);
+  assert.equal(checkName("q", ".hidden"), ".hidden");
+});
+
+test("raw wire readers validate shapes identically to Fields", () => {
+  assert.deepEqual(readEnqueuedRaw({ id: "1", duplicate: false }), { id: "1", duplicate: false, replaced: false });
+  assert.deepEqual(readEnqueuedList({ jobs: [{ id: "1", duplicate: true, replaced: true }] }), [{ id: "1", duplicate: true, replaced: true }]);
+  assert.throws(() => readEnqueuedRaw({ id: 1, duplicate: false }), /usable id/);
+  assert.throws(() => readEnqueuedRaw({ id: "1", duplicate: false, replaced: "yes" }), /usable replaced/);
+
+  const claimed = readClaimedList({
+    jobs: [{ id: "2", lease: "2.1", queue: "q", group: null, name: "", payload: 1, attempt: 1, max_attempts: 5, lease_until: 100, steps: [], signals: [], after: null, on_lost: "retry", traceparent: null }],
+  });
+  assert.equal(claimed.length, 1);
+  assert.deepEqual([claimed[0]!.id, claimed[0]!.onLost, claimed[0]!.steps, claimed[0]!.signals], ["2", "retry", [], []]);
+  assert.throws(() => readClaimedList({ jobs: [{ id: "2" }] }), /usable lease/);
+
+  const completed = readCompleteResponse({ results: [{ ok: true }, { error: { code: "lease_lost", message: "gone" } }] }, false);
+  assert.deepEqual(completed.results, [null, { code: "lease_lost", message: "gone" }]);
+  assert.throws(() => readCompleteResponse({ results: [{ ok: false }] }, false), /usable ok/);
 });

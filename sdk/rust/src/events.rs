@@ -11,6 +11,7 @@ use crate::transport::Transport;
 const IDLE: Duration = Duration::from_secs(45);
 /// The server's events are far shorter.
 const MAX_LINE: usize = 64 * 1024;
+const MAX_EVENT: usize = 64 * 1024;
 /// The server takes about 8 KB.
 const MAX_PATH: usize = 7_000;
 
@@ -63,7 +64,7 @@ async fn follow(
             }
         });
         if !fits {
-            return Err(lost("the event stream sent a line that is too long".into()));
+            return Err(lost("the event stream sent a line or event that is too long".into()));
         }
     }
     Ok(())
@@ -109,14 +110,18 @@ struct Parser {
 }
 
 impl Parser {
-    /// `false` once a line is too long. The rest of the stream is then of no use.
+    /// `false` once a line or unfinished event is too long. The rest of the stream is then of no use.
     #[must_use]
     fn push(&mut self, chunk: &[u8], mut on_event: impl FnMut(&[u8], &[u8])) -> bool {
         for &byte in chunk {
             let after_return = std::mem::replace(&mut self.after_return, byte == b'\r');
             match byte {
                 b'\n' if after_return => {}
-                b'\n' | b'\r' => self.end_line(&mut on_event),
+                b'\n' | b'\r' => {
+                    if !self.end_line(&mut on_event) {
+                        return false;
+                    }
+                }
                 _ if self.line.len() == MAX_LINE => return false,
                 _ => self.line.push(byte),
             }
@@ -124,14 +129,15 @@ impl Parser {
         true
     }
 
-    fn end_line(&mut self, on_event: &mut impl FnMut(&[u8], &[u8])) {
+    #[must_use]
+    fn end_line(&mut self, on_event: &mut impl FnMut(&[u8], &[u8])) -> bool {
         let line = std::mem::take(&mut self.line);
         if line.is_empty() {
             let (event, data) = (std::mem::take(&mut self.event), std::mem::take(&mut self.data));
             if let Some(data) = data.strip_suffix(b"\n") {
                 on_event(&event, data);
             }
-            return;
+            return true;
         }
         let mut parts = line.splitn(2, |&byte| byte == b':');
         let field = parts.next().unwrap_or_default();
@@ -140,11 +146,15 @@ impl Parser {
         match field {
             b"event" => self.event = value.to_vec(),
             b"data" => {
+                if self.data.len() + value.len() + 1 > MAX_EVENT {
+                    return false;
+                }
                 self.data.extend_from_slice(value);
                 self.data.push(b'\n');
             }
             _ => {}
         }
+        true
     }
 }
 
@@ -177,6 +187,23 @@ mod tests {
         assert!((0..4).all(|_| parser.push(&chunk, |_, _| {})));
         assert!(!parser.push(&chunk, |_, _| {}));
         assert_eq!(parser.line.len(), MAX_LINE);
+    }
+
+    #[test]
+    fn an_event_without_a_blank_line_stops_the_stream() {
+        let mut parser = Parser::default();
+        let mut line = b"data: ".to_vec();
+        line.extend_from_slice(&[b'x'; 16 * 1024 - 1]);
+        line.push(b'\n');
+        // Complete events separated by blank lines reset the counter and keep working.
+        for _ in 0..8 {
+            assert!(parser.push(&line, |_, _| {}));
+            assert!(parser.push(b"\n", |_, _| {}));
+        }
+        // Data lines without a blank line are capped at MAX_EVENT.
+        assert!((0..4).all(|_| parser.push(&line, |_, _| {})));
+        assert!(!parser.push(b"data: x\n", |_, _| {}));
+        assert!(parser.data.len() <= MAX_EVENT);
     }
 
     #[test]

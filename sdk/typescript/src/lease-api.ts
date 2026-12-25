@@ -1,13 +1,23 @@
 import type { Transport } from "./http.ts";
 import { encode, segment, type Json } from "./json.ts";
 import { hasCode, SystoleError } from "./errors.ts";
-import { Fields, readClaimed, readCompletion, type Claimed } from "./wire.ts";
+import { Run } from "./run.ts";
+import { Fields, readClaimedList, readCompleteResponse, type Claimed } from "./wire.ts";
 
 export interface Completion {
   id: string;
   lease: string;
   /** JSON text. */
   result: string | undefined;
+}
+
+function isSimpleId(value: string): boolean {
+  const len = value.length;
+  for (let i = 0; i < len; i++) {
+    const c = value.charCodeAt(i);
+    if ((c < 48 || c > 57) && c !== 46) return false;
+  }
+  return len > 0;
 }
 
 /**
@@ -17,10 +27,22 @@ export interface Completion {
 export class LeaseApi {
   readonly #transport: Transport;
   readonly #leaseMs: number;
+  #cachedQueues: readonly string[] | undefined;
+  #cachedWorker: string | undefined;
+  #cachedClaimPrefix = "";
 
   constructor(transport: Transport, leaseMs: number) {
     this.#transport = transport;
     this.#leaseMs = leaseMs;
+  }
+
+  #claimPrefix(queues: readonly string[], worker: string): string {
+    if (this.#cachedQueues !== queues || this.#cachedWorker !== worker) {
+      this.#cachedQueues = queues;
+      this.#cachedWorker = worker;
+      this.#cachedClaimPrefix = `,"claim":{"queues":${encode(queues)},"worker":${encode(worker)},"lease_ms":${this.#leaseMs},"limit":`;
+    }
+    return this.#cachedClaimPrefix;
   }
 
   async claim(queues: readonly string[], limit: number, worker: string, wait = false): Promise<Claimed[]> {
@@ -33,28 +55,50 @@ export class LeaseApi {
       retries: 0,
       timeoutMs: Math.min(this.#leaseMs, 10_000),
     });
-    return new Fields(answer).list("jobs", readClaimed);
+    return readClaimedList(answer);
   }
 
   /** One answer per item, in order. A claim runs only if every result was accepted. */
-  async complete(items: readonly Completion[], timeoutMs: number, claim?: { queues: readonly string[]; worker: string }) {
-    const jobs = items.map(({ id, lease, result }) => `{"id":${encode(id)},"lease":${encode(lease)}${result === undefined ? "" : `,"result":${result}`}}`);
-    const next = claim ? `,"claim":${encode({ ...claim, limit: items.length, lease_ms: this.#leaseMs })}` : "";
+  async complete(
+    items: readonly Run[],
+    timeoutMs: number,
+    claim?: { queues: readonly string[]; worker: string },
+  ) {
+    let body = '{"jobs":[';
+    for (let i = 0; i < items.length; i++) {
+      if (i > 0) body += ",";
+      const run = items[i]!;
+      const id = run.id;
+      const lease = Run.lease(run);
+      const result = Run.resultJson(run);
+      const idJson = isSimpleId(id) ? `"${id}"` : encode(id);
+      const leaseJson = isSimpleId(lease) ? `"${lease}"` : encode(lease);
+      body += result === undefined ? `{"id":${idJson},"lease":${leaseJson}}` : `{"id":${idJson},"lease":${leaseJson},"result":${result}}`;
+    }
+    if (claim) {
+      body += `]${this.#claimPrefix(claim.queues, claim.worker)}${items.length}}}`;
+    } else {
+      body += "]}";
+    }
     const answer = await this.#transport.call({
       method: "POST",
       path: "/v1/complete",
-      body: `{"jobs":[${jobs.join(",")}]${next}}`,
+      body,
       repeatable: !claim,
       retries: 0,
       timeoutMs,
     });
-    const fields = new Fields(answer);
-    const results = fields.list("results", readCompletion);
-    const refill = claim && fields.json("jobs") !== null ? fields.list("jobs", readClaimed) : undefined;
-    if (refill && (refill.length > items.length || results.length !== items.length || results.some((r) => r !== null))) {
-      throw new SystoleError("unexpected_response", "The claim does not match the completed jobs");
+    const parsed = readCompleteResponse(answer, claim !== undefined);
+    let { refill, refillError } = parsed;
+    const { results } = parsed;
+    if (results.length !== items.length) {
+      throw new SystoleError("unexpected_response", "The completion results do not match the completed jobs");
     }
-    return { results, refill };
+    if (refill && (refill.length > items.length || results.some((r) => r !== null))) {
+      refill = undefined;
+      refillError = new SystoleError("unexpected_response", "The claim does not match the completed jobs");
+    }
+    return refillError === undefined ? { results, refill } : { results, refill, refillError };
   }
 
   async fail(lease: string, id: string, failure: { error: string; retry?: boolean; retryInMs?: number | undefined }, signal: AbortSignal): Promise<void> {

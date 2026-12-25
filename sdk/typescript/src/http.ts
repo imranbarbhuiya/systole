@@ -1,5 +1,6 @@
 import { SystoleError, isApiErrorCode, worthRepeating } from "./errors.ts";
 import { decode, type Json } from "./json.ts";
+import { NetPool } from "./net-pool.ts";
 import { backoff, delay } from "./time.ts";
 
 const initialFetch = globalThis.fetch;
@@ -33,31 +34,44 @@ export class Transport {
   readonly #options: TransportOptions;
   readonly #base: string;
   readonly #prefix: string;
-  readonly #http: typeof import("node:http") | undefined;
+  readonly #pool: NetPool | undefined;
   /** Where the requests go, for a tracer. */
   readonly server: { readonly address: string; readonly port: number };
 
   constructor(options: TransportOptions) {
     const url = new URL(options.url);
     if (url.protocol !== "http:" && url.protocol !== "https:") throw new TypeError(`The server URL must be http or https: ${options.url}`);
-    this.#options = options;
-    // Keep custom fetch, TLS and streams on the web transport. Node can read a
-    // plain JSON response directly without allocating a web stream for every call.
-    const runtime = globalThis.process;
-    if (!options.fetch && url.protocol === "http:" && runtime?.versions?.["node"] && !runtime.versions["bun"] && !("Deno" in globalThis)) {
-      this.#http = runtime.getBuiltinModule?.("node:http");
+    if (options.token !== undefined) {
+      for (let i = 0; i < options.token.length; i++) {
+        const c = options.token.charCodeAt(i);
+        if (c < 0x20 || c >= 0x7f) throw new TypeError("The token must not contain control or non-ASCII characters");
+      }
     }
+    this.#options = options;
     this.server = Object.freeze({ address: url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port) || (url.protocol === "https:" ? 443 : 80) });
     this.#prefix = url.pathname.replace(/\/+$/, "");
     this.#base = url.origin + this.#prefix;
+    // Keep custom fetch and TLS on the web transport. On Node and Bun, plain HTTP uses
+    // raw persistent TCP sockets to avoid per-request HTTP stream/agent/timer overhead
+    // and avoid loading undici for plain-HTTP SSE streams.
+    const runtime = globalThis.process;
+    if (!options.fetch && url.protocol === "http:" && typeof Buffer === "function" && typeof Buffer.byteLength === "function") {
+      const net = runtime?.getBuiltinModule?.("node:net");
+      if (net) this.#pool = new NetPool(net, this.server.address, this.server.port, url.host, this.#prefix, options.token);
+    }
   }
 
   get timeoutMs(): number {
     return this.#options.timeoutMs;
   }
 
-  async call(call: Call): Promise<Json> {
+  call(call: Call): Promise<Json> {
     const retries = call.retries ?? this.#options.retries;
+    if (retries === 0 && !call.insist) return this.#once(call);
+    return this.#callWithRetries(call, retries);
+  }
+
+  async #callWithRetries(call: Call, retries: number): Promise<Json> {
     let answerLost = false;
     for (let failures = 0; ; failures++) {
       try {
@@ -84,7 +98,14 @@ export class Transport {
   }
 
   /** Opens the event stream. The caller reads the body and owns `signal`. */
-  async open(path: string, signal: AbortSignal): Promise<ReadableStream<Uint8Array>> {
+  async open(path: string, signal: AbortSignal): Promise<AsyncIterable<Uint8Array>> {
+    if (this.#pool && globalThis.fetch === initialFetch) {
+      const result = await this.#pool.openStream(path, signal).catch((cause: unknown) => {
+        throw noAnswer("GET", path, signal.aborted ? signal.reason : cause);
+      });
+      if (result.status < 200 || result.status > 299) throw failure("GET", path, result.status, result.errorText ?? "");
+      return result.body;
+    }
     const response = await this.#fetch({ method: "GET", path, repeatable: true }, "text/event-stream", signal).catch((cause: unknown) => {
       throw noAnswer("GET", path, signal.aborted ? signal.reason : cause);
     });
@@ -93,16 +114,24 @@ export class Transport {
     return response.body;
   }
 
-  async #once(call: Call): Promise<Json> {
-    call.signal?.throwIfAborted();
+  #once(call: Call): Promise<Json> {
+    if (call.signal?.aborted) return Promise.reject(call.signal.reason);
     const timeoutMs = call.timeoutMs ?? this.#options.timeoutMs;
-    if (this.#http && globalThis.fetch === initialFetch) {
-      const { status, text } = await this.#request(this.#http, call, timeoutMs).catch((cause: unknown) => {
-        call.signal?.throwIfAborted();
-        throw noAnswer(call.method, call.path, cause);
-      });
-      return this.#read(call, status, text);
+    if (this.#pool && globalThis.fetch === initialFetch) {
+      return this.#pool.requestMapped(
+        call.method,
+        call.path,
+        call.body,
+        timeoutMs,
+        call.signal,
+        (status, text) => this.#read(call, status, text),
+        (cause) => (call.signal?.aborted ? call.signal.reason : noAnswer(call.method, call.path, cause)),
+      );
     }
+    return this.#onceFetch(call, timeoutMs);
+  }
+
+  async #onceFetch(call: Call, timeoutMs: number): Promise<Json> {
     const controller = new AbortController();
     const giveUp = () => controller.abort(call.signal?.reason);
     call.signal?.addEventListener("abort", giveUp);
@@ -139,35 +168,6 @@ export class Transport {
     if (this.#options.token !== undefined) headers["authorization"] = `Bearer ${this.#options.token}`;
     if (call.body !== undefined) headers["content-type"] = "application/json";
     return headers;
-  }
-
-  #request(http: typeof import("node:http"), call: Call, timeoutMs: number): Promise<{ status: number; text: string }> {
-    return new Promise((resolve, reject) => {
-      const headers = this.#headers(call, "application/json");
-      headers["accept-encoding"] = "identity";
-      headers["user-agent"] = "systole";
-      const { address: hostname, port } = this.server;
-      const request = http.request({ hostname, port, path: this.#prefix + call.path, method: call.method, headers }, (response) => {
-        const status = response.statusCode ?? 0;
-        let text = "";
-        response.setEncoding("utf8");
-        response.on("data", (chunk: string) => { text += chunk; });
-        response.once("error", reject);
-        response.once("end", () => {
-          if (status >= 300 && status < 400) reject(new Error("unexpected redirect"));
-          else resolve({ status, text });
-        });
-      });
-      const giveUp = () => request.destroy(new Error("aborted"));
-      const timer = setTimeout(() => request.destroy(new Error(`no answer in ${Math.round(timeoutMs)} ms`)), timeoutMs);
-      call.signal?.addEventListener("abort", giveUp);
-      request.once("close", () => {
-        clearTimeout(timer);
-        call.signal?.removeEventListener("abort", giveUp);
-      });
-      request.once("error", reject);
-      request.end(call.body);
-    });
   }
 
   #fetch(call: Call, accept: string, signal: AbortSignal): Promise<Response> {

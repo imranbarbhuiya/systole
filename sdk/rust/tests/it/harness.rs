@@ -274,7 +274,16 @@ async fn relay(
         return None;
     }
     let mut answer = Vec::new();
-    server.read_to_end(&mut answer).await.ok()?;
+    let mut eof = [0u8; 1];
+    tokio::select! {
+        res = server.read_to_end(&mut answer) => { res.ok()?; }
+        res = stream.read(&mut eof), if matches!(fault, Fault::None) => {
+            if matches!(res, Ok(0) | Err(_)) {
+                return None;
+            }
+            server.read_to_end(&mut answer).await.ok()?;
+        }
+    }
     let text = String::from_utf8_lossy(&answer).into_owned();
     if let Some((head, body)) = text.split_once("\r\n\r\n") {
         let new = rewrite.lock().unwrap()(&sent, body.to_owned());

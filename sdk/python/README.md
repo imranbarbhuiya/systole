@@ -54,7 +54,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-In a web app, use `async with worker:` around the lifespan's `yield`. In a plain script, `with worker:` starts it in the background and stops it on exit. Both workers run plain `def` handlers in threads with a `Context`. Use `async def` with `AsyncWorker` and `AsyncContext`. Keep blocking calls out of async functions.
+In a web app, use `async with worker:` around the lifespan's `yield`. In a plain script, `with worker:` starts it in the background and stops it on exit. Both workers run plain `def` handlers in threads with a `Context`. Use `async def` with `AsyncWorker` and `AsyncContext`. Keep blocking calls out of async functions. Running asyncio on `uvloop` works too.
 
 ## Client
 
@@ -121,7 +121,7 @@ Redacting removes the payload, result, errors, steps and signals of a finished j
 
 In the main thread, the first SIGTERM or SIGINT asks `worker.run()` to stop. A second signal goes to the previous handler. If the claim or event loop fails unexpectedly, `run()` raises the error after stopping.
 
-`stop(timeout=25)` stops claiming and gives running jobs that many seconds to finish. After that, `ctx.check_cancelled()` raises `WorkerStoppedError`. Let it through to give the job back without spending an attempt. After one more second the worker releases outstanding leases to expire. Calling `stop()` from a handler requests shutdown and lets that handler finish.
+`stop(timeout=25)` stops claiming and gives running jobs that many seconds to finish. An idle worker lets its open request for a job finish on stop and gives back any jobs it gets without using an attempt; this can add up to 3 seconds (a quarter of a lease, capped at 3 s), or 10 seconds if the server doesn't answer, even with `timeout=0`. After `timeout`, `ctx.check_cancelled()` raises `WorkerStoppedError`. Let it through to give the job back without spending an attempt. After one more second the worker releases outstanding leases to expire. Calling `stop()` from a handler requests shutdown and lets that handler finish. A program that ends without `stop()` cuts off sync handlers that still run.
 
 A job with `on_lost="hold"` was cut off in the middle then. So any error from its handler makes it `held`, unless that is a `JobError` with `retry=False`, and a person has to decide. Give `stop` enough time for such jobs to finish.
 

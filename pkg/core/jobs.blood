@@ -342,7 +342,9 @@ priv fn check_claim(g: Group, queues: Vec<str>, limit: i64, worker: str, lease_m
 
 /// Everything that can refuse the claim was checked before the first write.
 priv fn claim(mut g: Group, queues: Vec<str>, limit: i64, worker: str, lease_ms: i64) -> Vec<Claimed> needs { sql.Db } fails { sql.Error } {
-    if !g.promoted { let _ = promote(mut g)? }
+    // A timer can only have become due since the writer last checked if
+    // the deadline passed or an earlier operation in this group set one.
+    if !g.promoted && (g.now_ms >= g.due_after || g.scan_timers) { let _ = promote(mut g)? }
     let jobs: Vec<Claimed> = []
     let bytes: i64 = 0
     let early: i64 = 0

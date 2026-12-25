@@ -176,7 +176,7 @@ The writer also wakes for the nearest of: next due job, next expiring lease, nex
 
 1. Jobs that waited for others and are left over from earlier transactions become `ready`, or `failed`.
 2. Expired leases become a retry, `failed` or `held`.
-3. Scheduled jobs that came due and waiting jobs whose timeout passed become `ready`. The first claim of a transaction does this too, so they never wait for a tick. When more than 512 come due together, the rest follow in the next transactions, earliest first.
+3. Scheduled jobs that came due and waiting jobs whose timeout passed become `ready`. The first claim of a transaction does this too, so they never wait for a tick. It can skip the two lookups only if the writer knows the next timer is strictly in the future and no earlier operation in the group could have advanced it. When more than 512 come due together, the rest follow in the next transactions, earliest first.
 4. Due schedules enqueue one job each and move `next_at` past now. Missed runs collapse into one.
 5. Finished jobs past retention are deleted (completed and cancelled 24 h, failed 7 days, or what their queue says), and those past their queue's `redact_after_ms` are redacted. This looks at each queue once a second, or with more than 1,000 queues every as many milliseconds as there are queues. A tick takes 64 queues and 512 jobs, and 256 jobs of one queue and state, so a queue with many doesn't hold up the others. A changed time reaches jobs that finished earlier too.
 6. Unique keys whose window has passed are deleted.

@@ -112,7 +112,7 @@ priv fn state_name(state: systole.core.State) -> str {
 }
 
 // Keep every return channel outside the transaction so a failure can wake the whole group.
-priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ring: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, door: Door, move first: Request, now: i64, mut waits: Vec<WaitingClaim>) -> Option<i64>
+priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>, ring: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, door: Door, move first: Request, now: i64, mut waits: Vec<WaitingClaim>, deadline: i64 = 0) -> Option<i64>
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
     let answers = Vec.new_linear<Destination>()
@@ -138,7 +138,7 @@ priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>,
     let result = try sql.tx_write { tx =>
         provide { sql.InTx(tx.id()) } {
             check_flush()?
-            let group = systole.core.Group.new(now)
+            let group = systole.core.Group.new(now,deadline)
             while !ops.is_empty() {
                 let (by, op) = ops.pop() ?? break
                 if op is .PatchQueue { changed = true }
@@ -237,7 +237,7 @@ priv fn write_loop(stats: std.sync.Mutex<Stats>, hints: std.sync.Channel<bool>, 
         let ns = if waits.is_empty_linear() { tick_ns } else { std.num.min(tick_ns,expire_claims(door,mut waits)) }
         match move ch.recv_timeout(ns) {
             .Ok(first) => {
-                let next = commit_group(stats, hints, ring, ch, door, move first, now_ms(), mut waits)?
+                let next = commit_group(stats, hints, ring, ch, door, move first, now_ms(), mut waits, deadline)?
                 deadline = std.num.min(deadline, next ?? deadline)
             },
             .Err(.Timeout) => {

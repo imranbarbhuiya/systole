@@ -53,8 +53,8 @@ priv layer ProbeFs: std.sys.Fs needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio 
     let applying = begin
     let checking = begin
     let result = try sql.tx_write""")
-    edit(writer, "let group = systole.core.Group.new(now)", """applying = std.sys.Clock.now()
-            let group = systole.core.Group.new(now)""")
+    edit(writer, "let group = systole.core.Group.new(now,deadline)", """applying = std.sys.Clock.now()
+            let group = systole.core.Group.new(now,deadline)""")
     edit(writer, "work = group.work()", """checking = std.sys.Clock.now()
             work = group.work()""")
     edit(writer, "    next\n}", """    let done = std.sys.Clock.now()

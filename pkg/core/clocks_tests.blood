@@ -143,3 +143,21 @@ test "a running job can't ask for more time than core's clock has" {
         assert job(id)?.run_at == MAX_TIME_MS
     }
 }
+
+test "the first claim on the writer deadline promotes jobs even without a tick" {
+    provide { TestDb } {
+        migrate()?
+        let start = Group.new(C)
+        let _ = start.apply(.Enqueue { jobs: [NewJob { queue: "soon", start: .After { delay_ms: 10 } }] })?
+        let (_, next) = Group.finish_writes(move start)?
+        let deadline = next ?? fail sql.Error.Internal
+        let op = Op.Claim { queues: ["soon"], worker: "one", limit: 1, lease_ms: 1_000 }
+        let early = Group.new(C + 9,deadline)
+        assert early.apply(op.clone())? is .Claimed(none) && none.is_empty()
+        assert !early.promoted
+        let _ = early.finish()?
+        let due = Group.new(C + 10,deadline)
+        assert due.apply(move op)? is .Claimed(jobs) && jobs.len() == 1
+        let _ = due.finish()?
+    }
+}

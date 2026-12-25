@@ -2,7 +2,7 @@
 
 The TypeScript client and worker for [Systole](https://github.com/imranbarbhuiya/systole), a background job server. For Node 22+ and Bun. No dependencies.
 
-On Node and Bun, plain HTTP calls and event streams use a persistent `node:net` HTTP/1.1 pool when available (so they do not pass through `node:http` or `fetch` — request mocks, proxy variables and APM hooks won't see them unless you pass `fetch`). HTTPS and runtimes without `node:net` or `Buffer` use `fetch`, which can be slow on Linux with Node 24.17 through 24.20. The client also uses `fetch` if you pass one or replace the global one after importing the SDK. If something replaced it earlier, such as a test's setup file or a tracer, or you set a global dispatcher, pass `fetch: globalThis.fetch`.
+On Node and Bun, plain HTTP calls and event streams use a persistent `node:net` HTTP/1.1 pool when available (so they do not pass through `node:http` or `fetch` — request mocks, proxy variables and APM hooks won't see them unless you pass `fetch`). HTTPS and runtimes without `node:net` or `Buffer` use `fetch`, which can be slow on Linux with Node 24.17 through 24.20. The client also uses `fetch` if you pass one or replace the global one after importing the SDK. If something replaced it earlier, such as a test's setup file or a tracer, or you set a global dispatcher, pass `fetch: globalThis.fetch`. Tokens may not contain control or non-ASCII characters (a TypeScript-only rule, because `fetch` headers require ASCII).
 
 ```sh
 npm install systole

@@ -2,11 +2,12 @@
 
 ## Unreleased
 
-- **TypeScript client and worker**: plain HTTP calls and event streams on Node and Bun use a persistent `node:net` HTTP/1.1 pool instead of `node:http` or `fetch` (so request mocks, proxy variables and APM hooks won't see plain-HTTP calls unless you pass `fetch`). Lazy per-job `Run` state, a single shared worker lease timer, a zero-promise completion fast path, and direct wire reading halve worker peak memory and improve throughput and pickup latency.
+- **TypeScript client and worker**: plain HTTP calls and event streams on Node and Bun use a persistent `node:net` HTTP/1.1 pool instead of `node:http` or `fetch` (so request mocks, proxy variables and APM hooks won't see plain-HTTP calls unless you pass `fetch`). Lazy per-job `Run` state, a single shared worker lease timer, a zero-promise completion fast path, and direct wire reading improve throughput and pickup latency.
 - **TypeScript worker context**: `ctx` methods (`step`, `sleep`, `waitForSignal`, `progress`) and `signal` moved to the prototype — destructure or pass `ctx`, don't spread it (`{ ...ctx }`).
 - **TypeScript client**: supports Node 22+ and Bun, as well as fetch-based runtimes without Node APIs.
-- **Python client and worker**: plain HTTP calls and event streams use a persistent raw `asyncio` HTTP/1.1 pool; worker adds complete+refill, `POST /v1/next` waiting claims, lazy `Run` state and a single shared lease timer.
-- **Rust client and worker**: enables `TCP_NODELAY`, batches concurrent `Client::enqueue` calls into `/v1/jobs/batch`, and adds complete+refill and `POST /v1/next` waiting claims to `Worker`.
+- **Python client and worker**: `Worker` adds complete+refill, `POST /v1/next` waiting claims, lazy `Run` state and a single shared lease timer; the threaded `Client` and sync worker handlers coalesce across a thread-safe queue instead of waking the event loop per job.
+- **Rust client and worker**: enables `TCP_NODELAY`, pre-parses hot request URLs, merges concurrent `Client::enqueue` calls into `/v1/jobs/batch` while sending directly on the caller's task when idle, and adds complete+refill, `POST /v1/next` waiting claims and a single shared lease timer to `Worker`.
+- **All three clients**: a job refused as `forbidden` in a merged enqueue batch no longer fails jobs added at the same moment.
 
 ## 0.4.0
 
@@ -15,7 +16,7 @@ Faster, mostly for the TypeScript client. On one Linux machine, against 0.3.0: j
 - **An idle worker keeps one claim open**, and gets a new job in the same write that adds it. This is `POST /v1/next`, which waits up to a quarter of the lease, at most 3 seconds. Only the TypeScript worker uses it so far, and it gets jobs ahead of idle workers that wait for events.
 - **Finished jobs are replaced in the same request**: `POST /v1/complete` takes a `claim`.
 - Adding jobs, single or in batches, takes less work in the server.
-- **TypeScript client**: plain HTTP calls on Node switched off `fetch` (originally via `node:http`, replaced by a raw `node:net` pool in Unreleased), unless you pass a `fetch` or replace the global one. If it was replaced before the client was imported, pass it yourself.
+- **TypeScript client**: plain HTTP calls on Node use `node:http` instead of `fetch`, unless you pass a `fetch` or replace the global one. If it was replaced before the client was imported, pass it yourself.
 - **TypeScript client**: `stop()` lets an open claim end, so stopping an idle worker can take up to 3 seconds, or 10 if the server hangs.
 - Some refusals of an invalid body have another message, with the same status and code.
 

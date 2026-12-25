@@ -438,5 +438,5 @@ systole mcp | version
 - Metrics: the model test also checks every group's counts and each queue's oldest ready job. Rolled-back groups count nothing.
 - Two workers, one job: only one current lease.
 - `node apps/systole/tests/outcomes.mjs ./systole`: held jobs, unique keys, `after` and `then` over HTTP, webhooks that are out while the server stops, and `kill -9` between the transactions of a wake-up.
-- Run `node apps/systole/tests/upgrade.mjs ./systole /path/to/old/systole` with the released binaries of 0.1.0 and 0.2.0. All seven job states they had, a lease and a schedule must survive, and the old server must refuse the upgraded file.
+- Run `node apps/systole/tests/upgrade.mjs ./systole /path/to/old/systole` with the released binaries of 0.1.0, 0.2.0 and 0.3.0. All seven original job states, a lease and a schedule must survive. The first two servers must refuse the upgraded file. Version 0.3.0 uses the same schema and must reopen it and see a newly saved result.
 - Run `node apps/systole/tests/groups-load.mjs ./systole 100000` to compare claims, completions, cap changes and group lookups with and without a full group's backlog, then with another 8,000 active groups each holding back a job.

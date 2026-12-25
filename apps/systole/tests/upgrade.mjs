@@ -8,7 +8,8 @@ import { exchange, start } from "./server.mjs";
 
 const old = resolve(process.argv[3]);
 const version = spawnSync(old, ["version"], { encoding: "utf8" }).stdout.trim();
-assert.match(version, /^systole 0\.[12]\.0$/);
+assert.match(version, /^systole 0\.[123]\.0$/);
+const sameSchema = version === "systole 0.3.0";
 const dir = await mkdtemp(join(tmpdir(), "systole-upgrade-"));
 const file = join(dir, "systole.db");
 const queue = "upgrade";
@@ -35,21 +36,29 @@ try {
   await post("jobs/" + jobs[2].id + "/cancel", {});
   await api("PUT", "jobs/" + jobs[3].id + "/steps/first", { lease: claimed[3].lease, result: "saved" });
   await act(3, "wait", { signal: "resume", timeout_ms: 3600000 });
-  // No path could reach these, and new ones are refused now.
-  await post("jobs/batch", { jobs: [{ queue: "a\\b", payload: 1 }] });
-  await api("PUT", "schedules/slash", { every_ms: 3600000, job: { queue: "a\\b" } });
+  if (!sameSchema) {
+    // No path could reach these, and new ones are refused now.
+    await post("jobs/batch", { jobs: [{ queue: "a\\b", payload: 1 }] });
+    await api("PUT", "schedules/slash", { every_ms: 3600000, job: { queue: "a\\b" } });
+  }
   const details = () => Promise.all(jobs.map(j => get("jobs/" + j.id)));
   const before = await details();
   assert.deepEqual(before.map(j => j.state), states);
   const settings = await get("queues/upgrade"), schedules = await get("schedules");
   await server.stop();
   server = await start(dir);
-  assert.deepEqual(await details(), before.map(job => ({ ...job, group: null, on_lost: "retry", after: null, redacted: false, traceparent: null })));
-  assert.deepEqual(await get("queues/upgrade"), { ...settings, counts: { ...settings.counts, held: 0, blocked: 0 }, max_active_per_group: 0, keep_done_ms: null, keep_failed_ms: null, redact_after_ms: null, oldest_ready_at: Math.max(before[5].created_at, before[5].run_at) });
-  assert.deepEqual((await get("schedules")).schedules, schedules.schedules.map(x => ({ ...x, job: { ...x.job, on_lost: "retry" } })));
-  assert.equal((await exchange(server, "POST", "/v1/jobs", { queue: "a\\b" })).status, 201);
-  assert.equal((await exchange(server, "POST", "/v1/jobs", { queue: "c\\d" })).status, 400);
-  assert.equal((await post("claim", { queues: ["a\\b"], limit: 5 })).jobs.length, 2);
+  if (sameSchema) {
+    assert.deepEqual(await details(), before);
+    assert.deepEqual(await get("queues/upgrade"), settings);
+    assert.deepEqual((await get("schedules")).schedules, schedules.schedules);
+  } else {
+    assert.deepEqual(await details(), before.map(job => ({ ...job, group: null, on_lost: "retry", after: null, redacted: false, traceparent: null })));
+    assert.deepEqual(await get("queues/upgrade"), { ...settings, counts: { ...settings.counts, held: 0, blocked: 0 }, max_active_per_group: 0, keep_done_ms: null, keep_failed_ms: null, redact_after_ms: null, oldest_ready_at: Math.max(before[5].created_at, before[5].run_at) });
+    assert.deepEqual((await get("schedules")).schedules, schedules.schedules.map(x => ({ ...x, job: { ...x.job, on_lost: "retry" } })));
+    assert.equal((await exchange(server, "POST", "/v1/jobs", { queue: "a\\b" })).status, 201);
+    assert.equal((await exchange(server, "POST", "/v1/jobs", { queue: "c\\d" })).status, 400);
+    assert.equal((await post("claim", { queues: ["a\\b"], limit: 5 })).jobs.length, 2);
+  }
   // Old jobs can be waited for, whether they ended before the upgrade or not.
   const { then } = await post("jobs/batch", { jobs: [{ queue: "p" }], then: { job: { queue: "p" } } });
   const next = await exchange(server, "POST", "/v1/jobs", { queue: "next", after: { jobs: [jobs[0].id, jobs[4].id] } });
@@ -63,14 +72,21 @@ try {
   assert.deepEqual((await post("claim", { queues: [queue], limit: 5 })).jobs.map(j => j.group), [null, "x"]);
   await server.stop();
   server = null;
-  const upgraded = await readFile(file);
-  const refusal = spawnSync(old, ["serve", "--addr", "127.0.0.1:0"], { cwd: dir, encoding: "utf8", timeout: 5000 });
-  assert.equal(refusal.status, 1, refusal.stderr);
-  assert.match(refusal.stderr, /Expected a Systole database|MigrationMismatch/);
-  assert.deepEqual(await readFile(file), upgraded);
+  if (sameSchema) {
+    server = await start(dir, "", [], old);
+    assert.equal((await get("jobs/" + jobs[4].id)).result, "checked by hand");
+    await server.stop();
+    server = null;
+  } else {
+    const upgraded = await readFile(file);
+    const refusal = spawnSync(old, ["serve", "--addr", "127.0.0.1:0"], { cwd: dir, encoding: "utf8", timeout: 5000 });
+    assert.equal(refusal.status, 1, refusal.stderr);
+    assert.match(refusal.stderr, /Expected a Systole database|MigrationMismatch/);
+    assert.deepEqual(await readFile(file), upgraded);
+  }
   server = await start(dir);
   assert.deepEqual((await post("claim", { queues: [queue], limit: 5 })).jobs, []);
-  console.log("ok upgrade from " + version + ", all seven states, new features, old binary refusal:", refusal.stderr.trim());
+  console.log("ok upgrade from " + version + ", all seven states, new features,", sameSchema ? "reopened by 0.3" : "old binary refused");
 } finally {
   try { await server?.stop(); } finally { await rm(dir, { recursive: true, force: true }); }
 }

@@ -20,7 +20,7 @@ import {
   verifyWebhook,
 } from "../src/index.ts";
 import { asksToHold } from "../src/errors.ts";
-import { Network, newQueue, sleep, until, work } from "./harness.ts";
+import { Network, newQueue, sleep, testFetch, until, work } from "./harness.ts";
 import { Server, binary } from "./server.ts";
 
 const real = { skip: binary === "" ? "needs SYSTOLE_TEST_SERVER, the path of the systole program" : false, timeout: 60_000 };
@@ -29,7 +29,7 @@ if (!real.skip) await server.start();
 after(() => server.remove());
 
 const fast = { kind: "fixed", baseMs: 1 } as const;
-const connect = (network = new Network()) => new Systole({ url: server.url, token: "", fetch: network.fetch });
+const connect = (network?: Network) => new Systole({ url: server.url, token: "", fetch: network?.fetch ?? testFetch });
 const code = (expected: string) => (error: unknown) => error instanceof SystoleError && error.code === expected;
 const inState = (client: Systole, id: string, state: JobState) => until(`job ${id} is ${state}`, async () => (await client.jobs.get(id))?.state === state);
 
@@ -108,7 +108,7 @@ test("a lost answer to run, settle or a call by key is not repeated", real, asyn
 
 test("a job runs after a batch, and its handler sees how that ended", real, async (t) => {
   const jobs = defineJobs({ part: payload<number>(), report: payload<{ parts: number }>() });
-  const client = new Systole({ url: server.url, token: "", jobs });
+  const client = new Systole({ url: server.url, token: "", jobs, fetch: testFetch });
   const queue = newQueue();
   const parts = [1, 2, 3].map((n) => ({ queue, name: "part" as const, payload: n, maxAttempts: 1 }));
   const added = await client.enqueueManyThen(parts, { queue, name: "report", payload: { parts: 3 } }, { when: "finished" });

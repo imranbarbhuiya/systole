@@ -69,8 +69,11 @@ export function newQueue(): string {
   return `test-${randomUUID()}`;
 }
 
-export function connect(network = new Network()): Systole {
-  return new Systole({ url, token, fetch: network.fetch });
+// Inject a network only when a test needs to observe or interrupt requests.
+export const testFetch = process.env["SYSTOLE_TEST_FETCH"] ? globalThis.fetch : undefined;
+
+export function connect(network?: Network): Systole {
+  return new Systole({ url, token, fetch: network?.fetch ?? testFetch });
 }
 
 export interface Reported {

@@ -2,6 +2,8 @@ import { SystoleError, isApiErrorCode, worthRepeating } from "./errors.ts";
 import { decode, type Json } from "./json.ts";
 import { backoff, delay } from "./time.ts";
 
+const initialFetch = globalThis.fetch;
+
 export type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
 export interface TransportOptions {
@@ -100,7 +102,7 @@ export class Transport {
       let status: number;
       let text: string;
       try {
-        if (this.#http) {
+        if (this.#http && globalThis.fetch === initialFetch) {
           ({ status, text } = await this.#request(this.#http, call, controller.signal));
         } else {
           const response = await this.#fetch(call, "application/json", controller.signal);
@@ -134,6 +136,7 @@ export class Transport {
     return new Promise((resolve, reject) => {
       const headers = this.#headers(call, "application/json");
       headers["accept-encoding"] = "identity";
+      headers["user-agent"] = "systole";
       const request = http.request(this.#base + call.path, { method: call.method, headers, signal }, (response) => {
         const status = response.statusCode ?? 0;
         let text = "";

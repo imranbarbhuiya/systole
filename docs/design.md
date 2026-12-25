@@ -183,7 +183,7 @@ The writer also wakes for the nearest of: next due job, next expiring lease, nex
 
 ## HTTP API
 
-For plain HTTP JSON calls the TypeScript client uses Node’s built-in HTTP client when available. It requests uncompressed responses, refuses redirects and applies the same deadline through the last byte. HTTPS, events, other runtimes and calls with a custom `fetch` use `fetch`.
+For plain HTTP JSON calls the TypeScript client uses Node’s built-in HTTP client when available. It requests uncompressed responses, refuses redirects and applies the same deadline through the last byte. It sends `User-Agent: systole`. HTTPS, events, other runtimes and calls with a custom `fetch` use `fetch`. Each call also checks whether the global `fetch` has changed since import and uses the replacement if so.
 
 JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. Codes: `invalid` 400, `unauthorized` 401, `forbidden` 403, `not_found` 404, `conflict` 409, `lease_lost` 409, `too_large` 413, `overloaded` 503, `commit_unknown` 503. Ids are strings. Unknown query parameters are invalid, including on writes. JSON strings must contain paired UTF-16 surrogate escapes or none, including in nested payloads and object keys.
 

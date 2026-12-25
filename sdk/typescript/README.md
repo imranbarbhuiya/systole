@@ -2,7 +2,7 @@
 
 The TypeScript client and worker for [Systole](https://github.com/imranbarbhuiya/systole), a background job server. For Node 22+, Bun and Deno. No dependencies.
 
-Avoid Node 24.17 to 24.20 on Linux: a bug in their `fetch` adds 1 to 3 ms to every request.
+On Node, plain HTTP calls use `node:http` when available. HTTPS and event streams still use `fetch`, which can be slow on Linux with Node 24.17 through 24.20. The client also uses `fetch` if you pass one or replace the global one after importing the SDK.
 
 ```sh
 npm install systole

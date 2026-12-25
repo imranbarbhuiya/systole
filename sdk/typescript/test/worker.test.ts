@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as abortableSleep } from "node:timers/promises";
 import { JobCancelledError, JobError, LeaseLostError, Systole, Worker, WorkerStoppedError, defineJobs, payload, type Handler } from "../src/index.ts";
-import { Network, connect, finished, newQueue, sleep, token, until, url, work } from "./harness.ts";
+import { Network, connect, finished, newQueue, sleep, testFetch, token, until, url, work } from "./harness.ts";
 
 const fast = { kind: "fixed", baseMs: 1 } as const;
 
 test("runs jobs and saves their results", async (t) => {
   const jobs = defineJobs({ add: payload<{ a: number; b: number }>(), stamp: payload<{ at: Date }>() });
-  const client = new Systole({ url, token, jobs });
+  const client = new Systole({ url, token, jobs, fetch: testFetch });
   const queue = newQueue();
   const add = await client.enqueue({ queue, group: "math", name: "add", payload: { a: 1, b: 2 } });
   const stamp = await client.enqueue({ queue, name: "stamp", payload: { at: new Date(0) } });

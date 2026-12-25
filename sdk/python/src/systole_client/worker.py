@@ -30,7 +30,9 @@ from .errors import (
     WorkerStoppedError,
     asks_to_hold,
 )
-from .models import JobInfo
+from .models import Claim, JobInfo
+
+_RELEASED_REASON = LeaseLostError("The worker released the job")
 
 Handler = Callable[[Any, Context], object]
 AsyncHandler = Callable[[Any, AsyncContext], Awaitable[object]]
@@ -115,8 +117,16 @@ class AsyncWorker:
         self._validators = client._validators
         self._tracing = client._tracing
         self._handlers: dict[str, Handler | AsyncHandler] = {}
+        self._handler_kind: dict[str, int] = {}  # 0=sync, 1=async, 2=unwrapped-async
         self._pool = ThreadPoolExecutor(max_workers=self._concurrency, thread_name_prefix="systole-job")
-        self._completer = completer(self._http, min(10, self._lease_ms / 2000))
+        self._claim_prefix = wire.encode({"queues": self._queues, "worker": self.name, "lease_ms": self._lease_ms})[:-1] + b',"limit":'
+        self._refilling = False
+        self._waiting = False
+        self._last_claim = 0.0
+        self._lease_timer: asyncio.TimerHandle | None = None
+        self._lease_timer_at = float("inf")
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._completer = completer(self._http, min(10, self._lease_ms / 2000), self._refill)
         self._runs: dict[Run, asyncio.Task[None]] = {}
         self._stopping = asyncio.Event()
         self._wake = asyncio.Event()
@@ -133,6 +143,12 @@ class AsyncWorker:
             if name in self._handlers:
                 raise ValueError(f"A handler for {name!r} is already registered")
             self._handlers[name] = fn
+            if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None)):
+                self._handler_kind[name] = 1
+            elif inspect.iscoroutinefunction(inspect.unwrap(fn)):
+                self._handler_kind[name] = 2
+            else:
+                self._handler_kind[name] = 0
             return fn
 
         return register
@@ -197,11 +213,13 @@ class AsyncWorker:
         async def idle() -> None:
             if self._claiming:
                 await self._claiming
-            if self._runs:
-                await asyncio.wait(self._runs.values())
+            while self._runs:
+                await asyncio.wait(list(self._runs.values()))
             if self._reports:
                 await asyncio.wait(self._reports)
 
+        if self._waiting and self._claiming:
+            await self._claiming
         done = asyncio.create_task(idle())
         finished, _ = await asyncio.wait([done], timeout=timeout)
         if not finished:
@@ -223,6 +241,7 @@ class AsyncWorker:
         except asyncio.CancelledError:
             pass
         finally:
+            self._clear_lease_timer()
             await self._completer.close()
             self._pool.shutdown(wait=False, cancel_futures=True)
 
@@ -271,16 +290,80 @@ class AsyncWorker:
             await asyncio.sleep(backoff(failures, 0.25, 15))
             failures += 1
 
+    def _arm_lease_timer(self, at: float) -> None:
+        if at >= self._lease_timer_at or self._loop is None:
+            return
+        if self._lease_timer is not None:
+            self._lease_timer.cancel()
+        self._lease_timer_at = at
+        self._lease_timer = self._loop.call_at(at, self._tick_leases)
+
+    def _clear_lease_timer(self) -> None:
+        if self._lease_timer is not None:
+            self._lease_timer.cancel()
+            self._lease_timer = None
+            self._lease_timer_at = float("inf")
+
+    def _tick_leases(self) -> None:
+        self._lease_timer = None
+        self._lease_timer_at = float("inf")
+        assert self._loop is not None
+        now = self._loop.time()
+        earliest = float("inf")
+        for run in list(self._runs):
+            if run.next_tick <= now:
+                run.on_timer(now)
+            if run.next_tick < earliest:
+                earliest = run.next_tick
+        if earliest < float("inf"):
+            self._arm_lease_timer(earliest)
+
+    def _start_jobs(self, jobs: list[Claim], asked: float) -> None:
+        assert self._loop is not None
+        now = self._loop.time()
+        for job in jobs:
+            run = Run(self._http, job, self._lease_ms, asked, now, self._loop, self._arm_lease_timer)
+            self._runs[run] = self._loop.create_task(self._execute(run))
+            self._arm_lease_timer(run.next_tick)
+
+    def _refill(self, count: int) -> tuple[bytes, Callable[[list[Claim] | None], None]] | None:
+        if self._refilling or count > 100 or not self._work or self._stopping.is_set() or self._loop is None:
+            return None
+        self._work = False
+        self._refilling = True
+        asked = self._loop.time()
+        self._last_claim = asked
+        claim_bytes = self._claim_prefix + f"{count}}}".encode("ascii")
+
+        def receive(jobs: list[Claim] | None) -> None:
+            self._refilling = False
+            if jobs is None or len(jobs) == count:
+                self._work = True
+            if jobs:
+                self._start_jobs(jobs, asked)
+            self._wake.set()
+
+        return claim_bytes, receive
+
     async def _claim_loop(self) -> None:
         loop = asyncio.get_running_loop()
+        self._loop = loop
         failures = 0
-        last = 0.0
+        wait_failures = 0
+        reported_wait = False
+        retry_wait_at = 0.0
         while not self._stopping.is_set():
             free = self._concurrency - self.running
-            if not free or not self._work:
+            idle = not self._work and not self._runs and self._poll >= min(3.0, self._lease_ms / 4000)
+            wait = idle and loop.time() >= retry_wait_at
+            if not free or (not self._work and not wait):
                 self._wake.clear()
+                deadline: float | None = None
+                if free:
+                    poll_at = self._last_claim + self._poll
+                    deadline = min(poll_at, retry_wait_at) if idle else poll_at
                 try:
-                    async with asyncio.timeout_at(last + self._poll if free else None):
+                    async with asyncio.timeout_at(deadline):
                         await self._wake.wait()
                 except TimeoutError:
                     self._work = True
@@ -288,26 +371,41 @@ class AsyncWorker:
 
             self._work = False
             limit = min(free, 100)
-            body = wire.encode(
-                {"queues": self._queues, "limit": limit, "worker": self.name, "lease_ms": self._lease_ms}
-            )
-            last = loop.time()
+            body = self._claim_prefix + f"{limit}}}".encode("ascii")
+            asked = loop.time()
+            self._last_claim = asked
+            path = "/v1/next" if wait else "/v1/claim"
             try:
+                self._waiting = wait
                 answer = await self._http.request(
-                    "POST", "/v1/claim", body, retries=0, timeout=min(10, self._lease_ms / 1000)
+                    "POST", path, body, retries=0, timeout=min(10, self._lease_ms / 1000)
                 )
                 jobs = wire.items(answer, "jobs", wire.claim)
                 if len(jobs) > limit:
                     raise wire.unexpected("no more than the requested number of jobs")
                 failures = 0
-                for job in jobs:
-                    run = Run(self._http, job, self._lease_ms, last)
-                    self._runs[run] = asyncio.create_task(self._execute(run))
+                if wait:
+                    wait_failures = 0
+                    reported_wait = False
+                elif wait_failures == 2:
+                    retry_wait_at = loop.time() + 55.0 + backoff(0, 10.0, 10.0)
+                    wait_failures = 0
+                if jobs:
+                    self._start_jobs(jobs, asked)
                 if len(jobs) == limit:
                     self._work = True
             except SystoleError as error:
-                if not failures:
+                if wait and self._stopping.is_set():
+                    return
+                if wait and (error.status == 404 or error.code == "overloaded"):
+                    retry_wait_at = float("inf") if error.status == 404 else loop.time() + 60.0
+                    wait_failures = 0
+                    continue
+                if not failures and not (wait and reported_wait):
                     self._report(error)
+                if wait:
+                    reported_wait = True
+                wait_failures = wait_failures + 1 if wait else 0
                 self._work = True
                 try:
                     async with asyncio.timeout(backoff(failures, 0.25, 15)):
@@ -315,6 +413,8 @@ class AsyncWorker:
                 except TimeoutError:
                     pass
                 failures += 1
+            finally:
+                self._waiting = False
 
     async def _handle(self, run: Run) -> object:
         job = run.job
@@ -323,11 +423,12 @@ class AsyncWorker:
             raise JobError(f"No handler for {job.name!r}")
         validator = self._validators.get(job.name)
         payload = wire.validate(validator, job.payload) if validator is not None else job.payload
-        if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None)):
+        kind = self._handler_kind.get(job.name, 0)
+        if kind == 1:
             return await cast(AsyncHandler, fn)(payload, AsyncContext(run))
         # A plain decorator can return a coroutine while hiding the async function.
         invoke: Callable[[], object]
-        if inspect.iscoroutinefunction(inspect.unwrap(fn)):
+        if kind == 2:
             invoke = partial(cast(AsyncHandler, fn), payload, AsyncContext(run))
         else:
             invoke = partial(cast(Handler, fn), payload, Context(run))
@@ -343,12 +444,13 @@ class AsyncWorker:
             if self._stopping.is_set():
                 await run.write("wait", timeout_ms=1)
                 return
-            try:
-                # The answer to the claim may have taken longer than the lease.
-                await run.confirm()
-            except WorkerStoppedError:
-                await run.write("wait", timeout_ms=1)  # The handler never started.
-                return
+            if run.ended is not None or run.reason is not None or run.expired:
+                try:
+                    # The answer to the claim may have taken longer than the lease.
+                    await run.confirm()
+                except WorkerStoppedError:
+                    await run.write("wait", timeout_ms=1)  # The handler never started.
+                    return
             if self._tracing is not None:
                 run.span = self._tracing.attempt(run.job, self.name, self._http.server)
             await self._finish(run)
@@ -373,8 +475,10 @@ class AsyncWorker:
             if run.span is not None:
                 cancelled = isinstance(run.ended, JobCancelledError)
                 run.span.end(run.outcome or ("cancelled" if cancelled else "lease_lost"), run.failure)
-            run.close(LeaseLostError("The worker released the job"))
+            run.close(_RELEASED_REASON)
             del self._runs[run]
+            if not self._runs:
+                self._clear_lease_timer()
             self._wake.set()
 
     async def _finish(self, run: Run) -> None:
@@ -397,7 +501,10 @@ class AsyncWorker:
         # Not later: a shutdown from here on didn't cause the error.
         told_to_stop = isinstance(run.reason, WorkerStoppedError)
 
-        async with run.parking:
+        if run._parking is not None:
+            async with run._parking:
+                run.settling = True
+        else:
             run.settling = True
         if isinstance(run.ended, Parked):
             raise SwallowedParkError("Handler continued after parking. Its result was ignored.") from failure

@@ -5,9 +5,9 @@ from dataclasses import dataclass
 from typing import Generic, TypeVar
 
 from ._http import Transport, backoff
-from ._wire import enqueued, enqueued_many, fields, refusal, unexpected
+from ._wire import claim, enqueued, enqueued_many, fields, items as wire_items, refusal, unexpected
 from .errors import LeaseLostError, SystoleError
-from .models import Enqueued
+from .models import Claim, Enqueued
 
 T = TypeVar("T")
 
@@ -19,8 +19,11 @@ class Item(Generic[T]):
     over: Callable[[], bool]
 
 
-def _body(items: list[Item[T]]) -> bytes:
-    return b'{"jobs":[' + b",".join(item.body for item in items) + b"]}"
+def _body(items: list[Item[T]], claim_body: bytes | None = None) -> bytes:
+    joined = b",".join(item.body for item in items)
+    if claim_body is not None:
+        return b'{"jobs":[' + joined + b'],"claim":' + claim_body + b"}"
+    return b'{"jobs":[' + joined + b"]}"
 
 
 def _reject(items: Iterable[Item[T]], error: Exception) -> None:
@@ -123,28 +126,66 @@ def enqueuer(http: Transport, keyed: bool) -> Batch[Enqueued]:
     return Batch(send, 4)
 
 
-def completer(http: Transport, timeout: float) -> Batch[None]:
+RefillCallback = Callable[[int], tuple[bytes, Callable[[list[Claim] | None], None]] | None]
+
+
+def completer(http: Transport, timeout: float, refill: RefillCallback | None = None) -> Batch[None]:
+    supported = refill is not None
+
     async def send(batch: list[Item[None]], unsure: bool = False) -> None:
+        nonlocal supported
         failures = 0
         while batch:
+            next_refill = refill(len(batch)) if (supported and refill is not None and not unsure) else None
             try:
-                answer = await http.request("POST", "/v1/complete", _body(batch), retries=0, timeout=timeout)
+                if next_refill is not None:
+                    claim_bytes, receive = next_refill
+                    try:
+                        answer = await http.request(
+                            "POST", "/v1/complete", _body(batch, claim_bytes), retries=0, timeout=timeout
+                        )
+                    except SystoleError as exc:
+                        receive(None)
+                        if not exc._bad_request and exc.code != "forbidden":
+                            raise
+                        if exc.code == "invalid":
+                            supported = False
+                        next_refill = None
+                        answer = await http.request("POST", "/v1/complete", _body(batch), retries=0, timeout=timeout)
+                else:
+                    answer = await http.request("POST", "/v1/complete", _body(batch), retries=0, timeout=timeout)
                 results = answer.get("results")
                 if not isinstance(results, list) or len(results) != len(batch):
                     raise unexpected("one result per completion")
+                all_ok = True
                 for value, item in zip(results, batch, strict=True):
                     if item.future.done():
+                        if fields(value).get("ok") is not True:
+                            all_ok = False
                         continue
                     if fields(value).get("ok") is True:
                         item.future.set_result(None)
                     else:
+                        all_ok = False
                         error = refusal(value)
                         if unsure and error.code == "lease_lost":
                             item.future.set_result(None)
                         else:
                             item.future.set_exception(error)
+                if next_refill is not None:
+                    _, receive = next_refill
+                    if "jobs" in answer and answer["jobs"] is not None:
+                        jobs = wire_items(answer, "jobs", claim)
+                        if len(jobs) > len(batch) or not all_ok:
+                            receive(None)
+                            raise unexpected("a matching refill claim")
+                        receive(jobs)
+                    else:
+                        receive(None)
                 return
             except SystoleError as exc:
+                if next_refill is not None:
+                    next_refill[1](None)
                 if not exc.outcome_unknown and exc.code != "overloaded":
                     if len(batch) > 1 and exc._bad_request:
                         half = len(batch) // 2

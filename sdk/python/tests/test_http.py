@@ -506,6 +506,8 @@ class Fake(unittest.IsolatedAsyncioTestCase):
             if req.path == "/v1/claim":
                 jobs = [claim(1), claim(2)] if self.calls[req.path] == 1 else []
                 return web.json_response({"jobs": jobs})
+            if req.path == "/v1/next":
+                return refused("not_found", 404)
             if req.path.endswith("/heartbeat"):
                 return web.json_response({"cancelled": False})
             if req.path.endswith("/steps/time"):
@@ -921,3 +923,58 @@ class Units(unittest.IsolatedAsyncioTestCase):
         finally:
             srv.close()
             await srv.wait_closed()
+
+    async def test_worker_refill_and_waiting_claim_fallback(self) -> None:
+        # Verify combined complete+claim refill falls back on 400 invalid and /v1/next falls back on 404.
+        calls: Counter[str] = Counter()
+        refill_attempts = 0
+        next_attempts = 0
+        done = asyncio.Event()
+        seen: list[int] = []
+
+        async def route(req: web.Request) -> web.StreamResponse:
+            nonlocal refill_attempts, next_attempts
+            calls[req.path] += 1
+            if req.path == "/v1/events":
+                resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await resp.prepare(req)
+                await resp.write(b": hi\n\n")
+                await done.wait()
+                return resp
+            body = await req.json()
+            if req.path == "/v1/next":
+                next_attempts += 1
+                return refused("not_found", 404)
+            if req.path == "/v1/claim":
+                n = calls["/v1/claim"]
+                return web.json_response({"jobs": [claim(n)] if n <= 2 else []})
+            if req.path == "/v1/complete":
+                if "claim" in body:
+                    refill_attempts += 1
+                    return refused("invalid", 400)
+                return web.json_response({"results": [{"ok": True} for _ in body["jobs"]]})
+            return refused("not_found", 404)
+
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", route)
+        srv = TestServer(app)
+        await srv.start_server()
+        try:
+            async with AsyncClient(str(srv.make_url("/")), token="test") as client:
+                worker = AsyncWorker(client, ["test"], concurrency=1)
+
+                @worker.handler("test")
+                async def handle(value: int, ctx: AsyncContext) -> int:
+                    seen.append(value)
+                    if len(seen) == 2:
+                        done.set()
+                    return value
+
+                async with worker:
+                    await asyncio.wait_for(done.wait(), 5)
+                    await asyncio.sleep(0.05)
+                self.assertEqual(seen, [1, 2])
+                self.assertEqual(refill_attempts, 1)
+                self.assertLessEqual(next_attempts, 1)
+        finally:
+            await srv.close()

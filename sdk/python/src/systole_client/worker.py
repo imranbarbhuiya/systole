@@ -124,6 +124,7 @@ class AsyncWorker:
         self._sync_done_lock = threading.Lock()
         self._sync_done_wake = False
         self._sync_threads: list[threading.Thread] = []
+        self._sync_idle = threading.Semaphore(0)
         self._sync_waiters: dict[Run, asyncio.Future[object]] = {}
         self._claim_prefix = wire.encode({"queues": self._queues, "worker": self.name, "lease_ms": self._lease_ms})[:-1] + b',"limit":'
         self._refilling = False
@@ -338,6 +339,7 @@ class AsyncWorker:
         _active_worker.set(self)
         work = self._sync_work
         lock = self._sync_done_lock
+        idle = self._sync_idle
         loop = self._loop
         assert loop is not None
         while True:
@@ -362,10 +364,11 @@ class AsyncWorker:
                         loop.call_soon_threadsafe(self._drain_sync_done)
                     except RuntimeError:
                         pass
+            idle.release()
 
     def _submit_sync(self, run: Run, invoke: Callable[[], object], ctx_vars: ContextVars | None) -> None:
         self._sync_work.put((run, invoke, ctx_vars))
-        if len(self._sync_threads) < self._concurrency and len(self._sync_threads) < len(self._runs):
+        if not self._sync_idle.acquire(blocking=False) and len(self._sync_threads) < self._concurrency:
             t = threading.Thread(
                 target=self._sync_worker_loop,
                 name=f"systole-job-{len(self._sync_threads)}",
@@ -378,6 +381,7 @@ class AsyncWorker:
         for _ in self._sync_threads:
             self._sync_work.put(None)
         self._sync_threads.clear()
+        self._sync_idle = threading.Semaphore(0)
 
     def _release_run(self, run: Run) -> None:
         run.close(LeaseLostError("The worker released the job"))

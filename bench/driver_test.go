@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"bufio"
+	"strings"
+	"testing"
+)
 
 func TestRejectsDuplicate(t *testing.T) {
 	o.N = 2
@@ -29,4 +33,15 @@ func TestDamagedBody(t *testing.T) {
 		}
 	}()
 	handleRaw([]byte("\x00"))
+}
+
+func TestReadAnswer(t *testing.T) {
+	in := bufio.NewReader(strings.NewReader(
+		"HTTP/1.1 201 Created\r\ncontent-length: 2\r\n\r\n{}HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy"))
+	if status, body := readAnswer(in); status != 201 || string(body) != "{}" {
+		t.Fatalf("%d %q", status, body)
+	}
+	if status, body := readAnswer(in); status != 503 || string(body) != "busy" {
+		t.Fatalf("%d %q", status, body)
+	}
 }

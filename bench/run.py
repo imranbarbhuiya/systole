@@ -13,7 +13,7 @@ import time
 import traceback
 from pathlib import Path
 
-from store import SETTINGS as cfg, Store, docker, prepare, size
+from store import SETTINGS as cfg, SUITES, Store, docker, prepare, size
 
 aux = cfg["auxConcurrency"]
 timeout = cfg["timeout"]
@@ -55,15 +55,18 @@ def timings(s, profile, rng):
     cases = list(cfg["concurrency"])
     if not s.config.get("singleOnly"):
         cases.append("batch")
+    if s.tool in cfg["clients"]:
+        cases.append("full")
     rng.shuffle(cases)
     results = {}
     for case in cases:
-        batch = cfg["batch"] if case == "batch" else 1
-        c = 1 if case == "batch" else case
+        batch = cfg["batch"] if case in ("batch", "full") else 1
+        c = {"batch": 1, "full": cfg["full"]["producers"]}.get(case, case)
+        slots = {"batch": aux, "full": cfg["full"]["slots"]}.get(case, case)
         if n % batch or warm % batch:
             raise ValueError("job counts must be multiples of batch size")
         producer = s.run("put", n + warm, c, batch=batch, warm=warm)
-        worker = s.run("work", n + warm, c if batch == 1 else aux)
+        worker = s.run("work", n + warm, slots)
         results[str(case)] = dict(producer=producer, worker=worker)
     return results
 
@@ -134,6 +137,7 @@ def main():
     parser.add_argument("--official", action="store_true")
     parser.add_argument("--seed", type=int, default=secrets.randbits(52))
     parser.add_argument("--out", type=Path, default=Path("out"))
+    parser.add_argument("--suite", choices=SUITES, default="tools")
     parser.add_argument("tools", nargs="*")
     args = parser.parse_args()
     mode = "official" if args.official else "quick"
@@ -141,14 +145,15 @@ def main():
         parser.error("official runs require a manual workflow dispatch with all tools")
     profile = cfg[mode]
     rng = random.Random(args.seed)
-    tools = args.tools or [k for k, v in cfg["tools"].items() if v.get("enabled", True)]
+    specs = SUITES[args.suite]
+    tools = args.tools or [k for k, v in specs.items() if v.get("enabled", True)]
     args.out.mkdir(parents=True, exist_ok=False)
-    meta = dict(mode=mode, seed=args.seed, config=cfg, tools=tools, host=metadata(),
+    meta = dict(suite=args.suite, mode=mode, seed=args.seed, config=cfg, tools=tools, host=metadata(),
                 server_sha=os.getenv("SERVER_SHA"), run=os.getenv("GITHUB_RUN_ID"), command="python3 run.py " +
-                ("--official " if args.official else "") + f"--seed {args.seed} " + " ".join(args.tools))
+                ("--official " if args.official else "") + ("--suite clients " if args.suite == "clients" else "") + f"--seed {args.seed} " + " ".join(args.tools))
     (args.out / "host.json").write_text(json.dumps(meta, indent=2))
     images, sizes = {}, {}
-    for store in sorted({cfg["tools"][t]["store"] for t in tools}):
+    for store in sorted({specs[t]["store"] for t in tools}):
         print("Preparing", store, flush=True)
         images[store] = prepare(store)
         sizes[store] = size(store, images[store])
@@ -157,17 +162,18 @@ def main():
         order = rng.sample(tools, len(tools))
         for index, tool in enumerate(order):
             print(f"Run {trial} • {tool}", flush=True)
-            store = cfg["tools"][tool]["store"]
+            store = specs[tool]["store"]
             s = Store(tool, images[store])
             result = dict(tool=tool, trial=trial, position=index, size=sizes[store])
             try:
                 with s.running():
                     result["timings"] = timings(s, profile, rng)
                     result["pickup"] = pickup(s, profile)
-                with s.running():
-                    result["resources"] = resources(s, profile)
-                with s.running():
-                    result["crash"] = crash(s, profile)
+                if args.suite == "tools":
+                    with s.running():
+                        result["resources"] = resources(s, profile)
+                    with s.running():
+                        result["crash"] = crash(s, profile)
             except Exception as error:
                 failed = True
                 result["error"] = type(error).__name__

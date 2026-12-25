@@ -1,6 +1,11 @@
 # Queue benchmark
 
-Run **Queue benchmarks** manually in Actions for the five-round comparison on a single `ubuntu-24.04` runner. Download `queue-results` for host and version metadata, the random seed, arguments, one JSON file per system per round, raw pickup samples in microseconds, memory samples in KiB, crash IDs and seven Markdown tables. The job summary contains the same tables. Manual dispatch requires the workflow on the default branch.
+Run **Queue benchmarks** manually in Actions for the five-round comparison. It has two suites, each on one `ubuntu-24.04` runner of its own:
+
+- `tools` compares Systole with other job systems. Each is measured through a client its users would use.
+- `clients` measures one Systole server through plain HTTP, which shows the server by itself, and through each of its own clients.
+
+Compare numbers within a suite only. Download `queue-results-tools` and `queue-results-clients` for host and version metadata, the random seed, arguments, one JSON file per system per round, raw pickup samples in microseconds, memory samples in KiB, crash IDs and the Markdown tables. The job summary contains the same tables. Manual dispatch requires the workflow on the default branch.
 
 A push touching `bench/**` on the `bench` branch runs one quick validation round. It uses 2,000 measured enqueues per case and 500 finished jobs for disk. **Do not use it to rank systems.** It catches integration errors, including version and protocol mismatches.
 
@@ -15,6 +20,15 @@ go build -mod=readonly -o driver .
 go test -p 2 .
 python3 run.py --out out
 python3 report.py out
+```
+
+The `clients` suite also needs the Python and Rust clients:
+
+```sh
+uv venv -p 3.14 .venv && uv pip install -p .venv/bin/python -r requirements.txt ../sdk/python
+cargo build --release --locked --manifest-path rust/Cargo.toml
+python3 run.py --suite clients --out out/clients
+python3 report.py out/clients
 ```
 
 For a short targeted check use e.g. `python3 run.py --seed 7 --out out/redis bullmq bullmq-aof`. Use a new output directory each time. To render an extracted artifact, pass its directory to `report.py`. The workflow runs `python3 run.py --official` on dispatch. Each report records the equivalent seeded command. The seed orders systems independently within each round and shuffles the concurrency and bulk cases.
@@ -33,7 +47,23 @@ All workload knobs, store images, durability modes and worker overrides are in [
 | beanstalkd 1.13, go-beanstalk 0.2.0 | Put, single only | One connection per lane, Reserve and Delete |
 | Systole, provisional build | `enqueue` and `enqueueMany` of [our TypeScript client](../sdk/typescript), which puts jobs added at the same time into one request | `Worker` with the given concurrency. Wait until the server counts no unfinished jobs. |
 
-Actions builds the ref in `tools.systole.ref` using Blood 0.0.20 and records its resolved commit in `host.json`. Use that SHA to reproduce a particular run. For local tests, first build the Linux binary for the Docker architecture with `blood build systole.app.main -o systole` at that revision and place it at `bench/systole`. To exercise only the HTTP adapter use `python3 run.py --out out/http systole`.
+Actions builds the ref in `tools.systole.ref` using Blood 0.0.20 and records its resolved commit in `host.json`. Use that SHA to reproduce a particular run. For local tests, first build the Linux binary for the Docker architecture with `blood build systole.app.main -o systole` at that revision and place it at `bench/systole`. To run only Systole use `python3 run.py --out out/systole systole`.
+
+## One server, every client
+
+| Name | What drives the server |
+|---|---|
+| `http` | [A load generator in Go](http.go) that only frames requests on kept connections. Adding uses one connection per producer. Finishing uses one connection per 100 slots, which finishes all jobs it holds and claims as many in the same request. |
+| `typescript` | The same as Systole in the other suite, on Node 24 |
+| `python` | [`AsyncClient` and `AsyncWorker`](driver.py) on CPython 3.14 |
+| `python-threads` | `Client` and `Worker`, the blocking ones, with one thread per producer and a plain function as the handler |
+| `rust` | [The Rust client](rust/src/main.rs) on Tokio's multi-threaded runtime |
+
+The jobs, cases and checks are those of the other suite, without the disk, memory and crash runs. One case is added: four producers sending batches of 100, then a worker with 400 slots.
+
+`http` is not an upper limit for the clients. They put jobs added at the same time into one request, and it sends one request for each, so a client can add more jobs per second than plain requests do.
+
+Server CPU is the processor time of the server's container, over all jobs including the warm-up. Client CPU is that of the producer or worker process after its warm-up. Both are read from the kernel, so they say more than jobs per second about work that waits for the disk. The load generator and the clients share four virtual processors with the server.
 
 ## Reading the tables
 
@@ -45,7 +75,7 @@ Actions builds the ref in `tools.systole.ref` using Blood 0.0.20 and records its
 6. **Size.** Sum compressed registry layer sizes for the runner architecture, and report Docker image inspect Size for installed images. Count the whole Redis or Postgres image even if already present. Faktory includes Redis. For standalone programs measure gzip and raw executable bytes, excluding the harness container. Excludes application runtimes, client libraries, shared-layer savings and data volumes. Images include a base OS so the two packaging formats differ.
 7. **Crash.** On a fresh store with no consumers, trigger Docker SIGKILL during a continuous sequence of single enqueues after 1,000 confirmations. Kill the entire container including any embedded store, record all further positive responses through disconnect, restart the same container, drain, and compare IDs. An unacknowledged in-flight job may survive. A recovered beanstalkd job whose body is unreadable counts as damaged, and as missing too if it was confirmed. **SIGKILL leaves the OS page cache intact and does not simulate power loss.** Timing relative to periodic snapshots matters. Zero missing jobs cannot establish a durability guarantee.
 
-Values are medians of per-run metrics with minimum and maximum. 🏆 marks the best median of a column. If that system lost confirmed jobs in the crash test, 🛡️ marks the best one that lost none. Hosted CPU, disk, caching and scheduling vary. Compare within one artifact. The JSON body carries an integer ID, microsecond timestamp and fixed padding for about 200 bytes. Client envelopes differ. Every system is measured through a client its users would use, in Node or Go, so a number can be the client's limit and not the server's. The tables for v0.1.0 used a hand-written HTTP client for Systole instead of its own. Redis RESP, Postgres wire protocol, Faktory and beanstalkd commands, and HTTP JSON have different costs.
+Values are medians of per-run metrics with minimum and maximum. 🏆 marks the best median of a column. If that system lost confirmed jobs in the crash test, 🛡️ marks the best one that lost none. Hosted CPU, disk, caching and scheduling vary. Compare within one artifact. The JSON body carries an integer ID, microsecond timestamp and fixed padding for about 200 bytes. Client envelopes differ. Every system is measured through a client its users would use, in Node or Go, so a number can be the client's limit and not the server's. The server CPU table leaves the client out, but some systems do more of the work in the client than others. The tables for v0.1.0 used a hand-written HTTP client for Systole instead of its own. Redis RESP, Postgres wire protocol, Faktory and beanstalkd commands, and HTTP JSON have different costs.
 
 [Redis snapshots and AOF](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/), [Postgres synchronous commits](https://www.postgresql.org/docs/current/runtime-config-wal.html), [Faktory's Redis configuration](https://github.com/contribsys/faktory/blob/v1.10.0/storage/redis.go), [beanstalkd binlog sync](https://github.com/beanstalkd/beanstalkd/blob/v1.13/doc/beanstalkd.ronn) and SQLite FULL have different persistence boundaries. Postgres-backed queues can share transactions with application data. BullMQ supports [parent-child flows](https://docs.bullmq.io/guide/flows). Systole lacks these integrations. The no-op workload assigns no value to them, retention, scheduling or operational features.
 

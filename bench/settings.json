@@ -2,6 +2,7 @@
   "official": {"runs": 5, "jobs": 5000, "warm": 500, "latency": 2000, "disk": 100000, "crashAfter": 1000},
   "quick": {"runs": 1, "jobs": 2000, "warm": 500, "latency": 1000, "disk": 500, "crashAfter": 50},
   "concurrency": [1,16,64],
+  "full": {"producers": 4, "slots": 400},
   "batch": 100,
   "rate": 200,
   "auxConcurrency": 16,
@@ -33,9 +34,16 @@
     "bullmq-aof": {"store":"redis", "cmd":["redis-server","--appendonly","yes","--appendfsync","always"], "flush":"Redis AOF fsync always"},
     "pg-boss": {"store":"postgres", "flush":"Postgres synchronous_commit=on, fsync=on"},
     "graphile": {"store":"postgres", "flush":"Postgres synchronous_commit=on, fsync=on"},
-    "river": {"store":"postgres", "go":true, "flush":"Postgres synchronous_commit=on, fsync=on"},
-    "faktory": {"store":"faktory", "go":true, "cmd":["/faktory","-b","0.0.0.0:7419","-d","/data"], "flush":"Embedded Redis RDB save 120 1 / 30 5"},
-    "beanstalkd": {"store":"beanstalkd", "go":true, "singleOnly":true, "cmd":["/beanstalkd","-l","0.0.0.0","-b","/data","-f","0"], "flush":"Binlog fsync every write"},
+    "river": {"store":"postgres", "command":["./driver"], "flush":"Postgres synchronous_commit=on, fsync=on"},
+    "faktory": {"store":"faktory", "command":["./driver"], "cmd":["/faktory","-b","0.0.0.0:7419","-d","/data"], "flush":"Embedded Redis RDB save 120 1 / 30 5"},
+    "beanstalkd": {"store":"beanstalkd", "command":["./driver"], "singleOnly":true, "cmd":["/beanstalkd","-l","0.0.0.0","-b","/data","-f","0"], "flush":"Binlog fsync every write"},
     "systole": {"store":"systole", "ref":"main", "cmd":["/systole","serve","--addr","0.0.0.0:7717","--data","/data/systole.db"], "flush":"SQLite synchronous=FULL"}
+  },
+  "clients": {
+    "http": {"command": ["./driver"]},
+    "typescript": {"adapter": "systole"},
+    "python": {"command": [".venv/bin/python", "driver.py"]},
+    "python-threads": {"command": [".venv/bin/python", "driver.py"]},
+    "rust": {"command": ["rust/target/release/driver"]}
   }
 }

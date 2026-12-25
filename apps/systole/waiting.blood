@@ -77,6 +77,8 @@ priv fn deliver_claims(door: Door, mut waits: Waiting, move claims: Vec<Option<s
         }
         i += 1
     }
+    // Publish the actual number left, including after a refusal or a close.
+    door.parked.store(waits.line.len_linear(),.Release)
 }
 
 priv fn expire_claims(door: Door, mut waits: Vec<WaitingClaim>) -> u64 needs { Hints, std.sys.Clock } {
@@ -94,6 +96,9 @@ priv fn expire_claims(door: Door, mut waits: Vec<WaitingClaim>) -> u64 needs { H
             waits.push_linear(move w)
         }
     }
-    if closed { Hints.offer(systole.core.Changes { ready: [], jobs: [] }) }
+    if closed {
+        door.parked.store(waits.len_linear(),.Release)
+        Hints.offer(systole.core.Changes { ready: [], jobs: [] })
+    }
     delay
 }

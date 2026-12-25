@@ -228,7 +228,7 @@ priv fn write_loop(stats: std.sync.Mutex<Stats>, hints: std.sync.Channel<bool>, 
     needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails { sql.Error }
 {
     let waits = Waiting { line: Vec.new_linear<WaitingClaim>() }
-    defer stop_waits(move waits)
+    defer { door.parked.store(0,.Release); stop_waits(move waits) }
     let deadline = now_ms()
     // Short waits for disconnected clients must not restart this second.
     let tick_by = 0u64

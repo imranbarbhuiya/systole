@@ -225,6 +225,34 @@ test "a close during commit returns the attempt before expiry and cannot undo a 
     }
 }
 
+test "the reactor counts only claims still parked with the writer" {
+    provide { std.sys.Host, sql.sqlite.Memory, SystemZones, IgnoreHints } {
+        durable()?
+        systole.core.migrate()?
+        let door = open_door("main")?
+        defer close_door(move door)
+        let waits = Waiting { line: Vec.new_linear<WaitingClaim>() }
+        defer stop_waits(move waits)
+        let reply = std.sync.Channel.new<systole.core.Reply>(4)
+        defer reply.release()
+        for _ in 0..3 { waits.line.push_linear(waiting_for_q(reply)) }
+        deliver_claims(door,mut waits,[.None,.None,.None])
+        assert door.parked.load(.Acquire) == 3
+        deliver_claims(door,mut waits,[.Some(.Claimed([])),.None,.Some(.Refused(.NotFound))])
+        assert door.parked.load(.Acquire) == 1
+        let _ = expire_claims(door,mut waits.line)
+        assert door.parked.load(.Acquire) == 0
+        std.sync.Mutex.with(door.waiting, |mut live: std.Map<u64,bool>| { live.insert(7,true) })
+        let expired = waiting_for_q(reply)
+        expired.until = 0
+        waits.line.push_linear(move expired)
+        deliver_claims(door,mut waits,[.None])
+        assert door.parked.load(.Acquire) == 1
+        let _ = expire_claims(door,mut waits.line)
+        assert door.parked.load(.Acquire) == 0
+    }
+}
+
 priv layer Backwards(turns: std.sync.Atomic<u64>): std.sys.Clock needs { std.sys.Clock } {
     fn now() -> u64 { if turns.load(.Acquire) == 0 { 0 } else { 1_000_000_000 } }
     fn wall() -> std.time.Timestamp {

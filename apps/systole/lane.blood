@@ -91,7 +91,7 @@ priv layer Lane(reads: std.sync.Channel<Work>, lists: std.sync.Channel<Work>, wr
         // Avoid waking a decoder for a small request on an otherwise quiet
         // reactor. Leave complex operations and bursts with the worker pool.
         let route = meta.route_id
-        if mutations.in_flight() < 2 && req.body_bytes().len() <= 1024 &&
+        if mutations.in_flight().saturating_sub(door.parked.load(.Acquire)) < 2 && req.body_bytes().len() <= 1024 &&
            (route == ENQUEUE || route == CLAIM || route == NEXT || route == COMPLETE || route == COMPLETE_MANY) {
             let job = mutations.try_submit(conn) catch { err => return .Err((err, move req)) }
             decode_and_send(Work { route, req, job },ch,handle,door,bell,tls)

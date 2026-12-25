@@ -23,7 +23,7 @@ HTTP reactor ── worker threads ── ops channel ──> writer (one thread
 readers (read-only SQLite connections) answer GETs, and lists for app tokens on one of their own
 ```
 
-For an enqueue, claim or completion of at most 1,024 body bytes, the reactor can decode the request itself and submit it directly to the writer when fewer than two mutations are in flight. It uses the same authentication, validation and offload slots as the decoder threads. Larger requests and bursts go through those threads.
+For an enqueue, claim or completion of at most 1,024 body bytes, the reactor can decode the request itself and submit it directly to the writer when fewer than two mutations are in flight, excluding claims parked with the writer. Parked claims still count against the admission limit. It uses the same authentication, validation and offload slots as the decoder threads. Larger requests and bursts go through those threads.
 
 **Group commit.** The writer takes one op, then everything already queued (up to 512), and commits them together. One flush pays for the whole group. It never sleeps to make a group bigger.
 

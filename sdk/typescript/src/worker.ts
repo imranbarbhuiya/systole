@@ -120,7 +120,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
    * Stops claiming, and resolves when the running jobs are done. After `timeoutMs` (default 25 s) it
    * aborts their `ctx.signal`, gives them one more second and lets go of the rest, which run again
    * elsewhere once their lease ends, or are `held` with `onLost: "hold"`.
-   * An idle claim can take up to another quarter of a lease, at most three seconds.
+   * An idle claim can take up to another quarter of a lease, at most three seconds, or ten if the server hangs.
    */
   stop(options: { timeoutMs?: number } = {}): Promise<void> {
     this.#stopped ??= this.#stop(options.timeoutMs ?? 25_000);

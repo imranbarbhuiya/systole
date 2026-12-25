@@ -204,18 +204,20 @@ test "a close during commit returns the attempt before expiry and cannot undo a 
         let reply = std.sync.Channel.new<systole.core.Reply>(1)
         defer reply.release()
         let g = systole.core.Group.new(123)
-        let _ = g.apply(.Enqueue([systole.core.NewJob { queue: "q", on_lost: .Hold, max_attempts: 1 }]))?
-        let claim = systole.core.Op.Claim { queues: ["q"], limit: 1, worker: "w", lease_ms: 1_000 }
+        let _ = g.apply(.Enqueue([systole.core.NewJob { queue: "q", on_lost: .Hold, max_attempts: 1 }, systole.core.NewJob { queue: "q", max_attempts: 1 }]))?
+        let claim = systole.core.Op.Claim { queues: ["q"], limit: 2, worker: "w", lease_ms: 1_000 }
         let assigned = g.apply(claim.clone())?
         let _ = g.finish()?
         // The connection is no longer in the live set when the reply is ready.
         waits.line.push_linear(waiting_for_q(reply))
         deliver_claims(door,mut waits,[.Some(move assigned)])
-        assert waits.missed.len() == 1
+        assert waits.missed.len() == 2
         let old = waits.missed[0]
         let sweep = systole.core.Sweep.new()
         let _ = tick(counts,wake,ring,2_000,.{},mut sweep,door,mut waits)?
-        assert systole.core.find_job(1)? is .Some(d) && d.job.state is .Ready && d.job.attempt == 0 && d.attempts.is_empty()
+        for id in 1i64..3 {
+            assert systole.core.find_job(id)? is .Some(d) && d.job.state is .Ready && d.job.attempt == 0 && d.attempts.is_empty()
+        }
         let next = systole.core.Group.new(2_001)
         let _ = next.apply(move claim)?
         let _ = next.finish()?

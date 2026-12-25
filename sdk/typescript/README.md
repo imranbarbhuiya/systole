@@ -2,7 +2,7 @@
 
 The TypeScript client and worker for [Systole](https://github.com/imranbarbhuiya/systole), a background job server. For Node 22+, Bun and Deno. No dependencies.
 
-On Node, plain HTTP calls use `node:http` when available. HTTPS and event streams still use `fetch`, which can be slow on Linux with Node 24.17 through 24.20. The client also uses `fetch` if you pass one or replace the global one after importing the SDK.
+On Node, plain HTTP calls use `node:http` when available. HTTPS and event streams still use `fetch`, which can be slow on Linux with Node 24.17 through 24.20. The client also uses `fetch` if you pass one or replace the global one after importing the SDK. If something replaced it earlier, such as a test's setup file or a tracer, or you set a global dispatcher, pass `fetch: globalThis.fetch`.
 
 ```sh
 npm install systole
@@ -115,7 +115,7 @@ It keeps one event stream open, claims when the server reports work, and never c
 
 `throw new JobError("no such user", { retry: false })` fails a job for good. `{ retryInMs: 60_000 }` picks the delay.
 
-An idle worker lets its open claim finish on stop and returns any jobs it gets without using an attempt. This can add up to a quarter of a lease, at most 3 seconds, even with `timeoutMs: 0`.
+An idle worker lets its open claim finish on stop and returns any jobs it gets without using an attempt. This can add up to a quarter of a lease, at most 3 seconds, even with `timeoutMs: 0`. If the server hangs, it takes up to 10 seconds.
 
 `stop({ timeoutMs })` lets running jobs finish, for 25 s by default. Then it aborts their signals. A handler that throws the signal's reason, as `fetch` does, puts its job back without using an attempt.
 

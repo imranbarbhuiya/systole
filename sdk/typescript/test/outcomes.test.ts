@@ -921,7 +921,7 @@ test("stop returns a late waiting claim without starting or spending an attempt"
   const { id } = await client.enqueue({ queue, name: "run", onLost: "hold" });
   await inState(client, id, "active");
   const stopped = worker.stop({ timeoutMs: 0 });
-  release();
+  setTimeout(release, 1_500); // Later than the grace that running handlers get.
   await stopped;
   assert.equal(ran, false);
   assert.equal(network.count("/wait"), 1);

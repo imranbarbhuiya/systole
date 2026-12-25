@@ -69,6 +69,8 @@ nav a[aria-current]{color:var(--ink);background:light-dark(#1c19170f,#ece8e514)}
 .btn.go.danger{background:var(--bad);color:var(--on);border-color:var(--bad)}
 .btn.sm{padding:.1rem .6rem;min-height:1.75rem;font-size:.86rem}
 .btn.bare{border-color:transparent;background:none;color:var(--mute)}.btn.bare:hover{color:var(--ink);background:var(--hover)}
+.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.btn .ic{width:15px;height:15px;margin:0 .45rem 0 -.1rem;color:var(--mute)}
 .btn:disabled{opacity:.5;cursor:default}
 .row{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}
 .row.end{justify-content:flex-end}
@@ -188,6 +190,8 @@ input[type=checkbox]{width:1rem;height:1rem;accent-color:var(--acc);margin:0;ver
 
 label.f{display:grid;gap:.25rem;color:var(--mute);font-weight:550;font-size:.9rem}
 input:not([type=checkbox]),select,textarea{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--edge);border-radius:var(--r);padding:.3rem .6rem;min-height:2.1rem;max-width:100%}
+select{appearance:none;font-weight:550;cursor:pointer;padding-right:1.9rem;text-overflow:ellipsis;background-repeat:no-repeat;background-position:right .6rem center;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='none' stroke='%23887d76' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4.5L6 8l3.5-3.5'/%3E%3C/svg%3E")}
+select:hover{border-color:var(--mute)}select option{background:var(--card);color:var(--ink);font-weight:400}
 textarea{font:13px/1.45 var(--mono);width:100%;resize:vertical;min-height:5.5rem}
 
 .job{container-type:inline-size}
@@ -221,10 +225,19 @@ dialog label.f>input,dialog label.f>select{width:100%}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:.7rem}
 .problem{color:var(--badt);font-weight:550}
 .check{display:flex;gap:.5rem;align-items:center}
-#toasts{position:fixed;left:50%;translate:-50% 0;bottom:1rem;z-index:20;display:grid;gap:.5rem;width:min(26rem,calc(100vw - 2rem))}
-.toast{padding:.5rem .6rem .5rem .9rem;display:flex;gap:.6rem;align-items:center;border-color:var(--edge);box-shadow:0 6px 24px #0003}
-.toast.bad{border-color:var(--bad)}
-.toast p{flex:1}
+#toasts{position:fixed;right:1.2rem;bottom:1.2rem;z-index:20;display:grid;gap:.5rem;justify-items:end;max-width:min(27rem,calc(100vw - 1.6rem))}
+.toast{display:flex;align-items:center;gap:.65rem;max-width:100%;padding:.45rem .45rem .45rem .8rem;min-height:2.75rem;border-radius:10px;background:var(--ink);color:var(--bg);font-weight:500;box-shadow:0 8px 28px #0004;transition:opacity .18s,translate .18s;--tone:light-dark(#5ccdbf,#00695c)}
+@starting-style{.toast{opacity:0;translate:0 .6rem}}
+.toast.bad{--tone:light-dark(#ff9aa0,#b01c25)}
+.toast p{flex:1;min-width:0;overflow-wrap:anywhere;padding-right:.35rem}
+.toast>.ic{color:var(--tone)}
+.toast.busy>.ic{animation:turn .9s linear infinite}
+@keyframes turn{to{rotate:1turn}}
+.toast a,.toast button{font:inherit;font-weight:600;color:inherit;background:none;border:0;border-radius:6px;padding:.25rem .55rem;min-height:1.85rem;display:inline-flex;align-items:center;white-space:nowrap;text-decoration:none;cursor:pointer}
+.toast a,.toast button:not(.x){color:var(--tone)}
+.toast a:hover,.toast button:hover{background:light-dark(#ffffff1f,#0000001a)}
+.toast .x{padding:.25rem;opacity:.7}.toast .x:hover{opacity:1}.toast .x .ic{width:16px;height:16px}
+.toast :focus-visible{outline-color:currentColor}
 footer{max-width:84.4rem;margin:0 auto;padding:0 1.2rem 2rem;color:var(--mute);font-size:.86rem}
 
 @media(max-width:999px){.pairs{grid-template-columns:minmax(0,1fr)}.find{order:4;max-width:none;flex-basis:100%;margin:0}.tools{margin-left:auto}}
@@ -257,6 +270,7 @@ td.act{padding-top:.45rem}
 .queues td:has(>.none){display:none}
 .two{grid-template-columns:1fr}
 }
+@media(max-width:560px){#toasts{right:.8rem;left:.8rem;bottom:.8rem;max-width:none;justify-items:stretch}}
 @media(max-width:400px){[data-conn=live] #conn{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}}
 @media(prefers-reduced-motion:reduce){*,::before,::after{animation-duration:0s!important;transition:none!important;scroll-behavior:auto!important}}
 @media(forced-colors:active){.st,.btn,.card{border:1px solid CanvasText}.dot,.sw,.hist li::before{forced-color-adjust:none}.jobs tr.on{outline:2px solid Highlight;outline-offset:-2px}}
@@ -384,13 +398,21 @@ function dialog({ title, body, ok = 'Save', danger, run }) {
 const confirmBox = (title, text, ok, danger = true) => dialog({ title, body: h('p', text), ok, danger });
 const field = (label, control) => h('label.f', label, control);
 
-function toast(text, { bad, link, sticky, action } = {}) {
-	const p = h('p', text, link && [' ', h('a', { href: link[1] }, link[0])]);
-	const el = h('div', { class: 'card toast' + (bad ? ' bad' : ''), role: bad ? 'alert' : null }, p,
-		action ? btn(action[0], action[1], 'sm') : btn('Dismiss', () => el.remove(), 'sm'));
+const ICON = { ok: 'M4.5 10.5l3.5 3.5 7.5-8', bad: 'M10 4.5v7M10 15.2v.3', busy: 'M10 3a7 7 0 1 0 7 7', close: 'M5 5l10 10M15 5L5 15', again: 'M15.5 6.5A6.6 6.6 0 1 0 16.6 11M16 3v4h-4' };
+const icon = (name) => s('svg.ic', { viewBox: '0 0 20 20', 'aria-hidden': 'true' }, s('path', { d: ICON[name] }));
+// `busy` stays until it is closed. A failure stays until somebody closes it. The rest goes by itself, but not while it is pointed at.
+function toast(text, { bad, link, busy, action } = {}) {
+	let timer;
+	const close = () => { clearTimeout(timer); el.remove(); }, stay = () => clearTimeout(timer), leave = () => { stay(); if (!busy && !bad) timer = setTimeout(close, 6000); };
+	const p = h('p', text);
+	const el = h('div', { class: 'toast ' + (busy ? 'busy' : bad ? 'bad' : 'ok'), role: bad ? 'alert' : null, onpointerenter: stay, onpointerleave: leave, onfocusin: stay, onfocusout: leave },
+		icon(busy ? 'busy' : bad ? 'bad' : 'ok'), p, link && h('a', { href: link[1], onclick: close }, link[0]),
+		action ? h('button', { type: 'button', onclick: action[1] }, action[0]) : h('button.x', { type: 'button', 'aria-label': 'Dismiss', title: 'Dismiss', onclick: close }, icon('close')));
 	$('#toasts').append(el);
-	if (!sticky && !bad) setTimeout(() => el.remove(), 7000);
-	return { set: (t) => (p.textContent = t), close: () => el.remove() };
+	const old = [...$('#toasts').children].filter((x) => x.matches('.ok'));
+	if (old.length > 3) old[0].remove();
+	leave();
+	return { set: (t) => (p.textContent = t), close };
 }
 const fail = (e) => toast(e.message, { bad: true });
 // Runs a user action and shows its refusal instead of losing it.
@@ -678,7 +700,7 @@ function block(label, text, cls = '') {
 // Runs `fn` over batches of ids, six at a time, with a count and a way to stop.
 async function many(verb, batches, fn) {
 	let ok = 0, refused = 0, stop = false, why = '';
-	const t = toast(verb + '…', { sticky: true, action: ['Stop', () => (stop = true)] });
+	const t = toast(verb + '…', { busy: true, action: ['Stop', () => (stop = true)] });
 	try {
 		for await (const ids of batches) {
 			let i = 0;
@@ -692,7 +714,7 @@ async function many(verb, batches, fn) {
 		}
 	} catch (e) { why = e.message; stop = true; }
 	t.close();
-	toast(`${verb}: ${num(ok)} done` + (refused ? `, ${num(refused)} refused (${why})` : '') + (stop ? ', stopped early' : ''), { bad: refused > 0 });
+	toast(`${plural(ok, 'job')} ${verb === 'Retrying' ? 'retried' : 'cancelled'}` + (refused ? `, ${num(refused)} refused (${why})` : '') + (stop ? ', stopped early' : ''), { bad: refused > 0 });
 	poke(true);
 }
 const post = (id, what) => api('POST', path('jobs', id, what));
@@ -769,7 +791,7 @@ function enqueueForm() {
 			if (key.value) body.unique_key = key.value;
 			if (hold.checked) body.on_lost = 'hold';
 			const r = await api('POST', '/v1/jobs', body);
-			toast(r.duplicate ? 'A job with that key already exists:' : 'Added', { link: ['job ' + r.id, link('jobs', r.id)] });
+			toast(r.duplicate ? 'A job with that key already exists' : 'Job added', { link: ['Open job ' + r.id, link('jobs', r.id)] });
 			poke(true);
 		},
 	});
@@ -927,11 +949,13 @@ function jobsView(_, q) {
 	const href = (id) => (WIDE.matches ? jobsLink({ ...f, job: id }) : link('jobs', id));
 	const qsel = h('select', { 'aria-label': 'Queue', onchange: () => { location.hash = jobsLink({ ...f, queue: qsel.value }); } });
 	const tabs = h('div.tabs', { role: 'navigation', 'aria-label': 'State' }), list = h('div', loading()), bulk = h('div.card.bulk.row', { hidden: true }), fresh = h('div');
+	const againText = h('span', 'Retry all'), again = btn('', act(retryAll), '', 'retryall');
+	again.append(icon('again'), againText);
 	const side = h('aside.card.panel', { hidden: true, 'aria-label': 'The selected job' });
 	const beside = h('div.beside', h('div', h('div.card', list), bulk), side);
 	const el = h('div.view', { onkeydown: move },
 		h('div.head', h('h1', 'Jobs'), h('div.filters', f.name && h('span.chip', 'named ', h('b', bdi(f.name)), h('a.btn.sm.bare', { href: jobsLink({ ...f, name: '' }), 'aria-label': 'Any name' }, '✕')), qsel,
-			f.state === 'failed' && btn('Retry all failed…', act(retryAll), '', 'retryall'))),
+			f.state === 'failed' && again)),
 		tabs, fresh, beside);
 
 	const total = (state) => {
@@ -986,6 +1010,9 @@ function jobsView(_, q) {
 	}
 	function paint() {
 		paintTabs();
+		const all = total('failed');
+		againText.textContent = all ? `Retry all ${num(all)}` : 'Retry all';
+		again.disabled = !rows.length;
 		if (!rows.length) {
 			const [title, text] = (!f.name && NONE[f.state]) || (f.queue || f.state || f.name ? ['No jobs match', 'Try another state or queue.'] : ['No jobs yet', 'Jobs appear here as soon as one is added.']);
 			swap(list, empty(title, text, f.state ? null : btn('Add a test job', enqueueForm, 'go', 'add')));
@@ -1352,6 +1379,6 @@ listen();
 </html>
 "##)
         .with_content_type("text/html; charset=utf-8")
-        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-iDEjf9I1DaT50HNUPt3rcTsco3WznUCBV3xeM9fVjxc='; style-src 'sha256-+xi1OlLbwcJeZ9P5iWPsxsWigRNrSV8HDiJWsL6p/YE='"#)
+        .with_header("Content-Security-Policy", r#"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; script-src 'sha256-OABJ6Yw5Y9z65IPYepy5rrjCsjmpY/YrXXxHENSDHzc='; style-src 'sha256-NpdRO5d+zmlZnJLcznkKwmb3xodeYBF2WJgZ/SNUz1w='"#)
         .with_header("X-Content-Type-Options", "nosniff")
 }

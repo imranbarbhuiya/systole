@@ -936,7 +936,7 @@ mod tests {
         let transport = Transport::new("http://127.0.0.1:1", None, Duration::from_secs(1), 0).unwrap();
         let shared = Arc::new(Shared {
             transport: Arc::clone(&transport),
-            tracer: Tracer::default(),
+            tracer: Default::default(),
             worker: "w-1".into(),
             handlers: HashMap::new(),
             stop_grace: Duration::from_secs(1),

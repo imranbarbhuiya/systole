@@ -341,3 +341,33 @@ async fn a_lost_answer_repeats_a_redact() {
     assert_eq!(client.redact(&added.id).await.unwrap(), JobState::Cancelled);
     assert_eq!(network.count("/redact"), 2);
 }
+
+#[tokio::test]
+async fn concurrent_enqueues_share_requests_and_bad_ones_fail_alone() {
+    let server = Server::start().await;
+    let network = Network::to(&server).await;
+    let client = network.client();
+    let mut tasks = Vec::new();
+    for i in 0..32u32 {
+        let client = client.clone();
+        tasks.push(tokio::spawn(async move {
+            let job = if i == 17 { NewJob::new("q").delay(ms(1)).run_at(SystemTime::now()) } else { NewJob::new("q").payload(&i) };
+            client.enqueue(job).await
+        }));
+    }
+    let mut ok = 0usize;
+    let mut bad = 0usize;
+    for (i, task) in tasks.into_iter().enumerate() {
+        let res = task.await.unwrap();
+        if i == 17 {
+            assert_eq!(code(res), Code::Invalid);
+            bad += 1;
+        } else {
+            assert!(!res.unwrap().id.is_empty());
+            ok += 1;
+        }
+    }
+    assert_eq!((ok, bad), (31, 1));
+    assert!(network.count("/v1/jobs/batch") >= 1);
+    assert!(network.sent().len() < 16, "expected batching, got {} requests", network.sent().len());
+}

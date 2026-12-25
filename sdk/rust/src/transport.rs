@@ -55,6 +55,11 @@ impl Call {
         Ok(self)
     }
 
+    pub(crate) fn raw_body(mut self, body: Bytes) -> Self {
+        self.body = Some(body);
+        self
+    }
+
     pub(crate) fn repeatable(mut self, repeatable: bool) -> Self {
         self.repeatable = repeatable;
         self
@@ -86,6 +91,7 @@ impl Transport {
             .transpose()?;
         let http = reqwest::Client::builder()
             .user_agent(concat!("systole-rust/", env!("CARGO_PKG_VERSION")))
+            .tcp_nodelay(true)
             // Following one could hand the token or a payload to another host.
             .redirect(redirect::Policy::none())
             .pool_idle_timeout(POOL_IDLE)

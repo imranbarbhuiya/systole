@@ -1,0 +1,212 @@
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use serde::de::Error as _;
+use tokio::sync::oneshot;
+
+use crate::error::{Code, Error};
+use crate::job::NewJob;
+use crate::model::{Enqueued, Jobs};
+use crate::run::lock;
+use crate::transport::{Call, Transport};
+
+const MAX_ITEMS: usize = 1_000;
+/// Half of what the server takes.
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Several, so that a slow answer doesn't hold up every other job.
+const MAX_REQUESTS: usize = 4;
+
+struct Item {
+    /// Serialized `NewJob` JSON bytes.
+    body: Bytes,
+    reply: oneshot::Sender<Result<Enqueued, Error>>,
+}
+
+struct State {
+    queue: VecDeque<Item>,
+    requests: usize,
+    scheduled: bool,
+}
+
+/// Sends concurrent `Client::enqueue` calls in shared `/v1/jobs/batch` requests without waiting on a
+/// timer to fill a batch.
+#[derive(Clone)]
+pub(crate) struct Enqueuer {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    transport: Arc<Transport>,
+    repeatable: bool,
+    state: Mutex<State>,
+}
+
+impl Enqueuer {
+    pub(crate) fn new(transport: Arc<Transport>, repeatable: bool) -> Self {
+        Enqueuer {
+            inner: Arc::new(Inner {
+                transport,
+                repeatable,
+                state: Mutex::new(State { queue: VecDeque::new(), requests: 0, scheduled: false }),
+            }),
+        }
+    }
+
+    pub(crate) async fn add(&self, job: &NewJob) -> Result<Enqueued, Error> {
+        let json = serde_json::to_vec(job).map_err(|source| Error::decode("the request", source))?;
+        let (reply, answer) = oneshot::channel();
+        let should_schedule = {
+            let mut state = lock(&self.inner.state);
+            state.queue.push_back(Item { body: json.into(), reply });
+            if !state.scheduled && state.requests < MAX_REQUESTS {
+                state.scheduled = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_schedule {
+            let inner = Arc::clone(&self.inner);
+            tokio::spawn(async move {
+                // Jobs added in the same scheduler turn share the first request.
+                tokio::task::yield_now().await;
+                start(inner);
+            });
+        }
+        answer.await.unwrap_or_else(|_| {
+            Err(Error::Network { sent: true, request: "POST /v1/jobs".into(), source: "the enqueue task stopped before answering".into() })
+        })
+    }
+}
+
+fn start(inner: Arc<Inner>) {
+    let mut to_send = Vec::new();
+    {
+        let mut state = lock(&inner.state);
+        state.scheduled = false;
+        while !state.queue.is_empty() && state.requests < MAX_REQUESTS {
+            let batch = take(&mut state.queue);
+            if batch.is_empty() {
+                break;
+            }
+            state.requests += 1;
+            to_send.push(batch);
+        }
+    }
+    for batch in to_send {
+        let inner = Arc::clone(&inner);
+        tokio::spawn(async move {
+            send_batch(&inner, batch, false).await;
+            {
+                let mut state = lock(&inner.state);
+                state.requests = state.requests.saturating_sub(1);
+            }
+            start(inner);
+        });
+    }
+}
+
+fn take(queue: &mut VecDeque<Item>) -> Vec<Item> {
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+    while let Some(front) = queue.front() {
+        let next = front.body.len().saturating_add(1);
+        if !batch.is_empty() && (batch.len() == MAX_ITEMS || bytes.saturating_add(next) > MAX_BYTES) {
+            break;
+        }
+        if let Some(item) = queue.pop_front()
+            && !item.reply.is_closed()
+        {
+            bytes = bytes.saturating_add(next);
+            batch.push(item);
+        }
+    }
+    batch
+}
+
+fn send_batch<'a>(inner: &'a Inner, mut items: Vec<Item>, answer_lost: bool) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        let len = items.len();
+        if len == 1 {
+            if let Some(only) = items.pop() {
+                let call = Call::post("/v1/jobs").raw_body(only.body).repeatable(inner.repeatable);
+                let outcome = inner
+                    .transport
+                    .call::<Enqueued>(call)
+                    .await
+                    .map_err(|err| if answer_lost && !err.outcome_unknown() { err.after_unknown() } else { err });
+                let _ = only.reply.send(outcome);
+            }
+            return;
+        }
+
+        let total_bytes: usize = items.iter().map(|item| item.body.len() + 1).sum();
+        let mut body = Vec::with_capacity(total_bytes + 12);
+        body.extend_from_slice(b"{\"jobs\":[");
+        for (idx, item) in items.iter().enumerate() {
+            if idx > 0 {
+                body.push(b',');
+            }
+            body.extend_from_slice(&item.body);
+        }
+        body.extend_from_slice(b"]}");
+
+        let call = Call::post("/v1/jobs/batch").raw_body(body.into()).repeatable(inner.repeatable);
+        let read = |text: &[u8]| {
+            let Jobs { jobs } = serde_json::from_slice::<Jobs<Enqueued>>(text)?;
+            if jobs.len() != len {
+                return Err(serde_json::Error::custom(format!("expected {len} jobs, got {}", jobs.len())));
+            }
+            Ok(jobs)
+        };
+        match inner.transport.call_with(call, read).await {
+            Ok(jobs) => {
+                for (item, job) in items.into_iter().zip(jobs) {
+                    let _ = item.reply.send(Ok(job));
+                }
+            }
+            Err(error) => {
+                let lost = answer_lost || error.outcome_unknown();
+                if matches!(error.code(), Some(Code::Invalid | Code::TooLarge | Code::Conflict)) {
+                    // The server added none of them. Halve until the bad one is alone with its error.
+                    let half = len / 2;
+                    let right = items.split_off(half);
+                    send_batch(inner, items, lost).await;
+                    send_batch(inner, right, lost).await;
+                    return;
+                }
+                let final_err = if answer_lost && !error.outcome_unknown() { error.after_unknown() } else { error };
+                let mut iter = items.into_iter();
+                if let Some(first) = iter.next() {
+                    let copies: Vec<Error> = (0..iter.len()).map(|_| clone_batch_error(&final_err)).collect();
+                    let _ = first.reply.send(Err(final_err));
+                    for (item, copy) in iter.zip(copies) {
+                        let _ = item.reply.send(Err(copy));
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn clone_batch_error(error: &Error) -> Error {
+    match error {
+        Error::Api { code, status, message, request } => {
+            Error::Api { code: code.clone(), status: *status, message: message.clone(), request: request.clone() }
+        }
+        Error::UnexpectedResponse { status, message, request } => {
+            Error::UnexpectedResponse { status: *status, message: message.clone(), request: request.clone() }
+        }
+        Error::Network { sent, request, source } => {
+            Error::Network { sent: *sent, request: request.clone(), source: source.to_string().into() }
+        }
+        Error::InvalidInput(msg) => Error::InvalidInput(msg.clone()),
+        Error::Stopped(reason) => Error::Stopped(*reason),
+        Error::Decode { what, source } => {
+            Error::Network { sent: true, request: "POST /v1/jobs/batch".into(), source: format!("{what}: {source}").into() }
+        }
+    }
+}

@@ -7,6 +7,7 @@ use reqwest::Method;
 use serde::Serialize;
 use serde::de::Error as _;
 
+use crate::enqueuer::Enqueuer;
 use crate::error::{Code, Error, MAX_NAME, check_name, check_text, percent_encode, segment};
 use crate::job::{NewJob, When};
 use crate::model::{Enqueued, EnqueuedThen, Job, JobDetail, JobState, Jobs, Queue, Queues, Schedule, Schedules, State};
@@ -38,6 +39,8 @@ const MAX_BATCH: usize = 1_000;
 pub struct Client {
     pub(crate) transport: Arc<Transport>,
     pub(crate) tracer: Tracer,
+    enqueuer: Enqueuer,
+    unique_enqueuer: Enqueuer,
 }
 
 impl fmt::Debug for Client {
@@ -159,7 +162,9 @@ impl ClientBuilder {
         let tracer = self.tracing.map(|context| Tracer::new(context, transport.base())).unwrap_or_default();
         #[cfg(not(feature = "tracing"))]
         let tracer = Tracer;
-        Ok(Client { transport, tracer })
+        let enqueuer = Enqueuer::new(Arc::clone(&transport), false);
+        let unique_enqueuer = Enqueuer::new(Arc::clone(&transport), true);
+        Ok(Client { transport, tracer, enqueuer, unique_enqueuer })
     }
 }
 
@@ -217,7 +222,8 @@ impl Client {
     pub async fn enqueue(&self, mut job: NewJob) -> Result<Enqueued, Error> {
         job.check()?;
         let adding = self.tracer.add(&mut job);
-        let outcome = self.transport.call(Call::post("/v1/jobs").body(&job)?.repeatable(job.repeatable())).await;
+        let batcher = if job.repeatable() { &self.unique_enqueuer } else { &self.enqueuer };
+        let outcome = batcher.add(&job).await;
         adding.ended(&outcome, |added: &Enqueued| std::iter::once(added.id.as_str()));
         outcome
     }

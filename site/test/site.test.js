@@ -107,6 +107,8 @@ test("the worker sends curl to the text, and everyone else to the page", async (
   const get = (path, agent) => worker.fetch(new Request("https://x.test" + path, { headers: { "user-agent": agent } }), env);
   expect((await get("/", "curl/8.7.1")).headers.get("vary")).toBe("user-agent");
   await get("/", "Mozilla/5.0");
+  const plain = await worker.fetch(new Request("http://x.test/?a=1", { headers: { "user-agent": "Mozilla/5.0" } }), env);
+  expect([plain.status, plain.headers.get("location")]).toEqual([301, "https://x.test/?a=1"]);
   await get("/start", "curl/8.7.1");
   expect(asked).toEqual(["/curl.txt", "/", "/start"]);
 });

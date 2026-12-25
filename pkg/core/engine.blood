@@ -18,6 +18,8 @@ pub struct Group {
     priv work: Vec<Work>,
     /// Whether jobs that came due were already made claimable.
     priv promoted: bool,
+    /// An earlier committed group's lower bound for timers. Zero when unknown.
+    priv due_after: i64,
     /// Earliest new timer in a write group. The writer keeps its previous deadline too.
     priv earlier: Option<i64> = .None,
     priv scan_timers: bool = false,
@@ -37,7 +39,7 @@ pub struct Group {
 }
 
 /// `now_ms` is Unix time. It is held between 1970 and 2200, so that no later sum can overflow.
-pub fn Group.new(now_ms: i64) -> Group {
+pub fn Group.new(now_ms: i64, due_after: i64 = 0) -> Group {
     Group {
         now_ms: std.num.clamp(now_ms, 0, MAX_TIME_MS),
         changes: Changes { jobs: [], ready: [] },
@@ -45,6 +47,7 @@ pub fn Group.new(now_ms: i64) -> Group {
         lane_of: std.BTreeMap.new(),
         work: [],
         promoted: false,
+        due_after,
         links_left: TICK_ROWS,
         telling: false,
         behind: false,
@@ -122,6 +125,15 @@ priv fn apply_op(mut g: Group, move op: Op) -> Reply needs { sql.Db, Zones } fai
         .TakeAlert => take_alert(mut g)?,
         .AlertSent { id, batch, error } => alert_sent(mut g, id, batch, error)?,
     }
+}
+
+/// An idle claim only needs another try if a queue it names now has room.
+/// The claim itself still checks group caps and all the caller's rights.
+pub fn Group.may_deliver(g: Group, queues: Vec<str>) -> bool {
+    for name in queues {
+        if g.lane_of.get_cloned(name) is .Some(i) && !g.lanes[i].groups_full && lane_room(g.lanes[i],g.now_ms) > 0 { return true }
+    }
+    false
 }
 
 /// Writes what the group held back, such as queue counters, and returns its changes. Call it last,

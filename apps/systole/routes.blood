@@ -40,11 +40,12 @@ priv const ALERTS: u32 = 37
 priv const PUT_ALERT: u32 = 38
 priv const DELETE_ALERT: u32 = 39
 priv const TEST_ALERT: u32 = 40
+priv const NEXT: u32 = 41
 
 priv struct Route { method: http.Method, path: str, id: u32, need: Need }
 
 // tests/tokens.mjs reads this table, and fails for a route that it has no case for.
-priv const ROUTES: [Route; 40] = [
+priv const ROUTES: [Route; 41] = [
     Route { method: .Get, path: "/", id: ROOT, need: .Public },
     Route { method: .Get, path: "/healthz", id: HEALTH, need: .Public },
     Route { method: .Get, path: "/readyz", id: READY, need: .Valid },
@@ -61,6 +62,7 @@ priv const ROUTES: [Route; 40] = [
     Route { method: .Post, path: "/v1/jobs/{id}/redact", id: REDACT, need: .Access(.Manage) },
     Route { method: .Post, path: "/v1/jobs/cancel", id: CANCEL_KEY, need: .Access(.Manage) },
     Route { method: .Post, path: "/v1/jobs/run", id: RUN_KEY, need: .Access(.Manage) },
+    Route { method: .Post, path: "/v1/next", id: NEXT, need: .Access(.Work) },
     Route { method: .Post, path: "/v1/claim", id: CLAIM, need: .Access(.Work) },
     Route { method: .Post, path: "/v1/jobs/{id}/complete", id: COMPLETE, need: .Access(.Work) },
     Route { method: .Post, path: "/v1/complete", id: COMPLETE_MANY, need: .Access(.Work) },

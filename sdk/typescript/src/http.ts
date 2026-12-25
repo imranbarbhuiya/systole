@@ -32,6 +32,7 @@ export interface Call {
 export class Transport {
   readonly #options: TransportOptions;
   readonly #base: string;
+  readonly #prefix: string;
   readonly #http: typeof import("node:http") | undefined;
   /** Where the requests go, for a tracer. */
   readonly server: { readonly address: string; readonly port: number };
@@ -46,8 +47,9 @@ export class Transport {
     if (!options.fetch && url.protocol === "http:" && runtime?.versions?.["node"] && !runtime.versions["bun"] && !("Deno" in globalThis)) {
       this.#http = runtime.getBuiltinModule?.("node:http");
     }
-    this.server = { address: url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port) || (url.protocol === "https:" ? 443 : 80) };
-    this.#base = `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+    this.server = Object.freeze({ address: url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port) || (url.protocol === "https:" ? 443 : 80) });
+    this.#prefix = url.pathname.replace(/\/+$/, "");
+    this.#base = url.origin + this.#prefix;
   }
 
   get timeoutMs(): number {
@@ -93,35 +95,42 @@ export class Transport {
 
   async #once(call: Call): Promise<Json> {
     call.signal?.throwIfAborted();
+    const timeoutMs = call.timeoutMs ?? this.#options.timeoutMs;
+    if (this.#http && globalThis.fetch === initialFetch) {
+      const { status, text } = await this.#request(this.#http, call, timeoutMs).catch((cause: unknown) => {
+        call.signal?.throwIfAborted();
+        throw noAnswer(call.method, call.path, cause);
+      });
+      return this.#read(call, status, text);
+    }
     const controller = new AbortController();
     const giveUp = () => controller.abort(call.signal?.reason);
     call.signal?.addEventListener("abort", giveUp);
-    const timeoutMs = call.timeoutMs ?? this.#options.timeoutMs;
     const timer = setTimeout(() => controller.abort(new Error(`no answer in ${Math.round(timeoutMs)} ms`)), timeoutMs);
     try {
       let status: number;
       let text: string;
       try {
-        if (this.#http && globalThis.fetch === initialFetch) {
-          ({ status, text } = await this.#request(this.#http, call, controller.signal));
-        } else {
-          const response = await this.#fetch(call, "application/json", controller.signal);
-          status = response.status;
-          text = await response.text();
-        }
+        const response = await this.#fetch(call, "application/json", controller.signal);
+        status = response.status;
+        text = await response.text();
       } catch (cause) {
         call.signal?.throwIfAborted();
         throw noAnswer(call.method, call.path, controller.signal.aborted ? controller.signal.reason : cause);
       }
-      if (status < 200 || status > 299) throw failure(call.method, call.path, status, text);
-      try {
-        return decode(text);
-      } catch (cause) {
-        throw new SystoleError("unexpected_response", `${requestName(call.method, call.path)}: the answer is not JSON`, { status, cause });
-      }
+      return this.#read(call, status, text);
     } finally {
       clearTimeout(timer);
       call.signal?.removeEventListener("abort", giveUp);
+    }
+  }
+
+  #read(call: Call, status: number, text: string): Json {
+    if (status < 200 || status > 299) throw failure(call.method, call.path, status, text);
+    try {
+      return decode(text);
+    } catch (cause) {
+      throw new SystoleError("unexpected_response", `${requestName(call.method, call.path)}: the answer is not JSON`, { status, cause });
     }
   }
 
@@ -132,12 +141,13 @@ export class Transport {
     return headers;
   }
 
-  #request(http: typeof import("node:http"), call: Call, signal: AbortSignal): Promise<{ status: number; text: string }> {
+  #request(http: typeof import("node:http"), call: Call, timeoutMs: number): Promise<{ status: number; text: string }> {
     return new Promise((resolve, reject) => {
       const headers = this.#headers(call, "application/json");
       headers["accept-encoding"] = "identity";
       headers["user-agent"] = "systole";
-      const request = http.request(this.#base + call.path, { method: call.method, headers, signal }, (response) => {
+      const { address: hostname, port } = this.server;
+      const request = http.request({ hostname, port, path: this.#prefix + call.path, method: call.method, headers }, (response) => {
         const status = response.statusCode ?? 0;
         let text = "";
         response.setEncoding("utf8");
@@ -147,6 +157,13 @@ export class Transport {
           if (status >= 300 && status < 400) reject(new Error("unexpected redirect"));
           else resolve({ status, text });
         });
+      });
+      const giveUp = () => request.destroy(new Error("aborted"));
+      const timer = setTimeout(() => request.destroy(new Error(`no answer in ${Math.round(timeoutMs)} ms`)), timeoutMs);
+      call.signal?.addEventListener("abort", giveUp);
+      request.once("close", () => {
+        clearTimeout(timer);
+        call.signal?.removeEventListener("abort", giveUp);
       });
       request.once("error", reject);
       request.end(call.body);

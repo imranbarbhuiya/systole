@@ -789,6 +789,39 @@ test("works with older servers", { skip: older.length === 0 ? "needs SYSTOLE_TES
   }
 });
 
+test("a partial completion refills only its own slot while the other handler is busy", real, async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const jobs = await client.enqueueMany(Array.from({ length: 6 }, (_, payload) => ({ queue, name: "run", payload })));
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const seen: unknown[] = [];
+  const { worker, errors } = work(t, client, {
+    queues: [queue],
+    concurrency: 2,
+    handlers: {
+      run: async (value) => {
+        seen.push(value);
+        if (value === 0) await gate;
+      },
+    },
+  });
+  try {
+    await inState(client, jobs[5]!.id, "completed");
+    assert.deepEqual(seen, [0, 1, 2, 3, 4, 5]);
+    assert.equal(network.count("/v1/claim"), 1);
+    for (const { body, path } of network.sent) {
+      if (path === "/v1/complete") assert.equal(JSON.parse(body).claim.limit, 1);
+    }
+  } finally {
+    release();
+    await worker.stop();
+  }
+  assert.deepEqual(errors, []);
+  assert.equal(worker.running, 0);
+});
+
 test("a full worker replaces its jobs without a separate claim and returns a late batch on stop", real, async (t) => {
   const network = new Network();
   const client = connect(network);
@@ -840,4 +873,93 @@ test("a lost answer to a completion with a claim repeats only the completion", r
   assert.equal((await client.jobs.get(jobs[0]!.id))?.result, 1);
   assert.equal((await client.jobs.get(jobs[1]!.id))?.state, "active");
   assert.deepEqual(errors, []);
+});
+
+test("an idle worker uses one waiting claim, then finishes its next wait on stop", real, async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const { worker, errors } = work(t, client, { queues: [queue], leaseMs: 2000, handlers: { run: () => "ok" } });
+  await until("the first wait", () => network.count("/v1/next") === 1);
+  const { id } = await client.enqueue({ queue, name: "run" });
+  await inState(client, id, "completed");
+  await until("another wait", () => network.count("/v1/next") === 2);
+  await worker.stop();
+  assert.deepEqual(errors, []);
+  assert.equal((await client.jobs.get(id))?.result, "ok");
+  assert.equal(worker.running, 0);
+});
+
+test("a worker without a waiting slot still wakes on ready hints", real, async (t) => {
+  for (const [code, status] of [["not_found", 404], ["overloaded", 503]] as const) {
+    const network = new Network();
+    network.fault = ({ path }) => {
+      if (path === "/v1/next") return Response.json({ error: { code, message: code } }, { status });
+    };
+    const client = connect(network);
+    const queue = newQueue();
+    const { worker, errors } = work(t, client, { queues: [queue], handlers: { run: () => "ok" } });
+    await until("the refused wait", () => network.count("/v1/next") === 1);
+    const { id } = await client.enqueue({ queue, name: "run" });
+    await inState(client, id, "completed");
+    await worker.stop();
+    assert.equal(network.count("/v1/next"), 1);
+    assert.deepEqual(errors, []);
+  }
+});
+
+test("stop returns a late waiting claim without starting or spending an attempt", real, async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  network.fault = ({ path }) => path === "/v1/next" ? gate : undefined;
+  let ran = false;
+  const { worker, errors } = work(t, client, { queues: [queue], handlers: { run: () => void (ran = true) } });
+  await until("open wait", () => network.count("/v1/next") === 1);
+  const { id } = await client.enqueue({ queue, name: "run", onLost: "hold" });
+  await inState(client, id, "active");
+  const stopped = worker.stop({ timeoutMs: 0 });
+  setTimeout(release, 1_500); // Later than the grace that running handlers get.
+  await stopped;
+  assert.equal(ran, false);
+  assert.equal(network.count("/wait"), 1);
+  await inState(client, id, "ready");
+  assert.equal((await client.jobs.get(id))?.attempt, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("a worker retries temporary wait failures but remembers a missing route", real, async (t) => {
+  const now = performance.now.bind(performance);
+  let offset = 0;
+  t.mock.method(performance, "now", () => now() + offset);
+  for (const kind of ["cut", "overloaded", "not_found"] as const) {
+    const network = new Network();
+    const client = connect(network);
+    const queue = newQueue();
+    let refused = true;
+    network.fault = ({ path }) => {
+      if (path !== "/v1/next" || !refused) return;
+      if (kind === "cut") return "lost";
+      return Response.json({ error: { code: kind, message: kind } }, { status: kind === "overloaded" ? 503 : 404 });
+    };
+    const { worker, errors } = work(t, client, { queues: [queue], leaseMs: 1000, handlers: { run: () => "ok" } });
+    const tries = kind === "cut" ? 2 : 1;
+    await until("wait refused", () => network.count("/v1/next") >= tries);
+    const run = async () => {
+      const { id } = await client.enqueue({ queue, name: "run" });
+      await inState(client, id, "completed");
+    };
+    await run();
+    await sleep(400);
+    assert.equal(network.count("/v1/next"), tries, kind);
+    assert.equal(errors.length, kind === "cut" ? 1 : 0);
+    refused = false;
+    offset += 90_000;
+    await run();
+    if (kind !== "not_found") await until("waiting again", () => network.count("/v1/next") > tries);
+    await worker.stop();
+    if (kind === "not_found") assert.equal(network.count("/v1/next"), 1);
+  }
 });

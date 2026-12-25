@@ -38,7 +38,9 @@ export function systole({ port, token, c }, handle) {
       await done.promise
       // A handler returns before the server has confirmed its result.
       while (await count()) await sleep(1)
-      await worker.stop()
+      // Stop claiming. The process exits after verification, like the other
+      // adapters. An idle claim can take another three seconds to return.
+      void worker.stop()
     }
   }
 }

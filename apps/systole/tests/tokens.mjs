@@ -25,7 +25,7 @@ const takes = {
   "any token": ["READY", "MCP"],
   "the main token": ["TOKENS", "PUT_TOKEN", "DELETE_TOKEN", "BACKUP", "ALERTS", "PUT_ALERT", "DELETE_ALERT", "TEST_ALERT"],
   enqueue: ["ENQUEUE", "BATCH"],
-  work: ["EVENTS", "CLAIM", "COMPLETE", "COMPLETE_MANY", "FAIL_JOB", "HEARTBEAT", "SAVE_STEP", "WAIT"],
+  work: ["EVENTS", "CLAIM", "NEXT", "COMPLETE", "COMPLETE_MANY", "FAIL_JOB", "HEARTBEAT", "SAVE_STEP", "WAIT"],
   read: ["EVENTS", "JOBS", "JOB", "QUEUES", "QUEUE", "SCHEDULES"],
   manage: ["CANCEL", "RETRY", "RUN", "SETTLE", "REDACT", "CANCEL_KEY", "RUN_KEY", "SIGNAL", "PATCH_QUEUE", "PUT_SCHEDULE", "DELETE_SCHEDULE"],
   "manage and enqueue": ["RUN_SCHEDULE"],
@@ -167,6 +167,7 @@ try {
     REDACT: () => hidden("POST", id => `/v1/jobs/${id}/redact`),
     CANCEL_KEY: () => unnamed("POST", () => "/v1/jobs/cancel", queue => ({ queue, unique_key: "key-ready" })),
     RUN_KEY: () => unnamed("POST", () => "/v1/jobs/run", queue => ({ queue, unique_key: "key-scheduled" })),
+    NEXT: () => unnamed("POST", () => "/v1/next", queue => ({ queues: ["mine", queue] })),
     CLAIM: () => unnamed("POST", () => "/v1/claim", queue => ({ queues: ["mine", queue] })),
     COMPLETE: () => hidden("POST", id => `/v1/jobs/${id}/complete`, lease),
     COMPLETE_MANY: async () => {

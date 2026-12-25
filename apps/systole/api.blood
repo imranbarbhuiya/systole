@@ -141,47 +141,51 @@ priv fn tested_alert(req: http.Request) -> str fails { std.json.Bad } {
 priv fn decoder(writes: std.sync.Channel<Work>, ch: std.sync.Channel<Request>, handle: Control, door: Door, bell: Bell, tls: bool) needs { std.sys.Random } {
     while true {
         let item = writes.recv() ?? break
-        let Work { route, req, job } = move item
-        let by = match enter(door,route,req) {
-            .Ok(who) => who.by.clone(),
-            .Err(why) => {
-                let _ = job.complete(.Reply(response(why.clone())))
-                wake_server(handle)
-                continue
+        decode_and_send(move item,ch,handle,door,bell,tls)
+    }
+}
+
+priv fn decode_and_send(move item: Work, ch: std.sync.Channel<Request>, handle: Control, door: Door, bell: Bell, tls: bool) needs { std.sys.Random } {
+    let Work { route, req, job } = move item
+    let by = match enter(door,route,req) {
+        .Ok(who) => who.by.clone(),
+        .Err(why) => {
+            let _ = job.complete(.Reply(response(why.clone())))
+            wake_server(handle)
+            return
+        },
+    }
+    if (route == CLAIM || route == NEXT) && stopping(handle) {
+        let _ = job.complete(.Reply(response(overloaded())))
+    } else if req.body_bytes().len() > limit(route) {
+        let _ = job.complete(.Reply(response(too_large())))
+    } else if route == TEST_ALERT {
+        match (try tested_alert(req)) {
+            .Ok(name) => { ask_test(bell,handle,name.clone(),move job); return },
+            .Err(std.json.Bad { expected, .. }) => { let _ = job.complete(.Reply(response(invalid("Expected $expected")))) },
+        }
+    } else {
+        match move (try decode_write(route,req,tls)) {
+            .Err(std.json.Bad { expected, .. }) => {
+                let _ = job.complete(.Reply(response(invalid("Expected $expected"))))
+            },
+            .Ok(op) => {
+                match ch.try_send(Request { by, op, answer: .Http { route, job } }) {
+                    .Ok(_) => return,
+                    .Err(err) => {
+                        match move err {
+                            .Full(x) => {
+                                let Request { answer, .. } = move x
+                                refuse(move answer,overloaded())
+                            },
+                            .Closed(x) => reject(move x),
+                        }
+                    },
+                }
             },
         }
-        if route == CLAIM && stopping(handle) {
-            let _ = job.complete(.Reply(response(overloaded())))
-        } else if req.body_bytes().len() > limit(route) {
-            let _ = job.complete(.Reply(response(too_large())))
-        } else if route == TEST_ALERT {
-            match (try tested_alert(req)) {
-                .Ok(name) => { ask_test(bell,handle,name.clone(),move job); continue },
-                .Err(std.json.Bad { expected, .. }) => { let _ = job.complete(.Reply(response(invalid("Expected $expected")))) },
-            }
-        } else {
-            match move (try decode_write(route,req,tls)) {
-                .Err(std.json.Bad { expected, .. }) => {
-                    let _ = job.complete(.Reply(response(invalid("Expected $expected"))))
-                },
-                .Ok(op) => {
-                    match ch.try_send(Request { by, op, answer: .Http { route, job } }) {
-                        .Ok(_) => continue,
-                        .Err(err) => {
-                            match move err {
-                                .Full(x) => {
-                                    let Request { answer, .. } = move x
-                                    refuse(move answer,overloaded())
-                                },
-                                .Closed(x) => reject(move x),
-                            }
-                        },
-                    }
-                },
-            }
-        }
-        wake_server(handle)
     }
+    wake_server(handle)
 }
 
 priv layer Api(door: Door, queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, max_streams: u64, hub: std.sync.Mutex<std.Map<u64,Subscriber>>, backup: Backup): http.Exchange {
@@ -210,6 +214,9 @@ priv layer Api(door: Door, queries: http.OffloadQueue<http.Outcome>, mutations: 
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id == NEXT {
+            std.sync.Mutex.with(door.waiting, |mut live: std.Map<u64,bool>| { let _ = live.remove(meta.conn_id.raw()) })
+        }
         if meta.route_id == BACKUP && meta.conn_id.raw() == backup.conn.load(.Acquire) { backup.gone.store(true,.Release) }
         std.sync.Mutex.with(hub, |mut subs: std.Map<u64,Subscriber>| { let _ = subs.remove(meta.conn_id.raw()) })
     }

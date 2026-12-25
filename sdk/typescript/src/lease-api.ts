@@ -23,10 +23,10 @@ export class LeaseApi {
     this.#leaseMs = leaseMs;
   }
 
-  async claim(queues: readonly string[], limit: number, worker: string): Promise<Claimed[]> {
+  async claim(queues: readonly string[], limit: number, worker: string, wait = false): Promise<Claimed[]> {
     const answer = await this.#transport.call({
       method: "POST",
-      path: "/v1/claim",
+      path: wait ? "/v1/next" : "/v1/claim",
       body: encode({ queues, limit, worker, lease_ms: this.#leaseMs }),
       // If the answer got lost, the jobs in it are leased until the lease ends. More would be too.
       repeatable: false,

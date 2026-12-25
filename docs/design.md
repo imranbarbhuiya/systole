@@ -23,6 +23,8 @@ HTTP reactor ── worker threads ── ops channel ──> writer (one thread
 readers (read-only SQLite connections) answer GETs, and lists for app tokens on one of their own
 ```
 
+For an enqueue, claim or completion of at most 1,024 body bytes, the reactor can decode the request itself and submit it directly to the writer when fewer than two mutations are in flight, excluding claims parked with the writer. Parked claims still count against the admission limit. It uses the same authentication, validation and offload slots as the decoder threads. Larger requests and bursts go through those threads.
+
 **Group commit.** The writer takes one op, then everything already queued (up to 512), and commits them together. One flush pays for the whole group. It never sleeps to make a group bigger.
 
 **Domain errors are not SQL errors.** `not_found`, `lease_lost`, `conflict` and `invalid` are decided before an op writes anything, so one op's refusal can't undo its neighbours. Any `sql.Error` aborts the whole group.
@@ -172,18 +174,18 @@ Core checks stored states, limits and times when it reads them. A value it can't
 
 A tick looks up all timers. Between ticks a write can bring the next wake forward. Claims report the earliest new lease and the writer also considers the rate limit of each queue it touched. A job entering a scheduled or waiting state, or an operation other than enqueue, claim or completion, makes the writer look up all timers again. Ending or extending a lease may leave an earlier wake in place until the next tick.
 
-The writer also wakes for the nearest of: next due job, next expiring lease, next schedule, and 1 s. A tick, in its own transaction, handles at most 512 rows of each kind:
+The writer wakes for the next due job, expiring lease or schedule, and at least once per monotonic second even when the wall clock moves back or a claim is waiting. A tick, in its own transaction, handles at most 512 rows of each kind:
 
 1. Jobs that waited for others and are left over from earlier transactions become `ready`, or `failed`.
 2. Expired leases become a retry, `failed` or `held`.
-3. Scheduled jobs that came due and waiting jobs whose timeout passed become `ready`. The first claim of a transaction does this too, so they never wait for a tick. When more than 512 come due together, the rest follow in the next transactions, earliest first.
+3. Scheduled jobs that came due and waiting jobs whose timeout passed become `ready`. The first claim of a transaction does this too, so they never wait for a tick. It can skip the two lookups only if the writer knows the next timer is strictly in the future and no earlier operation in the group could have advanced it. When more than 512 come due together, the rest follow in the next transactions, earliest first.
 4. Due schedules enqueue one job each and move `next_at` past now. Missed runs collapse into one.
 5. Finished jobs past retention are deleted (completed and cancelled 24 h, failed 7 days, or what their queue says), and those past their queue's `redact_after_ms` are redacted. This looks at each queue once a second, or with more than 1,000 queues every as many milliseconds as there are queues. A tick takes 64 queues and 512 jobs, and 256 jobs of one queue and state, so a queue with many doesn't hold up the others. A changed time reaches jobs that finished earlier too.
 6. Unique keys whose window has passed are deleted.
 
 ## HTTP API
 
-For plain HTTP JSON calls the TypeScript client uses Node’s built-in HTTP client when available. It requests uncompressed responses, refuses redirects and applies the same deadline through the last byte. It sends `User-Agent: systole`. HTTPS, events, other runtimes and calls with a custom `fetch` use `fetch`. Each call also checks whether the global `fetch` has changed since import and uses the replacement if so.
+For plain HTTP JSON calls the TypeScript client uses Node’s built-in HTTP client when available. It parses the server address and path prefix once. It requests uncompressed responses, refuses redirects and cancels the request directly on timeout or abort, with the deadline covering the last byte. It sends `User-Agent: systole`. HTTPS, events, other runtimes and calls with a custom `fetch` use `fetch`. Each call also checks whether the global `fetch` has changed since import and uses the replacement if so.
 
 JSON in and out. Errors are `{"error":{"code":"lease_lost","message":"..."}}`. Codes: `invalid` 400, `unauthorized` 401, `forbidden` 403, `not_found` 404, `conflict` 409, `lease_lost` 409, `too_large` 413, `overloaded` 503, `commit_unknown` 503. Ids are strings. Unknown query parameters are invalid, including on writes. JSON strings must contain paired UTF-16 surrogate escapes or none, including in nested payloads and object keys.
 
@@ -202,6 +204,7 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `POST /v1/jobs/{id}/redact` | [Removes the content](#redacted-jobs) of a finished job |
 | `POST /v1/jobs/cancel`, `/v1/jobs/run` | `{"queue","unique_key"}`. The same for the job that has the key, `not_found` if none has |
 | `POST /v1/claim` | `{"queues":["mail"],"limit":10,"worker":"host-1","lease_ms":30000}`. Never waits |
+| `POST /v1/next` | Like `/v1/claim`, but can wait for work |
 | `POST /v1/jobs/{id}/complete` | `{"lease","result"?}` |
 | `POST /v1/complete` | `{"jobs":[{"id","lease","result"?}]}`, up to 1,000, one result per job. Optional `claim` takes the body of a claim |
 | `POST /v1/jobs/{id}/fail` | `{"lease","error","retry"?: bool,"retry_in_ms"?,"hold"?: bool}`. `hold` with one of the others is `invalid` |
@@ -281,9 +284,17 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 
 **Completing and claiming together.** During shutdown a batch completion saves its results and leaves out the claim, so the answer has only `results`. Otherwise, with `claim` in a batch completion, the server checks the requested queues, worker, limit and lease before writing any results. If every completion succeeds it claims in the same transaction, after releasing slots and waking dependent jobs. The answer has both `results` and `jobs`, possibly empty. If a completion fails, the others still count and the answer has only `results`. Both parts wait for the same flush. After a lost answer, repeat only the completions. Any jobs in the lost claim keep their leases as usual.
 
-The TypeScript worker asks for replacements when all its slots finish together and there may be more work. It never delays a result to fill a batch. It counts leases from before the request and returns late claims on shutdown. A server that rejects the extra field gets separate requests from then on.
+When there may be more work, the TypeScript worker asks for up to one replacement per completion, even when other handlers are still busy. The jobs being completed keep their slots until the answer. Each slot passes directly to a replacement before the ordinary claim loop can use it. It never delays a result to fill a batch. It counts leases from before the request and returns late claims on shutdown. A server that rejects the extra field gets separate requests from then on.
 
-**Idle workers don't poll.** A worker opens one event stream and claims on `ready` or `refresh`, plus once every 15 s in case an event was lost. Cancellation hints trigger a lease check. The database is the truth.
+**Waiting for work.** A plain claim answers at once. `POST /v1/next` takes the same body and returns the same answer. If no jobs are available, the writer can keep the request open for up to a quarter of its lease, capped at 3 seconds on a monotonic clock. On timeout it returns an empty list. One worker keeps at most one such request open. The server reserves at most 128 of its 512 write slots for these requests. Further requests get `overloaded`. No thread is tied up by an open claim.
+
+The writer tries waiting claims in arrival order after applying the ordinary writes in a group and after handling timers in a tick. A worker waiting on another queue cannot block one that can run. If a claim finds only groups at their limit, the writer skips later waits on those queues until a job moves, the limit changes or the transaction ends. New waits and token changes always get a full check. A claim that finds work leaves the line, even if it got fewer jobs than it asked for. It uses the same rights, queue order, pauses, groups, rate limits, slot caps and byte limits as an immediate claim. The writer checks the caller again inside the transaction on each try, including after a token change. A ready job and its lease can share the same commit. Both answers and any events wait for the flush.
+
+Closing the HTTP request cancels the wait. The reactor marks a closed connection so the writer skips it before assigning jobs. During shutdown outstanding waits return empty and new claims are refused. The writer checks the connection again after the flush. If it has closed, the next transaction gives the jobs back before checking expiry. It checks each lease number and returns the attempt, even for a job that would be held on loss. The job goes behind the ready jobs of its priority, and the claim still counts toward the rate limit and the attempt metrics. If the disconnect is detected only after that check, the reply can still be lost and the usual lease rules apply. The worker asks for no more than its free slots and counts the lease conservatively from the start of the request. On stop it lets an open wait finish and gives back every job it won't start, without using an attempt. This can add up to a quarter of a lease, at most 3 seconds, even with a zero handler timeout. If the server hangs, the request ends after 10 seconds at most.
+
+A worker on the waiting list can get a new job before a worker waiting for an event hint, including 0.3.0, Rust and Python workers. Arrival order applies only among waiting claims. A 404 makes the worker use hints and ordinary claims from then on. An overloaded wait, or two failed waits each followed by a successful ordinary claim, makes it do the same for 55 to 65 seconds before trying again. It reports the first failed wait, but treats 404 and overload as normal fallbacks.
+
+**Event hints.** A worker keeps one event stream open for cancellations and for the slots without a waiting claim. A `ready` or `refresh` hint tells the worker to look for work. When waiting claims are unavailable it also checks every 15 s in case an event was lost. Cancellation hints trigger a lease check. The database is the truth.
 
 The reactor sends at most one buffer per subscriber per commit, with at most one ready hint per queue. More than 64 job changes in a commit produce one `refresh` event for the `jobs=true` subscribers of a queue among them. Workers still get filtered hints. More than 64 cancellations or 64 ready queues trigger a refresh for all subscribers. The same applies to an individual stream if its events would exceed 8 KiB. The writer queues at most eight commits of hints and requests a refresh on overflow. The server requests 8 KiB socket send buffers for streams and disconnects a reader on a blocked or partial send. It keeps no backlog for that reader.
 

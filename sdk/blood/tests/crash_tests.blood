@@ -1,39 +1,34 @@
 namespace systole_tests
 
-/// Kills the server, and starts it again on the same port and file after `pause_ms`.
-fn crash(pid: u32, program: str, dir: str, port: u16, pause_ms: u64) -> std.sys.IoChild needs { systole.Client, std.sys.Process } fails { Wrong } {
-    let killed = try std.sys.Process.kill(pid.to_u64(), 9)
+/// Kills the server, and starts it again on the same port and file after `pause_ms`. The killed one has
+/// to be gone first: until then it holds the lock on the file, and the next one would give up.
+fn crash(mut server: Server, pause_ms: u64) needs { systole.Client, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Wrong } {
+    let killed = try std.sys.Process.kill(server.child.pid().to_u64(), 9)
     check(killed.is_ok(), "the server was already gone")?
+    let gone = std.sys.IoChild.wait_within(mut server.child, 10_000_000_000) catch { error => fail Wrong { what: "$error" } }
+    check(gone.is_some(), "the killed server is still there")?
     let _ = systole.Client.pause(pause_ms)
-    let child = launch(program, dir, port) catch { error => fail Wrong { what: "$error" } }
-    errdefer kill_child(move child)
-    for _ in 0..500 {
-        if (try systole.Client.queues()).is_ok() { return child }
-        let _ = systole.Client.pause(20)
-    }
-    fail Wrong { what: "the server does not start again" }
+    let next = boot(server.program, server.dir.path(), server.port)?
+    let old = std.mem.replace(mut server.child, move next)
+    let _ = try std.sys.IoChild.wait(move old)
 }
 
 /// Dies in the middle of each part of a workflow: while it waits, while it sleeps and in a step.
-fn a_workflow_goes_on(server: Server) needs { Parts, std.sys.Process } fails { Wrong } {
+fn a_workflow_goes_on(mut server: Server) needs { Parts, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Wrong } {
     let id = add(systole.NewJob { backoff: .Some(systole.Backoff.fixed(std.time.millis(1))), ..Work.Job.order("q", "A-1") })?
-    let (pid, program, dir, port) = (server.child.pid(), server.program.clone(), server.dir.path(), server.port)
-    during(systole.Worker { queues: ["q"], poll_ms: 500 }) { try crash_the_order(id, pid, program, dir, port) }?
+    during(systole.Worker { queues: ["q"], poll_ms: 500 }) { try crash_the_order(id, mut server) }?
     check(count_notes("charge") == 1 && count_notes("ship") == 1, "a step ran twice: ${World.notes()}")?
 }
 
-fn crash_the_order(id: str, pid: u32, program: str, dir: str, port: u16) needs { Parts, std.sys.Process } fails { Wrong } {
+fn crash_the_order(id: str, mut server: Server) needs { Parts, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Wrong } {
     let _ = reaches(id, .Waiting)?
-    let second = crash(pid, program, dir, port, 0)?
-    defer kill_child(move second)
+    crash(mut server, 0)?
     let _ = systole.Client.signal(id, "approval", "ada") catch { error => fail wrong(error) }
     has_step(id, "$$sleep:settle")?
-    let third = crash(second.pid(), program, dir, port, 0)?
-    defer kill_child(move third)
+    crash(mut server, 0)?
     // The step ends while the server is gone. Its result waits until the server is back.
     noted("ship", 1)?
-    let fourth = crash(third.pid(), program, dir, port, 1_900)?
-    defer kill_child(move fourth)
+    crash(mut server, 1_900)?
     let done = reaches(id, .Completed)?
     check(done.result == "[\"A-1-paid\",\"ada\",\"A-1-shipped\"]", "the result is ${done.result}")?
     check(done.job.attempt == 1 && done.attempts.is_empty(), "a crash of the server cost an attempt")?
@@ -48,19 +43,16 @@ fn has_step(id: str, key: str) needs { systole.Client } fails { Wrong } {
 }
 
 /// Adds and completes jobs while the server dies twice. Nothing that it confirmed is lost.
-fn confirmed_jobs_run(server: Server) needs { Parts, std.sys.Process } fails { Wrong } {
-    let (pid, program, dir, port) = (server.child.pid(), server.program.clone(), server.dir.path(), server.port)
-    during(systole.Worker { queues: ["q"], concurrency: 4, lease_ms: 1_000, poll_ms: 300 }) { try add_through_crashes(pid, program, dir, port) }?
+fn confirmed_jobs_run(mut server: Server) needs { Parts, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Wrong } {
+    during(systole.Worker { queues: ["q"], concurrency: 4, lease_ms: 1_000, poll_ms: 300 }) { try add_through_crashes(mut server) }?
 }
 
-fn add_through_crashes(pid: u32, program: str, dir: str, port: u16) needs { Parts, std.sys.Process } fails { Wrong } {
+fn add_through_crashes(mut server: Server) needs { Parts, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Wrong } {
     let confirmed: Vec<str> = []
     add_some(mut confirmed, 0)?
-    let second = crash(pid, program, dir, port, 0)?
-    defer kill_child(move second)
+    crash(mut server, 0)?
     add_some(mut confirmed, 40)?
-    let third = crash(second.pid(), program, dir, port, 200)?
-    defer kill_child(move third)
+    crash(mut server, 200)?
     add_some(mut confirmed, 80)?
     for i in 0..confirmed.len() {
         let done = reaches(confirmed[i], .Completed)?
@@ -85,7 +77,7 @@ test "a workflow goes on after the server is killed in each part of it" {
         let server = start(server_program())?
         defer stop_server(move server)
         provide { Rig, http.Client.Reactor(systole.http_config()), systole.Client.Live(config_of(server)), Faulty } {
-            explained(try a_workflow_goes_on(server))?
+            explained(try a_workflow_goes_on(mut server))?
         }
     }
 }
@@ -95,7 +87,25 @@ test "every confirmed job runs across restarts" {
         let server = start(server_program())?
         defer stop_server(move server)
         provide { Rig, http.Client.Reactor(systole.http_config()), systole.Client.Live(config_of(server)), Faulty } {
-            explained(try confirmed_jobs_run(server))?
+            explained(try confirmed_jobs_run(mut server))?
         }
+    }
+}
+
+test "a server that can't start says why at once" {
+    provide { std.sys.Host } {
+        let server = start(server_program())?
+        defer stop_server(move server)
+        let from = std.sys.Clock.now()
+        let second = try boot(server.program, server.dir.path(), free_port()?)
+        let why = match move second {
+            .Ok(child) => {
+                kill_child(move child)
+                "it started"
+            },
+            .Err(error) => error.what,
+        }
+        assert why.contains("Data file is locked")
+        assert std.sys.Clock.now() - from < 5_000_000_000
     }
 }

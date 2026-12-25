@@ -4,6 +4,17 @@ namespace systole.app
 // operation cannot spend them and a failed commit cannot expose a lease.
 priv struct WaitingClaim { req: Request, until: u64, conn: u64 }
 
+priv struct Waiting {
+    line: Vec<WaitingClaim>,
+    // Leases assigned to a connection that closed during the flush.
+    missed: Vec<systole.core.Lease> = [],
+}
+
+priv fn stop_waits(move waits: Waiting) {
+    let Waiting { line, .. } = move waits
+    for item in move line { let WaitingClaim { req, .. } = move item; reject(move req) }
+}
+
 priv fn collect(move req: Request, mut ops: Vec<(systole.core.Caller,systole.core.Op)>, mut answers: Vec<Destination>, mut waits: Vec<WaitingClaim>)
     needs { std.sys.Clock }
 {
@@ -49,12 +60,15 @@ priv fn try_claims(mut group: systole.core.Group, door: Door, waits: Vec<Waiting
     }
 }
 
-priv fn deliver_claims(mut waits: Vec<WaitingClaim>, move claims: Vec<Option<systole.core.Reply>>) {
+priv fn deliver_claims(door: Door, mut waits: Waiting, move claims: Vec<Option<systole.core.Reply>>) {
     let i = 0u64
-    for w in move std.mem.replace(mut waits,Vec.new_linear<WaitingClaim>()) {
+    for w in move std.mem.replace(mut waits.line,Vec.new_linear<WaitingClaim>()) {
         match move (try claims.replace(i,.None)) {
-            .Ok(.None) => waits.push_linear(move w),
+            .Ok(.None) => waits.line.push_linear(move w),
             .Ok(.Some(reply)) => {
+                if reply is .Claimed(jobs) && !jobs.is_empty() && !connected(door,w.conn) {
+                    for job in jobs { waits.missed.push(job.lease) }
+                }
                 let WaitingClaim { req, .. } = move w
                 let Request { answer, .. } = move req
                 respond(move answer,move reply)

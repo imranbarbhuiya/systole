@@ -56,8 +56,8 @@ test "the writer refuses a connection with default replacement settings" {
             let door = open_door("main")?
             defer close_door(move door)
             sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
-            let waits = Vec.new_linear<WaitingClaim>()
-            defer { for item in move waits { let WaitingClaim { req, .. } = move item; reject(move req) } }
+            let waits = Waiting { line: Vec.new_linear<WaitingClaim>() }
+            defer stop_waits(move waits)
             assert (try tick(counts,wake,ring,123,.{},mut systole.core.Sweep.new(),door,mut waits)) is .Err(.Usage)
             assert (try commit_group(counts,wake,ring,ch,door,enqueue_for_test(answer),123,mut waits)) is .Err(.Usage)
             assert answer.try_recv() is .Err(.Closed)

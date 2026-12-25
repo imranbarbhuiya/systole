@@ -46,8 +46,8 @@ test "a refusal leaves the other request committed and each gets its own answer"
         systole.core.migrate()?
         let door = open_door("main")?
         defer close_door(move door)
-        let waits = Vec.new_linear<WaitingClaim>()
-        defer { for item in move waits { let WaitingClaim { req, .. } = move item; reject(move req) } }
+        let waits = Waiting { line: Vec.new_linear<WaitingClaim>() }
+        defer stop_waits(move waits)
         let counts = std.sync.Mutex.new(stats()?)
         defer { let _ = counts.into_inner() }
         let wake = std.sync.Channel.new<bool>(1)
@@ -79,8 +79,8 @@ test "wake-ups that one commit leaves over make the next one due at once" {
         systole.core.migrate()?
         let door = open_door("main")?
         defer close_door(move door)
-        let waits = Vec.new_linear<WaitingClaim>()
-        defer { for item in move waits { let WaitingClaim { req, .. } = move item; reject(move req) } }
+        let waits = Waiting { line: Vec.new_linear<WaitingClaim>() }
+        defer stop_waits(move waits)
         let counts = std.sync.Mutex.new(stats()?)
         defer { let _ = counts.into_inner() }
         let wake = std.sync.Channel.new<bool>(1)
@@ -100,14 +100,20 @@ test "wake-ups that one commit leaves over make the next one due at once" {
     }
 }
 
-test "a failed commit withholds every reply and closes admission" {
+priv fn waiting_for_q(reply: std.sync.Channel<systole.core.Reply>) -> WaitingClaim {
+    let op = systole.core.Op.Claim { queues: ["q"], limit: 1, worker: "w", lease_ms: 1_000 }
+    let req = Request { by: .Main, op, answer: .Waiter(reply.sink()) }
+    WaitingClaim { req, conn: 7, until: std.u64.MAX }
+}
+
+test "a failed commit withholds every reply including a waiting claim and closes admission" {
     provide { std.sys.Host, sql.sqlite.Memory, SystemZones, IgnoreHints } {
         durable()?
         systole.core.migrate()?
         let door = open_door("main")?
         defer close_door(move door)
-        let waits = Vec.new_linear<WaitingClaim>()
-        defer { for item in move waits { let WaitingClaim { req, .. } = move item; reject(move req) } }
+        let waits = Waiting { line: Vec.new_linear<WaitingClaim>() }
+        defer stop_waits(move waits)
         let counts = std.sync.Mutex.new(stats()?)
         defer { let _ = counts.into_inner() }
         let wake = std.sync.Channel.new<bool>(1)
@@ -122,9 +128,15 @@ test "a failed commit withholds every reply and closes admission" {
         defer b.release()
         add_pending(ch, pending(2, b))
         assert (try submit(ch, .Main, .Cancel(3))) is .Err(.Overloaded)
+        let waiter = std.sync.Channel.new<systole.core.Reply>(1)
+        defer waiter.release()
+        std.sync.Mutex.with(door.waiting, |mut live: std.Map<u64,bool>| { live.insert(7,true) })
+        waits.line.push_linear(waiting_for_q(waiter))
         provide { FailCommit } {
             assert (try commit_group(counts, wake, ring, ch, door, enqueue_for_test(a), 123, mut waits)) is .Err(.Transaction)
         }
+        assert waiter.try_recv() is .Err(.Empty)
+        assert waits.line.len_linear() == 1
         assert systole.core.find_job(1)?.is_none()
         assert counted(counts) == (0, 0)
         assert wake.try_recv() is .Err(.Empty)
@@ -147,8 +159,8 @@ test "shutdown saves a completion without claiming the next job" {
         systole.core.migrate()?
         let door = open_door("main")?
         defer close_door(move door)
-        let waits = Vec.new_linear<WaitingClaim>()
-        defer { for item in move waits { let WaitingClaim { req, .. } = move item; reject(move req) } }
+        let waits = Waiting { line: Vec.new_linear<WaitingClaim>() }
+        defer stop_waits(move waits)
         let counts = std.sync.Mutex.new(stats()?)
         defer { let _ = counts.into_inner() }
         let wake = std.sync.Channel.new<bool>(1)
@@ -172,5 +184,43 @@ test "shutdown saves a completion without claiming the next job" {
         assert a.try_recv() is .Ok(.Completed(results)) && results == [.None]
         assert systole.core.find_job(1)? is .Some(done) && done.job.result == .Some("42")
         assert systole.core.find_job(2)? is .Some(next) && next.job.state is .Ready
+    }
+}
+
+test "a close during commit returns the attempt before expiry and cannot undo a later claim" {
+    provide { std.sys.Host, sql.sqlite.Memory, SystemZones, IgnoreHints } {
+        durable()?
+        systole.core.migrate()?
+        let door = open_door("main")?
+        defer close_door(move door)
+        let waits = Waiting { line: Vec.new_linear<WaitingClaim>() }
+        defer stop_waits(move waits)
+        let counts = std.sync.Mutex.new(stats()?)
+        defer { let _ = counts.into_inner() }
+        let wake = std.sync.Channel.new<bool>(1)
+        defer wake.release()
+        let ring = std.sync.Channel.new<bool>(1)
+        defer ring.release()
+        let reply = std.sync.Channel.new<systole.core.Reply>(1)
+        defer reply.release()
+        let g = systole.core.Group.new(123)
+        let _ = g.apply(.Enqueue([systole.core.NewJob { queue: "q", on_lost: .Hold, max_attempts: 1 }]))?
+        let claim = systole.core.Op.Claim { queues: ["q"], limit: 1, worker: "w", lease_ms: 1_000 }
+        let assigned = g.apply(claim.clone())?
+        let _ = g.finish()?
+        // The connection is no longer in the live set when the reply is ready.
+        waits.line.push_linear(waiting_for_q(reply))
+        deliver_claims(door,mut waits,[.Some(move assigned)])
+        assert waits.missed.len() == 1
+        let old = waits.missed[0]
+        let sweep = systole.core.Sweep.new()
+        let _ = tick(counts,wake,ring,2_000,.{},mut sweep,door,mut waits)?
+        assert systole.core.find_job(1)? is .Some(d) && d.job.state is .Ready && d.job.attempt == 0 && d.attempts.is_empty()
+        let next = systole.core.Group.new(2_001)
+        let _ = next.apply(move claim)?
+        let _ = next.finish()?
+        waits.missed.push(old)
+        let _ = tick(counts,wake,ring,2_002,.{},mut sweep,door,mut waits)?
+        assert systole.core.find_job(1)? is .Some(active) && active.job.state is .Active && active.job.claim_no != old.claim_no
     }
 }

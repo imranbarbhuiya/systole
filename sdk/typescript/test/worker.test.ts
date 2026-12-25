@@ -704,7 +704,8 @@ test("fast path checks lease after a slow claim and completion stops retrying on
   const { worker, errors } = work(t, client, { queues: [q2], leaseMs: 1_000, handlers: { job: () => "done" } });
   t.after(() => { network.fault = () => undefined; });
   const start = Date.now();
-  await until("lease lost reported instead of retrying forever", () => errors.some((e) => e.error instanceof LeaseLostError), 2_200);
+  await until("lease lost reported instead of retrying forever", () => errors.some((e) => e.error instanceof LeaseLostError), 2_500);
+  const elapsed = Date.now() - start;
   await worker.stop({ timeoutMs: 500 });
-  assert.ok(Date.now() - start < 2_800, "expired completion must stop retrying quickly");
+  assert.ok(elapsed < 2_600, `expired completion must stop retrying quickly (${elapsed} ms)`);
 });

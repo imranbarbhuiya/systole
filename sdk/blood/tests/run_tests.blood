@@ -2,10 +2,11 @@
 namespace systole_tests
 
 /// SIGTERM arrives once somebody notes `raise`.
-layer Raised: std.sys.Signals needs { std.sys.Signals, World } {
-    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
-        let _ = std.sys.Signals.try_recv(w)?
-        if count_notes("raise") > 0 { .Some(.Term) } else { .None }
+layer Raised: std.sys.Signals needs { std.sys.Signals, std.sys.Clock, World } {
+    fn wait(_w: std.sys.SignalWatcher, _timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        if count_notes("raise") > 0 { return .Some(.Term) }
+        std.sys.Clock.sleep(std.time.millis(10))
+        .None
     }
     fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
         World.note("signals are let through")

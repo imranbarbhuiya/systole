@@ -159,7 +159,7 @@ For a worker that dies in the middle, add the job with `on_lost: .Some(.Hold)`. 
 
 Know this about threads:
 
-- Every job takes three: the handler, one that can cut it off and one for heartbeats. Blood 0.0.20 gives a program about 250, so `run()` refuses a `concurrency` over about 79.
+- Every job takes three: the handler, one that can cut it off and one for heartbeats. Blood 0.0.20 gives a program about 250, so `run()` refuses a `concurrency` over about 79. The jobs of all workers in one program count together, and nothing refuses two workers that are too many only as a pair.
 - A handler that never returns can't be stopped. It keeps its job, its lease and the worker, which reports it once. Only a second signal ends the program then. Put a timeout on everything it waits for.
 - A trap, such as `v[i]` out of range, ends the whole program. Its jobs run again when their leases end.
 

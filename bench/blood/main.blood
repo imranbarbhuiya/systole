@@ -11,7 +11,7 @@ struct Opts { port: u16, token: str, role: str, n: u64, c: u64, batch: u64, rate
 @derive(std.Json)
 struct Item { id: u64, sent: i64, data: str }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 @std.Json(rename_all: "camelCase")
 struct Sent { seconds: f64, cpu: f64, peak: u64, lag_ms: f64 }
 
@@ -23,7 +23,6 @@ struct Worked { seconds: f64, cpu: f64, peak: u64, verified: u64, latency: Vec<i
 /// `struct rusage`: seconds and microseconds of user time, the same of system time, the most memory,
 /// and more. On macOS the microseconds have 32 bits, with padding after them.
 @repr(C)
-@derive(Copy)
 struct Rusage { words: [i64; 18] }
 
 extern service Usage {
@@ -45,7 +44,7 @@ fn high_water() -> Option<u64> needs { std.sys.Fs } {
     let status = std.sys.Fs.read_text("/proc/self/status") ?? ""
     for line in status.lines() {
         if line.starts_with("VmHWM:") {
-            let kib = std.text.parse_u64(line[6..].trim().split(" ").get(0) ?? "") catch { _ => return .None }
+            let kib = std.text.parse_u64(line[6..].trim().split(" ").get(0) ?? "") catch { std.Malformed | std.Overflow => return .None }
             return .Some(kib)
         }
     }
@@ -65,6 +64,7 @@ shareable service Tally {
     fn take(item: Item, start: i64)
     /// Whether all of them have come.
     fn all_here() -> bool
+    fn count() -> u64
     fn latency() -> Vec<i64>
 }
 
@@ -76,7 +76,7 @@ layer Tally.Live(n: u64, length: u64, timed_from: u64): Tally {
     fn take(item: Item, start: i64) {
         assert item.data == pad && item.id < n
         let last = seen.with { mut s =>
-            while s.ids.len() < n { s.ids.push(false) }
+            if s.ids.is_empty() { s.ids = Vec.filled<bool>(n, false) }
             assert !s.ids[item.id]
             s.ids[item.id] = true
             s.count += 1
@@ -86,6 +86,7 @@ layer Tally.Live(n: u64, length: u64, timed_from: u64): Tally {
         if last { done.store(true, .Release) }
     }
     fn all_here() -> bool { done.load(.Acquire) }
+    fn count() -> u64 { seen.with { mut s => s.count } }
     fn latency() -> Vec<i64> { seen.with { mut s => s.latency.clone() } }
 }
 
@@ -122,7 +123,7 @@ fn work(o: Opts) needs { systole.Client, systole.Handlers, Tally, Usage, std.Log
         while !Tally.all_here() || unfinished() > 0 { std.sys.Clock.sleep(std.time.millis(1)) }
         let seconds = seconds_since(start)
         let (cpu, peak) = usage()
-        print_last(std.json.encode(Worked { seconds, cpu: cpu - used, peak, verified: o.n, latency: Tally.latency() }))
+        print_last(std.json.encode(Worked { seconds, cpu: cpu - used, peak, verified: Tally.count(), latency: Tally.latency() }))
         std.tasks.Task.join_ok(move working)
     }
 }
@@ -181,7 +182,7 @@ fn send_lane(o: Opts, at: std.sync.Atomic<u64>, latest: std.sync.Mutex<u64>, sta
             let due = start + first * 1_000 * MS / o.rate
             let now = std.sys.Clock.now()
             if now < due { std.sys.Clock.sleep(std.time.nanos(due - now)) }
-            let late = std.sys.Clock.now() - due
+            let late = std.sys.Clock.now().saturating_sub(due)
             latest.with { mut most => if late > most { most = late } }
         }
         let sent = now_us()

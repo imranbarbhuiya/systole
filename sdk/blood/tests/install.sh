@@ -43,24 +43,30 @@ sed 's|{ "message-to-$to" }|{ loop { if to == "nobody" { break to.clone() } } }|
 cmp -s main.blood stuck.blood && exit 1
 mv stuck.blood main.blood
 blood build mail.main -o stuck
-./stuck work 2> "$dir/worker.log" &
-worker=$!
-id=$(./stuck add ada@example.com)
-for _ in $(seq 100); do
-  [[ $(api "/v1/jobs/$id") == *'"state":"active"'* ]] && break
-  sleep 0.1
-done
-kill -TERM $worker
-sleep 2
-kill -0 $worker # It waits for the handler.
-kill -TERM $worker
-for _ in $(seq 50); do
-  kill -0 $worker 2>/dev/null || break
-  sleep 0.1
-done
-if kill -0 $worker 2>/dev/null; then echo "It ignores the second signal"; exit 1; fi
-status=0
-wait $worker || status=$?
-worker=
-[[ $status == 143 ]] # Killed by SIGTERM.
+# $1: seconds between the two signals.
+kill_twice() {
+  ./stuck work 2> "$dir/worker.log" &
+  worker=$!
+  id=$(./stuck add ada@example.com)
+  for _ in $(seq 100); do
+    [[ $(api "/v1/jobs/$id") == *'"state":"active"'* ]] && break
+    sleep 0.1
+  done
+  kill -TERM $worker
+  sleep "$1"
+  kill -0 $worker # It waits for the handler.
+  kill -TERM $worker
+  for _ in $(seq 50); do
+    kill -0 $worker 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 $worker 2>/dev/null; then echo "It ignores the second signal"; exit 1; fi
+  status=0
+  wait $worker || status=$?
+  worker=
+  [[ $status == 143 ]] # Killed by SIGTERM.
+}
+kill_twice 2
+# A second signal that comes at once counts too.
+for _ in 1 2 3 4 5; do kill_twice 0.05; done
 echo "A second signal ended a worker with a handler that never returns"

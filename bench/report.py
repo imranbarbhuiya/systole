@@ -85,13 +85,21 @@ def clients(folder, meta):
         print("\n## By language: " + title)
         table("Client", columns, [(tool, zip(*map(extract, group), strict=True)) for tool, group in runs.items()])
 
+    def why_dash():
+        for tool, group in runs.items():
+            if any(t["worker"].get("limited") for r in group for t in r["timings"].values()):
+                print(f"\n—: `{tool}` can't run {slots} jobs at once. It finished them {cfg['clients'][tool]['maxSlots']} at a time, "
+                      "so there is no figure to compare.")
+
     if runs:
         by_client("adding, jobs/s", adding, lambda r: [n / r["timings"][k]["producer"]["seconds"] for k in puts])
         by_client("finishing, jobs/s", finishing, lambda r: [finished(r, k, lambda w: drained / w["seconds"]) for k in works])
+        why_dash()
         by_client("client CPU while adding, µs per job", adding,
                   lambda r: [r["timings"][k]["producer"]["cpu"] / n * 1e6 for k in puts])
         by_client("client CPU while finishing, µs per job", finishing,
                   lambda r: [finished(r, k, lambda w: w["cpu"] / drained * 1e6) for k in works])
+        why_dash()
         by_client(f"pickup at {cfg['rate']} jobs/s in ms, peak memory in MiB", ["p50", "p95", "p99", "Producer", "Worker"],
                   lambda r: [percentile(r["pickup"]["worker"]["latency"], p) for p in (50, 95, 99)]
                   + [r["timings"]["64"][role]["peak"] / 1024 for role in ("producer", "worker")])

@@ -289,6 +289,10 @@ fn stops() needs { Parts } fails { Wrong } {
     gives_back_what_a_late_claim_brings()?
     World.reset()
     a_cancelled_scope_sends_nothing_more()?
+    for stop_first in [false, true] {
+        World.reset()
+        a_cancelled_scope_tells_the_handlers(stop_first)?
+    }
 }
 
 /// Nothing gets through once the scope is cancelled, so a worker that tries again would do it without
@@ -301,6 +305,34 @@ fn a_cancelled_scope_sends_nothing_more() needs { Parts } fails { Wrong } {
     let sent = count_notes("sent /v1/complete") - before
     check(sent <= 3, "$sent more requests after the scope was cancelled")?
     check(count_notes("worker stopped") == 1 && has_note("report job $id", "the scope was cancelled"), "nobody was told: ${World.notes()}")?
+}
+
+/// The handler has a minute to finish, but nobody would get its result. That holds too if the worker was
+/// already stopping.
+fn a_cancelled_scope_tells_the_handlers(stop_first: bool) needs { Parts } fails { Wrong } {
+    let id = add(Work.Job.heed("q", 15_000))?
+    let worker = systole.Worker { queues: ["q"], shutdown_timeout_ms: 60_000, stop_grace_ms: 5_000 }
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    let started = scope {
+        let token = std.tasks.scope_token()
+        let cancelling = fork { cancel_when_it_runs(id, stop, stop_first, token) }
+        work_until(worker, stop)
+        std.tasks.Task.join_ok(move cancelling)
+    }
+    if started is .Err(error) { fail error.clone() }
+    check(count_notes("told $id the worker is shutting down") == 1, "the handler worked on for nobody: ${World.notes()}")?
+}
+
+fn cancel_when_it_runs(id: str, stop: std.sync.WaitFlag, stop_first: bool, token: std.tasks.CancelToken) -> Result<(), Wrong> needs { Parts } {
+    let started = try noted("start heed $id", 1)
+    if stop_first {
+        stop.notify_all()
+        // By then the worker waits for the handler.
+        let _ = systole.Client.pause(1_000)
+    }
+    token.cancel()
+    started
 }
 
 fn work_until_cancelled(worker: systole.Worker) needs { Parts } {

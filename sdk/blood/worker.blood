@@ -7,7 +7,7 @@ const OTHER_THREADS: u64 = 16
 const MAX_BATCH_BYTES: u64 = 8_388_608 // Half of what the server takes.
 /// The timer looks at least this often while there are jobs.
 const TICK: u64 = 250_000_000
-/// How often `run` looks for a signal.
+/// How often `run` looks whether the worker has ended without a signal.
 const SIGNAL_TICK: u64 = 100_000_000
 
 /// Claims jobs and runs their handlers.
@@ -66,8 +66,8 @@ priv fn work_until(worker: Worker, stop: std.sync.WaitFlag, over: std.sync.WaitF
 
 /// Returns on a signal, and when the worker ends without one.
 priv fn wait_for_signal(signals: std.sys.SignalWatcher, over: std.sync.WaitFlag) needs { std.sys.Signals, std.Log } {
-    while !over.wait_timeout(SIGNAL_TICK) {
-        let got = try std.sys.Signals.try_recv(signals)
+    while !over.is_set() {
+        let got = try std.sys.Signals.wait(signals, .Some(SIGNAL_TICK))
         if got is .Err(_) { std.Log.error("can't wait for signals, so the worker stops") }
         if !(got is .Ok(.None)) { return }
     }
@@ -665,9 +665,14 @@ priv fn stop_claiming(desk: Desk) {
     ring(desk.claim_bell)
 }
 
-/// Waits until every job is done or given back.
+/// Waits until every job is done or given back. Once the scope is cancelled no result gets through, so
+/// the handlers are told at once.
 priv fn finish_jobs(desk: Desk, worker: Worker) needs { Client } {
-    if all_done_within(desk, worker.shutdown_timeout_ms) { return }
+    let until = Client.now().saturating_add(ms_to_ns(worker.shutdown_timeout_ms))
+    while !std.tasks.scope_cancelled() && Client.now() < until {
+        // Nothing wakes this wait when the scope is cancelled.
+        if all_done_within(desk, at_most(until.saturating_sub(Client.now()), TICK) / MS + 1) { return }
+    }
     let now = Client.now()
     desk.board.with_mutex { mut b => interrupt_all(mut b, now) }
     ring(desk.timer_bell)

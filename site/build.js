@@ -26,7 +26,7 @@ if (!js.success) throw new AggregateError(js.logs, "The script didn't build");
 const play = await Bun.build({ entrypoints: [join(here, "src/demo.js")], outdir: join(dist, "a"), minify: true, format: "iife", target: "browser", naming: "[name]-[hash].[ext]" });
 if (!play.success) throw new AggregateError(play.logs, "The demo's script didn't build");
 const sha = (text) => `'sha256-${createHash("sha256").update(text).digest("base64")}'`;
-const dashboard = read("apps/systole/web/index.html").replace("url(anton.woff2)", "url(/fonts/anton.woff2)").split("<script>");
+const dashboard = read("apps/systole/web/index.html").split("<script>");
 if (dashboard.length !== 2) throw new Error("The dashboard has more than one script now, so the demo needs a look");
 write("demo.html", dashboard.join(`<script src="/a/${play.outputs[0].path.split("/").pop()}"></script>\n<script>`));
 const demoPolicy = `default-src 'none'; script-src 'self' ${sha(dashboard[1].split("</script>")[0])}; style-src ${sha(dashboard[0].match(/<style>(.*?)<\/style>/s)[1])}; img-src data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`;

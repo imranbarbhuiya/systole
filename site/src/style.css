@@ -125,7 +125,7 @@ pre{margin:0;background:var(--box);color:#f7ebe7;padding:18px 20px;overflow-x:au
 .prose strong,.lead strong{font-weight:400;color:var(--redt)}.prose strong code{color:var(--ink)}.prose blockquote{margin:0;border-left:2px solid var(--redt);padding-left:16px}
 .anc{text-decoration:none;color:inherit}.anc:hover::after{content:" #";color:var(--redt)}
 .scroll{overflow-x:auto}.scroll table{border-collapse:collapse;font-size:14px;line-height:1.5;min-width:100%}.scroll th,.scroll td{text-align:left;vertical-align:top;padding:9px 16px 9px 0;border-bottom:1px solid var(--line);font-weight:400;min-width:7em}.scroll th{color:var(--mute)}
-.stand td:not(:first-child){white-space:nowrap}.stand b{font-weight:400;color:var(--redt)}.stand{margin-top:24px;max-width:900px}
+.stand td:not(:first-child){white-space:nowrap}.stand b{font-weight:400;color:var(--redt)}.stand{margin-top:24px;max-width:900px}@media(max-width:520px){.stand table{font-size:13px}.stand th,.stand td{min-width:0;padding-right:10px}}
 .fine{margin-top:24px;color:var(--soft);max-width:50em;font-size:15px}.fine+.fine{margin-top:10px}
 .pick{margin-top:22px;padding-left:22px;max-width:46em}.pick li+li{margin-top:8px}.pick li::marker{color:var(--redt)}.pick b{font-weight:400;color:var(--redt)}
 .dead{display:grid;gap:32px 56px;align-items:center}@media(min-width:820px){.dead{grid-template-columns:minmax(0,1fr) auto}}

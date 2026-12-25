@@ -118,31 +118,50 @@ priv fn after(c: std.json.Cursor) -> systole.core.After fails { std.json.Bad } {
     systole.core.After { jobs: ids, when: when(c)? }
 }
 
+// A lookup by name skips all preceding values, including a payload of up to 1 MiB.
+// Walk the object once and check fields that depend on one another at the end.
 priv fn new_job(c: std.json.Cursor) -> systole.core.NewJob fails { std.json.Bad } {
-    fields(c, ["queue","group","name","payload","priority","delay_ms","run_at","max_attempts","backoff","unique_key","unique_for_ms","on_duplicate","on_lost","after","traceparent"])?
-    let job = systole.core.NewJob { queue: named(c.field("queue")?.as_str()?)? }
-    if c.get_field("group")? is .Some(n) { job.group = .Some(named(n.as_str()?)?) }
-    if c.get_field("name")? is .Some(n) { job.name = named(n.as_str()?)? }
-    if c.get_field("payload")? is .Some(p) { job.payload = raw(p)? }
-    job.priority = number(c, "priority", 0)?
-    job.max_attempts = number(c, "max_attempts", 5)?
-    if opt_num(c, "delay_ms")? is .Some(delay) { job.start = .After(delay) }
-    if opt_num(c, "run_at")? is .Some(at) {
-        if job.start is .After { fail bad("either run_at or delay_ms") }
-        job.start = .At(at)
+    let job = systole.core.NewJob { queue: "" }
+    let key: Option<str> = .None
+    let duration: Option<i64> = .None
+    let seen: Vec<str> = []
+    let iter = c
+    while iter.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if seen.contains(name) { fail bad("no duplicate fields") }
+        let v = f.value
+        match name {
+            "queue" => job.queue = named(v.as_str()?)?,
+            "name" => job.name = named(v.as_str()?)?,
+            "payload" => job.payload = raw(v)?,
+            "group" => job.group = .Some(named(v.as_str()?)?),
+            "priority" => job.priority = v.as_i64()?,
+            "max_attempts" => job.max_attempts = v.as_i64()?,
+            "delay_ms" => job.start = .After(v.as_i64()?),
+            "run_at" => job.start = .At(v.as_i64()?),
+            "backoff" => job.backoff = backoff(v)?,
+            "unique_key" => key = .Some(named(v.as_str()?)?),
+            "unique_for_ms" => duration = .Some(v.as_i64()?),
+            "on_duplicate" => job.replace = match v.as_str()? {
+                "keep" => false,
+                "replace" => true,
+                _ => fail bad("on_duplicate keep or replace"),
+            },
+            "on_lost" => job.on_lost = on_lost(v.as_str()?)?,
+            "traceparent" => job.traceparent = .Some(v.as_str()?),
+            "after" => job.after = .Some(after(v)?),
+            _ => fail bad("known fields only"),
+        }
+        seen.push(move name)
     }
-    if c.get_field("backoff")? is .Some(b) { job.backoff = backoff(b)? }
-    let duration = opt_num(c, "unique_for_ms")?
-    if c.get_field("unique_key")? is .Some(key) {
-        job.unique = .Some(systole.core.Unique { key: named(key.as_str()?)?, for_ms: duration })
-    } else if duration.is_some() { fail bad("unique_key with unique_for_ms") }
-    if c.get_field("on_duplicate")? is .Some(v) {
-        job.replace = match v.as_str()? { "keep" => false, "replace" => true, _ => fail bad("on_duplicate keep or replace") }
-        if job.unique is .None { fail bad("unique_key with on_duplicate") }
+    if job.queue.is_empty() { fail bad("queue") }
+    if seen.contains("delay_ms") && seen.contains("run_at") { fail bad("either run_at or delay_ms") }
+    if key is .Some(k) {
+        job.unique = .Some(systole.core.Unique { key: k.clone(), for_ms: duration })
+    } else {
+        if duration.is_some() { fail bad("unique_key with unique_for_ms") }
+        if seen.contains("on_duplicate") { fail bad("unique_key with on_duplicate") }
     }
-    if c.get_field("on_lost")? is .Some(v) { job.on_lost = on_lost(v.as_str()?)? }
-    if c.get_field("traceparent")? is .Some(v) { job.traceparent = .Some(v.as_str()?) }
-    if c.get_field("after")? is .Some(v) { job.after = .Some(after(v)?) }
     job
 }
 

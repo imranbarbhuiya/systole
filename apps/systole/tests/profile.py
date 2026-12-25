@@ -1,7 +1,7 @@
 """Build a disposable instrumented executable to inspect group sizes and disk costs.
 
 Run node apps/systole/tests/load.mjs dist/instrumented 1 with stderr redirected.
-Timings are nanoseconds. Group fields are count, begin, apply, next_wake, commit,
+Timings are nanoseconds. Group fields are count, begin, apply, finish, commit,
 then replies and enqueueing hints. Sync time is included in commit time.
 """
 import shutil
@@ -44,29 +44,24 @@ priv layer ProbeFs: std.sys.Fs needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio 
 }
 """)
     writer = app / "writer.blood"
-    edit(writer, "needs { sql.Db, systole.core.Zones, Hints } fails",
-         "needs { std.sys.Clock, std.sys.Stdio, sql.Db, systole.core.Zones, Hints } fails")
-    edit(writer, "needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails",
-         "needs { std.sys.Stdio, sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails")
+    # Allow commit_group, tick and write_loop to print their samples.
+    for _ in range(3):
+        edit(writer, "needs { sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails",
+             "needs { std.sys.Stdio, sql.Db, systole.core.Zones, Hints, std.sys.Clock } fails")
     edit(writer, "let result = try sql.tx_write", """let count = ops.len()
     let begin = std.sys.Clock.now()
     let applying = begin
     let checking = begin
-    let committing = begin
     let result = try sql.tx_write""")
     edit(writer, "let group = systole.core.Group.new(now)", """applying = std.sys.Clock.now()
             let group = systole.core.Group.new(now)""")
-    edit(writer, "(move events, systole.core.next_wake()?)", """checking = std.sys.Clock.now()
-            let deadline = systole.core.next_wake()?
-            committing = std.sys.Clock.now()
-            (move events, deadline)""")
-    edit(writer, "if result is .Err(e)", """let committed = std.sys.Clock.now()
-    if result is .Err(e)""")
+    edit(writer, "work = group.work()", """checking = std.sys.Clock.now()
+            work = group.work()""")
     edit(writer, "    next\n}", """    let done = std.sys.Clock.now()
-    std.sys.Stdio.eprintln("group $count ${applying-begin} ${checking-applying} ${committing-checking} ${committed-committing} ${done-committed}")
+    std.sys.Stdio.eprintln("group $count ${applying-begin} ${checking-applying} ${applied-checking} $commit_ns ${done-applied-commit_ns}")
     next
 }""")
-    edit(writer, "deadline = tick(hints, now, keep)?", """let t = std.sys.Clock.now()
-            deadline = tick(hints, now, keep)?
+    edit(writer, "deadline = tick(stats, hints, ring, now, keep, mut sweep)?", """let t = std.sys.Clock.now()
+            deadline = tick(stats, hints, ring, now, keep, mut sweep)?
             std.sys.Stdio.eprintln("tick ${std.sys.Clock.now()-t}")""")
     subprocess.run(["blood", "build", "systole.app.main", "-o", destination], cwd=tmp, check=True)

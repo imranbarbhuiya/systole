@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
+from ._pool import HttpPool
 from ._wire import check_controls, decode, fields, refusal, segment, unexpected
 from .errors import SystoleError
 from .models import JSON
@@ -57,6 +58,11 @@ class Transport:
         self.timeout = timeout
         self.retries = retries
         self._session: aiohttp.ClientSession | None = None
+        self._pool: HttpPool | None = (
+            HttpPool(parts.hostname, self.server[1], parts.netloc, parts.path.rstrip("/"), self.token)
+            if parts.scheme == "http"
+            else None
+        )
         self._closed = False
 
     @property
@@ -76,6 +82,8 @@ class Transport:
 
     async def close(self) -> None:
         self._closed = True
+        if self._pool is not None:
+            self._pool.close()
         if self._session is not None:
             await self._session.close()
 
@@ -90,9 +98,27 @@ class Transport:
         timeout: float | None = None,
     ) -> dict[str, JSON]:
         attempts = self.retries if retries is None else retries
-        headers = {"Content-Type": "application/json"} if body is not None else None
-        deadline = aiohttp.ClientTimeout(total=timeout or self.timeout, ceil_threshold=float("inf"))
+        wait = timeout or self.timeout
         answer_lost = False
+        if self._pool is not None:
+            for n in range(attempts + 1):
+                try:
+                    status, raw = await self._pool.request(method, path, body, wait)
+                    return _answer(status, raw)
+                except (OSError, TimeoutError) as exc:
+                    if not repeatable or n == attempts:
+                        raise SystoleError("network", f"{method} {path}: {str(exc) or 'no answer'}") from exc
+                    answer_lost = method != "GET"
+                except SystoleError as exc:
+                    if n == attempts or not (exc.code == "overloaded" or (repeatable and exc.outcome_unknown)):
+                        exc._answer_lost = answer_lost
+                        raise
+                    answer_lost |= method != "GET" and exc.outcome_unknown
+                await asyncio.sleep(backoff(n))
+            raise AssertionError("unreachable")
+
+        headers = {"Content-Type": "application/json"} if body is not None else None
+        deadline = aiohttp.ClientTimeout(total=wait, ceil_threshold=float("inf"))
         for n in range(attempts + 1):
             try:
                 async with self.session.request(
@@ -123,6 +149,21 @@ class Transport:
         # A long filter may exceed the server's URL limit. Extra hints are harmless.
         if len(query) <= 8000:
             path += "?queues=" + query
+        if self._pool is not None:
+            try:
+                status, meta, chunks = await self._pool.open_stream(path, self.timeout, 45.0)
+                if status != 200:
+                    _answer(status, meta)
+                    raise unexpected("an event stream")
+                ctype = meta.split(b";", 1)[0].strip().lower()
+                if ctype != b"text/event-stream":
+                    raise unexpected("an event stream")
+                yield "open", {}
+                async for item in parse_events(chunks):
+                    yield item
+                return
+            except (OSError, TimeoutError) as exc:
+                raise SystoleError("network", f"GET {path}: {str(exc) or 'no answer'}") from exc
         timeout = aiohttp.ClientTimeout(total=None, connect=self.timeout, sock_read=45)
         try:
             async with self.session.get(

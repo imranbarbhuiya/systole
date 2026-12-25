@@ -884,3 +884,40 @@ class Units(unittest.IsolatedAsyncioTestCase):
         ]:
             with self.assertRaises(WebhookVerificationError):
                 verify_webhook(secret, headers, raw)
+
+    async def test_raw_pool_framing(self) -> None:
+        # Raw TCP framing: 100 Continue + split chunked response + Connection: close.
+        step = 0
+
+        async def handle_tcp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal step
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                step += 1
+                if step == 1:
+                    part1 = b'{"id"'
+                    part2 = b':"99","duplicate":false}'
+                    writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    await writer.drain()
+                    writer.write(f"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{len(part1):x}\r\n".encode() + part1 + b"\r\n")
+                    await writer.drain()
+                    await asyncio.sleep(0.01)
+                    writer.write(f"{len(part2):x}\r\n".encode() + part2 + b"\r\n0\r\n\r\n")
+                    await writer.drain()
+                else:
+                    writer.write(b'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 11\r\n\r\n{"ok":true}')
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        srv = await asyncio.start_server(handle_tcp, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            async with AsyncClient(f"http://127.0.0.1:{port}", retries=0) as client:
+                added = await client.enqueue("q")
+                self.assertEqual(added, Enqueued("99", False, False))
+                await client.run_schedule("s")
+        finally:
+            srv.close()
+            await srv.wait_closed()

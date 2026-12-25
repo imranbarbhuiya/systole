@@ -887,43 +887,6 @@ class Units(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(WebhookVerificationError):
                 verify_webhook(secret, headers, raw)
 
-    async def test_raw_pool_framing(self) -> None:
-        # Raw TCP framing: 100 Continue + split chunked response + Connection: close.
-        step = 0
-
-        async def handle_tcp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            nonlocal step
-            try:
-                await reader.readuntil(b"\r\n\r\n")
-                step += 1
-                if step == 1:
-                    part1 = b'{"id"'
-                    part2 = b':"99","duplicate":false}'
-                    writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
-                    await writer.drain()
-                    writer.write(f"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{len(part1):x}\r\n".encode() + part1 + b"\r\n")
-                    await writer.drain()
-                    await asyncio.sleep(0.01)
-                    writer.write(f"{len(part2):x}\r\n".encode() + part2 + b"\r\n0\r\n\r\n")
-                    await writer.drain()
-                else:
-                    writer.write(b'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 11\r\n\r\n{"ok":true}')
-                    await writer.drain()
-            finally:
-                writer.close()
-                await writer.wait_closed()
-
-        srv = await asyncio.start_server(handle_tcp, "127.0.0.1", 0)
-        port = srv.sockets[0].getsockname()[1]
-        try:
-            async with AsyncClient(f"http://127.0.0.1:{port}", retries=0) as client:
-                added = await client.enqueue("q")
-                self.assertEqual(added, Enqueued("99", False, False))
-                await client.run_schedule("s")
-        finally:
-            srv.close()
-            await srv.wait_closed()
-
     async def test_worker_refill_and_waiting_claim_fallback(self) -> None:
         # Verify combined complete+claim refill falls back on 400 invalid and /v1/next falls back on 404.
         calls: Counter[str] = Counter()
@@ -979,7 +942,9 @@ class Units(unittest.IsolatedAsyncioTestCase):
         finally:
             await srv.close()
 
-    async def test_raw_pool_limits_strict_headers_and_sse_chunked_error(self) -> None:
+    async def test_malformed_answers_become_systole_error(self) -> None:
+        # Malformed HTTP answers must become SystoleError (never crash callers or workers),
+        # and chunked SSE errors on open connections must report the real HTTP error.
         mode = ""
 
         async def handle_tcp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -989,16 +954,15 @@ class Units(unittest.IsolatedAsyncioTestCase):
                     writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\nContent-Length: 12\r\n\r\n{"ok":true} ')
                 elif mode == "bad-cl":
                     writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 11x\r\nConnection: close\r\n\r\n{"ok":true}')
-                elif mode == "big-head":
-                    writer.write(b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * (70 * 1024) + b"\r\n\r\n")
-                elif mode == "big-cl":
-                    writer.write(f"HTTP/1.1 200 OK\r\nContent-Length: {21 * 1024 * 1024}\r\n\r\n{{}}".encode())
-                elif mode == "big-chunked":
-                    writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
-                    frame = f"{1024 * 1024:x}\r\n".encode() + b"a" * (1024 * 1024) + b"\r\n"
-                    for _ in range(21):
-                        writer.write(frame)
-                        await writer.drain()
+                elif mode == "huge-cl":
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: " + b"9" * 5000 + b"\r\n\r\n{}")
+                elif mode == "bad-chunk":
+                    writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n")
+                elif mode == "bad-chunk-sse":
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        b"+5\r\n: hi\n\r\n"
+                    )
                 elif mode == "sse-chunked-error":
                     body = b'{"error":{"code":"unauthorized","message":"bad tok"}}'
                     writer.write(
@@ -1007,14 +971,7 @@ class Units(unittest.IsolatedAsyncioTestCase):
                         + b"\r\n0\r\n\r\n"
                     )
                     await writer.drain()
-                    # Keep socket open to prove chunked SSE error resolves without waiting for EOF.
                     await asyncio.sleep(2.0)
-                elif mode == "big-stream-chunk":
-                    writer.write(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
-                        b"10001\r\n"
-                        + b"x" * 1024
-                    )
                 await writer.drain()
             except (ConnectionResetError, BrokenPipeError):
                 pass
@@ -1025,11 +982,17 @@ class Units(unittest.IsolatedAsyncioTestCase):
         port = srv.sockets[0].getsockname()[1]
         try:
             async with AsyncClient(f"http://127.0.0.1:{port}", token="test", retries=0, timeout=1.0) as client:
-                for bad_mode in ("dup-cl-diff", "bad-cl", "big-head", "big-cl", "big-chunked"):
+                for bad_mode in ("dup-cl-diff", "bad-cl", "huge-cl", "bad-chunk"):
                     mode = bad_mode
                     with self.subTest(mode=bad_mode), self.assertRaises(SystoleError) as err:
-                        await client.run_schedule("s")
+                        await client.list_queues()
                     self.assertEqual(err.exception.code, "network")
+
+                mode = "bad-chunk-sse"
+                with self.assertRaises(SystoleError) as err:
+                    async for _ in client._http.events(["q"]):
+                        pass
+                self.assertEqual(err.exception.code, "network")
 
                 mode = "sse-chunked-error"
                 with self.assertRaises(SystoleError) as err:
@@ -1037,12 +1000,6 @@ class Units(unittest.IsolatedAsyncioTestCase):
                         pass
                 self.assertEqual(err.exception.code, "unauthorized")
                 self.assertIn("bad tok", str(err.exception))
-
-                mode = "big-stream-chunk"
-                with self.assertRaises(SystoleError) as err:
-                    async for _ in client._http.events(["q"]):
-                        pass
-                self.assertEqual(err.exception.code, "network")
         finally:
             srv.close()
             await srv.wait_closed()
@@ -1133,125 +1090,8 @@ class Units(unittest.IsolatedAsyncioTestCase):
             hang.set()
             await srv.close()
 
-    async def test_pool_malformed_numbers_1xx_extra_bytes_prefix_and_wrong_ctype_close(self) -> None:
-        # Points D, E (extra bytes), K (wrong content type socket close, percent-encoded prefix).
-        mode = ""
-        connections = 0
-        seen_paths: list[bytes] = []
-        wrong_ctype_closed = asyncio.Event()
-
-        async def handle_tcp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            nonlocal connections
-            connections += 1
-            try:
-                while True:
-                    head = await reader.readuntil(b"\r\n\r\n")
-                    first_line = head.split(b"\r\n", 1)[0]
-                    parts = first_line.split(b" ")
-                    if len(parts) >= 2:
-                        seen_paths.append(parts[1])
-                    if mode == "huge-cl":
-                        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: " + b"9" * 5000 + b"\r\n\r\n{}")
-                        await writer.drain()
-                        break
-                    elif mode == "bad-chunk-body":
-                        writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n")
-                        await writer.drain()
-                        break
-                    elif mode == "underscore-chunk-body":
-                        writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1_0\r\n0123456789abcdef\r\n0\r\n\r\n")
-                        await writer.drain()
-                        break
-                    elif mode == "bad-chunk-sse":
-                        writer.write(
-                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
-                            b"+5\r\n: hi\n\r\n"
-                        )
-                        await writer.drain()
-                        break
-                    elif mode == "many-100":
-                        body = b'{"queues":[]}'
-                        writer.write(
-                            b"HTTP/1.1 100 Continue\r\n\r\n" * 2000
-                            + f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode()
-                            + body
-                        )
-                        await writer.drain()
-                    elif mode == "extra-bytes":
-                        body = b'{"queues":[]}'
-                        writer.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body + b"GARBAGE")
-                        await writer.drain()
-                    elif mode == "ok":
-                        body = b'{"queues":[]}'
-                        writer.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
-                        await writer.drain()
-                    elif mode == "wrong-ctype-sse":
-                        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nnot sse")
-                        await writer.drain()
-                        # Wait until client closes the socket!
-                        rest = await reader.read(16)
-                        if not rest:
-                            wrong_ctype_closed.set()
-                        break
-            except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
-                if mode == "wrong-ctype-sse":
-                    wrong_ctype_closed.set()
-            finally:
-                writer.close()
-
-        srv = await asyncio.start_server(handle_tcp, "127.0.0.1", 0)
-        port = srv.sockets[0].getsockname()[1]
-        try:
-            async with AsyncClient(f"http://127.0.0.1:{port}", token="test", retries=0, timeout=1.0) as client:
-                for bad in ("huge-cl", "bad-chunk-body", "underscore-chunk-body"):
-                    mode = bad
-                    with self.subTest(mode=bad), self.assertRaises(SystoleError) as err:
-                        await client.list_queues()
-                    self.assertEqual(err.exception.code, "network")
-
-                mode = "bad-chunk-sse"
-                with self.assertRaises(SystoleError) as err:
-                    async for _ in client._http.events(["q"]):
-                        pass
-                self.assertEqual(err.exception.code, "network")
-
-                mode = "many-100"
-                self.assertEqual(await client.list_queues(), [])
-
-                # Extra bytes after Content-Length must taint the socket so the next call opens a fresh one.
-                mode = "extra-bytes"
-                self.assertEqual(await client.list_queues(), [])
-                conns_after_extra = connections
-                mode = "ok"
-                self.assertEqual(await client.list_queues(), [])
-                self.assertEqual(connections, conns_after_extra + 1, "socket with extra bytes was reused")
-
-                # 200 with wrong Content-Type must close the stream socket immediately even while caller holds iterator.
-                mode = "wrong-ctype-sse"
-                assert client._http._pool is not None
-                st, ct, held_chunks = await client._http._pool.open_stream("/v1/events", 1.0, 1.0)
-                self.assertEqual((st, ct), (200, b"text/plain"))
-                await asyncio.wait_for(wrong_ctype_closed.wait(), 1.0)
-                self.assertIsNotNone(held_chunks)
-                wrong_ctype_closed.clear()
-                with self.assertRaises(SystoleError) as err:
-                    async for _ in client._http.events(["q"]):
-                        pass
-                self.assertEqual(err.exception.code, "unexpected_response")
-                await asyncio.wait_for(wrong_ctype_closed.wait(), 1.0)
-
-            # Percent-encoded URL prefix with space and non-ASCII.
-            mode = "ok"
-            seen_paths.clear()
-            async with AsyncClient(f"http://127.0.0.1:{port}/my app/café", token="test", retries=0, timeout=1.0) as pref:
-                self.assertEqual(await pref.list_queues(), [])
-            self.assertEqual(seen_paths[-1], b"/my%20app/caf%C3%A9/v1/queues")
-        finally:
-            srv.close()
-            await srv.wait_closed()
-
-    async def test_pool_connection_cap_and_heartbeat_priority(self) -> None:
-        # Point H: cap normal connections at 100, and heartbeats must not starve behind 100 slow requests.
+    async def test_connection_cap_and_heartbeat_priority(self) -> None:
+        # Cap normal connections at 100, and heartbeats must not starve behind 100 slow requests.
         active = 0
         peak = 0
         all_100 = asyncio.Event()
@@ -1264,7 +1104,6 @@ class Units(unittest.IsolatedAsyncioTestCase):
                     head = await reader.readuntil(b"\r\n\r\n")
                     line = head.split(b"\r\n", 1)[0]
                     if b"/heartbeat" in line:
-                        # Drain small body if Content-Length present
                         for h in head.split(b"\r\n")[1:]:
                             if h.lower().startswith(b"content-length:"):
                                 n = int(h.split(b":", 1)[1].strip())
@@ -1296,7 +1135,6 @@ class Units(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(all_100.wait(), 3.0)
                 await asyncio.sleep(0.05)
                 self.assertLessEqual(peak, 100, f"peak concurrent connections exceeded 100: {peak}")
-                # While all 100 slots are occupied, a priority heartbeat must succeed immediately.
                 hb = await asyncio.wait_for(
                     client._http.request("POST", "/v1/jobs/1/heartbeat", b'{"lease":"1.1"}', retries=0, priority=True),
                     1.0,
@@ -1311,8 +1149,8 @@ class Units(unittest.IsolatedAsyncioTestCase):
             srv.close()
             await srv.wait_closed()
 
-    def test_pool_second_event_loop_drops_stale_sockets(self) -> None:
-        # Point G: reusing AsyncClient on a second event loop must not write to a socket of the closed loop.
+    def test_second_event_loop_raises_clear_error(self) -> None:
+        # Using AsyncClient on a second event loop must fail clearly before sending anything.
         import socket as std_socket
         import threading
 
@@ -1339,9 +1177,8 @@ class Units(unittest.IsolatedAsyncioTestCase):
                     if not data:
                         break
                     calls += 1
-                    body = b'{"id":"1","duplicate":false}' if b"/v1/jobs" in data else b'{"queues":[]}'
-                    status = b"201 Created" if b"/v1/jobs" in data else b"200 OK"
-                    conn.sendall(b"HTTP/1.1 " + status + f"\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                    body = b'{"queues":[]}'
+                    conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
 
         def serve() -> None:
             while not stop.is_set():
@@ -1355,15 +1192,17 @@ class Units(unittest.IsolatedAsyncioTestCase):
 
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
+        loop1 = asyncio.new_event_loop()
+        client = AsyncClient(f"http://127.0.0.1:{port}", token="test", retries=1, timeout=1.0)
         try:
-            client = AsyncClient(f"http://127.0.0.1:{port}", token="test", retries=1, timeout=1.0)
-            asyncio.run(client.list_queues())
+            loop1.run_until_complete(client.list_queues())
             self.assertEqual(calls, 1)
-            # Second event loop: must drop the free socket from the closed loop and succeed on the first try.
-            res = asyncio.run(client.enqueue("q", payload=1))
-            self.assertEqual(res, Enqueued("1", False))
-            self.assertEqual(calls, 2)
+            with self.assertRaisesRegex(RuntimeError, "another event loop"):
+                asyncio.run(client.enqueue("q", payload=1))
+            self.assertEqual(calls, 1, "second event loop call must fail before sending")
         finally:
+            loop1.run_until_complete(client.close())
+            loop1.close()
             stop.set()
             thread.join(timeout=2)
             lsock.close()

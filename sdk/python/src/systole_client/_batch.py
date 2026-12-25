@@ -20,11 +20,11 @@ def _never() -> bool:
 class SyncWaiter(Generic[T]):
     """Lightweight cross-thread waiter for `Client.enqueue`, avoiding per-call Futures and Tasks."""
 
-    __slots__ = ("body", "event", "result", "error")
+    __slots__ = ("body", "error", "lock", "result")
 
-    def __init__(self, body: bytes, event: threading.Event):
+    def __init__(self, body: bytes, lock: threading.Lock):
         self.body = body
-        self.event = event
+        self.lock = lock
         self.result: T | None = None
         self.error: BaseException | None = None
 
@@ -56,7 +56,7 @@ def _resolve(item: Item[T], value: T) -> None:
             fut.set_result(value)
     elif item.waiter is not None:
         item.waiter.result = value
-        item.waiter.event.set()
+        item.waiter.lock.release()
     elif item.on_done is not None:
         item.on_done(None)
 
@@ -71,7 +71,7 @@ def _fail_one(item: Item[T], error: Exception) -> None:
             fut.set_exception(error)
     elif item.waiter is not None:
         item.waiter.error = error
-        item.waiter.event.set()
+        item.waiter.lock.release()
     elif item.on_done is not None:
         item.on_done(error)
 
@@ -84,9 +84,15 @@ def _reject(items: Iterable[Item[T]], error: Exception) -> None:
 class Batch(Generic[T]):
     """Take what is ready on the next loop turn, without a timer to fill a batch."""
 
-    def __init__(self, send: Callable[[list[Item[T]]], Awaitable[None]], parallel: int):
+    def __init__(
+        self,
+        send: Callable[[list[Item[T]]], Awaitable[None]],
+        parallel: int,
+        drain_sync: Callable[[bool], list[SyncWaiter[T]] | None] | None = None,
+    ):
         self.send = send
         self.parallel = parallel
+        self._drain_sync = drain_sync
         self.pending: deque[Item[T]] = deque()
         self.tasks: dict[asyncio.Task[None], list[Item[T]]] = {}
         self.closed = False
@@ -115,22 +121,16 @@ class Batch(Generic[T]):
             asyncio.get_running_loop().call_soon(self._start)
         return item
 
-    def add_sync_many(self, waiters: list[SyncWaiter[T]]) -> None:
-        """Queue cross-thread waiters drained on the loop thread and start immediately if a slot is free."""
-        if self.closed:
-            error = SystoleError("network", "Client closed before receiving a reply")
-            for waiter in waiters:
-                waiter.error = error
-                waiter.event.set()
-            return
-        append = self.pending.append
-        for waiter in waiters:
-            append(Item(waiter.body, None, _never, waiter))
-        if not self.scheduled and len(self.tasks) < self.parallel:
-            self._start()
-
     def _start(self) -> None:
         self.scheduled = False
+        if self.closed:
+            return
+        if self._drain_sync is not None and len(self.tasks) < self.parallel:
+            waiters = self._drain_sync(bool(self.tasks))
+            if waiters:
+                append = self.pending.append
+                for waiter in waiters:
+                    append(Item(waiter.body, None, _never, waiter))
         while self.pending and len(self.tasks) < self.parallel:
             size = 0
             batch: list[Item[T]] = []

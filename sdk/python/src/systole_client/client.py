@@ -372,8 +372,10 @@ class Client:
         self._loop = asyncio.new_event_loop()
         self._calls = SyncCalls(self._loop)
         self._shutdown = asyncio.Event()
-        self._enqueue_queues: tuple[list[SyncWaiter[Enqueued]], list[SyncWaiter[Enqueued]]] = ([], [])
-        self._enqueue_wake = False
+        self._enqueue_queues: list[list[SyncWaiter[Enqueued]]] = [[], []]
+        self._enqueue_wake = [False, False]
+        self._client._batches[0]._drain_sync = lambda busy: self._drain_sync_queue(0, busy)
+        self._client._batches[1]._drain_sync = lambda busy: self._drain_sync_queue(1, busy)
         self._local = threading.local()
         self._thread = threading.Thread(target=self._serve, name="systole", daemon=True)
         self._thread.start()
@@ -391,24 +393,24 @@ class Client:
     def _reject_pending_enqueues(self) -> None:
         with self._calls._lock:
             q0, q1 = self._enqueue_queues
-            self._enqueue_queues = ([], [])
-            self._enqueue_wake = False
+            self._enqueue_queues = [[], []]
+            self._enqueue_wake[0] = False
+            self._enqueue_wake[1] = False
         if q0 or q1:
             error = SystoleError("network", "Client closed before receiving a reply")
             for waiter in (*q0, *q1):
                 waiter.error = error
-                waiter.event.set()
+                waiter.lock.release()
 
-    def _drain_enqueues(self) -> None:
+    def _drain_sync_queue(self, keyed: int, has_in_flight: bool) -> list[SyncWaiter[Enqueued]] | None:
         with self._calls._lock:
-            self._enqueue_wake = False
-            q0, q1 = self._enqueue_queues
-            if q0 or q1:
-                self._enqueue_queues = ([], [])
-        if q0:
-            self._client._batches[0].add_sync_many(q0)
-        if q1:
-            self._client._batches[1].add_sync_many(q1)
+            q = self._enqueue_queues[keyed]
+            if not q:
+                if not has_in_flight:
+                    self._enqueue_wake[keyed] = False
+                return None
+            self._enqueue_queues[keyed] = []
+            return q
 
     def enqueue(self, queue: str, payload: object = None, **options: Unpack[JobOptions]) -> Enqueued:
         """Add a job. Concurrent calls share requests and each gets its own answer.
@@ -433,26 +435,27 @@ class Client:
                     body["traceparent"] = traceparent
         try:
             raw = encode(body)
-            event: threading.Event | None = getattr(self._local, "event", None)
-            if event is None:
-                event = threading.Event()
-                self._local.event = event
-            else:
-                event.clear()
-            waiter: SyncWaiter[Enqueued] = SyncWaiter(raw, event)
+            lock: threading.Lock | None = getattr(self._local, "lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                lock.acquire()
+                self._local.lock = lock
+            waiter: SyncWaiter[Enqueued] = SyncWaiter(raw, lock)
             keyed = 1 if body.get("unique_key") is not None else 0
             with self._calls._lock:
                 if self._calls._closed or self._loop.is_closed():
                     raise RuntimeError("Client closed")
                 self._enqueue_queues[keyed].append(waiter)
-                if not self._enqueue_wake:
-                    self._enqueue_wake = True
-                    self._loop.call_soon_threadsafe(self._drain_enqueues)
+                if not self._enqueue_wake[keyed]:
+                    self._enqueue_wake[keyed] = True
+                    self._loop.call_soon_threadsafe(self._client._batches[keyed]._start)
             try:
-                event.wait()
+                lock.acquire()
             except BaseException:
-                # The in-flight waiter still owns this event; give this thread a fresh one.
-                self._local.event = threading.Event()
+                # The in-flight waiter still owns this lock; give this thread a fresh one.
+                fresh = threading.Lock()
+                fresh.acquire()
+                self._local.lock = fresh
                 raise
             if waiter.error is not None:
                 raise waiter.error

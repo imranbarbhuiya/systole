@@ -23,6 +23,12 @@ const next = (queue, extra = {}) => send("next", { queues: [queue], ...extra });
 const finish = ({ id, lease }) => send("jobs/" + id + "/complete", { lease });
 
 try {
+  // On a fresh server the next periodic tick is a second away. The enqueue
+  // must bring it forward, or the half-second wait will return empty.
+  const timer = next("timer", { lease_ms: 2000 });
+  const scheduled = await add("timer", { delay_ms: 100 });
+  assert.equal((await timer).jobs[0]?.id, scheduled.id, "missed the nearer deadline");
+
   await send("next", { queues: ["bad"], lease_ms: -1 }, "POST", 400);
   assert.deepEqual((await next("empty", { lease_ms: 1000 })).jobs, []);
   const first = next("ready");
@@ -50,9 +56,6 @@ try {
   await sleep(50);
   await finish(jobs[0]);
   assert.equal((await capped).jobs.length, 1);
-  const timer = next("timer");
-  const scheduled = await add("timer", { delay_ms: 100 });
-  assert.equal((await timer).jobs[0].id, scheduled.id);
 
   const { token } = await send("tokens/work", { queues: ["private"], access: ["work"] }, "PUT");
   const revoked = send("next", { queues: ["private"] }, "POST", 403, token);

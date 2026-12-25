@@ -241,10 +241,17 @@ func rss(peak bool) int64 {
 	return usage.Maxrss
 }
 
+// User and system time of this process, in seconds.
+func cpu() float64 {
+	var usage syscall.Rusage
+	check(syscall.Getrusage(syscall.RUSAGE_SELF, &usage))
+	return time.Duration(usage.Utime.Nano() + usage.Stime.Nano()).Seconds()
+}
+
 func main() {
 	check(json.Unmarshal([]byte(os.Args[1]), &o))
 	pad = strings.Repeat("x", o.Pad)
-	a := map[string]func(string) adapter{"river": postgres, "beanstalkd": beanstalk, "faktory": faktory}[o.Tool](fmt.Sprintf("127.0.0.1:%d", o.Port))
+	a := map[string]func(string) adapter{"river": postgres, "beanstalkd": beanstalk, "faktory": faktory, "http": rawHTTP}[o.Tool](fmt.Sprintf("127.0.0.1:%d", o.Port))
 	result := map[string]any{"idle": rss(false)}
 	switch o.Role {
 	case "count":
@@ -256,9 +263,9 @@ func main() {
 		}
 	case "work":
 		emit("ready")
-		start := time.Now()
+		start, used := time.Now(), cpu()
 		a.work()
-		result["seconds"] = time.Since(start).Seconds()
+		result["seconds"], result["cpu"] = time.Since(start).Seconds(), cpu()-used
 		if len(seen)+corrupt != o.N || a.count() != 0 {
 			panic("incomplete drain")
 		}
@@ -305,7 +312,9 @@ func main() {
 		}
 		if o.Rate == 0 {
 			send(0, o.Warm)
+			used := cpu()
 			result["seconds"] = send(o.Warm, o.N)
+			result["cpu"] = cpu() - used
 		} else {
 			result["seconds"] = send(0, o.N)
 			result["lagMs"] = float64(lag.Load()) / 1000

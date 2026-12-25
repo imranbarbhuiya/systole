@@ -21,10 +21,8 @@ def summary(values, mark=""):
     return text
 
 
-def report(folder):
-    meta = json.loads((folder / "host.json").read_text())
-    cfg = meta["config"]
-    profile = cfg[meta["mode"]]
+def load(folder, meta, profile):
+    """The systems with a full set of valid runs, and the names of the others."""
     runs = {}
     invalid = []
     for tool in meta["tools"]:
@@ -41,6 +39,69 @@ def report(folder):
             invalid.append(tool)
         else:
             runs[tool] = group
+    return runs, invalid
+
+
+def clients(folder, meta):
+    """One Systole server, driven by plain HTTP and by each of its clients."""
+    cfg = meta["config"]
+    profile = cfg[meta["mode"]]
+    runs, invalid = load(folder, meta, profile)
+    n, drained = profile["jobs"], profile["jobs"] + profile["warm"]
+    producers, slots = cfg["full"]["producers"], cfg["full"]["slots"]
+    plain = list(map(str, cfg["concurrency"]))
+    puts, works = [*plain, "batch", "full"], [*plain, "full"]
+    adding = [*plain, "Batch × 100", f"Batch × 100, {producers} at once"]
+    finishing = [*plain, str(slots)]
+
+    def table(first, columns, rows):
+        print(f"\n| {first} | " + " | ".join(columns) + " |\n|" + "---|" * (len(columns) + 1))
+        for name, values in rows:
+            print(f"| {name} | " + " | ".join(map(summary, values)) + " |")
+
+    def each(keys, extract):
+        return [[extract(r["timings"][key]) for r in group] for key in keys]
+
+    if invalid:
+        print("\nIncomplete or failed, excluded from the tables below — " + ", ".join(invalid))
+    if group := runs.pop("http", None):
+        print("\n## Server only: direct HTTP requests, no client library")
+        table("Adding", adding, [
+            ("Jobs/s", each(puts, lambda t: n / t["producer"]["seconds"])),
+            ("Server CPU, µs per job", each(puts, lambda t: t["producer"]["serverCpu"] / drained * 1e6)),
+        ])
+        table("Finishing, jobs per request", finishing, [
+            ("Jobs/s", each(works, lambda t: drained / t["worker"]["seconds"])),
+            ("Server CPU, µs per job", each(works, lambda t: t["worker"]["serverCpu"] / drained * 1e6)),
+        ])
+        table(f"Pickup at {cfg['rate']} jobs/s", ["p50", "p95", "p99"], [
+            ("ms", [[percentile(r["pickup"]["worker"]["latency"], p) for r in group] for p in (50, 95, 99)])])
+
+    def by_client(title, columns, extract):
+        print("\n## By language: " + title)
+        table("Client", columns, [(tool, zip(*map(extract, group), strict=True)) for tool, group in runs.items()])
+
+    if runs:
+        by_client("adding, jobs/s", adding, lambda r: [n / r["timings"][k]["producer"]["seconds"] for k in puts])
+        by_client("finishing, jobs/s", finishing, lambda r: [drained / r["timings"][k]["worker"]["seconds"] for k in works])
+        by_client("client CPU while adding, µs per job", adding,
+                  lambda r: [r["timings"][k]["producer"]["cpu"] / n * 1e6 for k in puts])
+        by_client("client CPU while finishing, µs per job", finishing,
+                  lambda r: [r["timings"][k]["worker"]["cpu"] / drained * 1e6 for k in works])
+        by_client(f"pickup at {cfg['rate']} jobs/s in ms, peak memory in MiB", ["p50", "p95", "p99", "Producer", "Worker"],
+                  lambda r: [percentile(r["pickup"]["worker"]["latency"], p) for p in (50, 95, 99)]
+                  + [r["timings"]["64"][role]["peak"] / 1024 for role in ("producer", "worker")])
+    if invalid:
+        raise SystemExit(1)
+
+
+def report(folder):
+    meta = json.loads((folder / "host.json").read_text())
+    if meta["suite"] == "clients":
+        return clients(folder, meta)
+    cfg = meta["config"]
+    profile = cfg[meta["mode"]]
+    runs, invalid = load(folder, meta, profile)
     print("# Queue benchmarks")
     print("\n`" + meta["command"].strip() + "` in the benchmark directory. "
           f"{profile['runs']} run(s) per tool. Values are medians with [min–max] across runs. "
@@ -83,6 +144,10 @@ def report(folder):
     metrics(f"Pickup at {cfg['rate']} jobs/s, ms", ["p50", "p95", "p99", "Max send lag"],
             lambda r: [percentile(r["pickup"]["worker"]["latency"], p) for p in (50, 95, 99)]
             + [r["pickup"]["producer"]["lagMs"]])
+    drained = n + profile["warm"]
+    metrics("Server CPU, µs per job", [f"Adding, {k}" for k in keys] + ["Adding, batch × 100"] + [f"Finishing, {k}" for k in keys],
+            lambda r: [r["timings"][k]["producer"]["serverCpu"] / drained * 1e6 if k in r["timings"] else None for k in keys + ["batch"]]
+            + [r["timings"][k]["worker"]["serverCpu"] / drained * 1e6 for k in keys])
     metrics("Memory, MiB", ["Server idle", "Server peak", "Producer idle", "Producer peak",
                             "Worker idle", "Worker peak"],
             lambda r: [v / 1024 for v in [r["resources"]["memory"][0], max(r["resources"]["memory"])]

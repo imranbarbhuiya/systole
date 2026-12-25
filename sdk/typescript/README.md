@@ -1,6 +1,6 @@
 # systole
 
-The TypeScript client and worker for [Systole](https://github.com/imranbarbhuiya/systole), a background job server. For Node 22+, Bun and Deno. No dependencies.
+The TypeScript client and worker for [Systole](https://github.com/imranbarbhuiya/systole), a background job server. For Node 22+ and Bun. No dependencies.
 
 On Node, plain HTTP calls use `node:http` when available. HTTPS and event streams still use `fetch`, which can be slow on Linux with Node 24.17 through 24.20. The client also uses `fetch` if you pass one or replace the global one after importing the SDK. If something replaced it earlier, such as a test's setup file or a tracer, or you set a global dispatcher, pass `fetch: globalThis.fetch`.
 

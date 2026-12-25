@@ -437,7 +437,7 @@ export async function traced<T>(
   }
 }
 
-/** Node, Bun and Deno all have `process.env`. Browsers and edge runtimes may not. */
+/** Node and Bun both have `process.env`. Browsers and edge runtimes may not. */
 function environment(name: string): string | undefined {
   const { process } = globalThis as { process?: { env?: Record<string, string | undefined> } };
   return process?.env?.[name] || undefined;

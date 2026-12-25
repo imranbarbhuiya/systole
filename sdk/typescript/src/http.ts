@@ -44,7 +44,7 @@ export class Transport {
     // Keep custom fetch, TLS and streams on the web transport. Node can read a
     // plain JSON response directly without allocating a web stream for every call.
     const runtime = globalThis.process;
-    if (!options.fetch && url.protocol === "http:" && runtime?.versions?.["node"] && !runtime.versions["bun"] && !("Deno" in globalThis)) {
+    if (!options.fetch && url.protocol === "http:" && runtime?.versions?.["node"] && !runtime.versions["bun"]) {
       this.#http = runtime.getBuiltinModule?.("node:http");
     }
     this.server = Object.freeze({ address: url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port) || (url.protocol === "https:" ? 443 : 80) });

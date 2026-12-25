@@ -88,11 +88,17 @@ export class LeaseApi {
       retries: 0,
       timeoutMs,
     });
-    const { results, refill } = readCompleteResponse(answer, claim !== undefined);
-    if (refill && (refill.length > items.length || results.length !== items.length || results.some((r) => r !== null))) {
-      throw new SystoleError("unexpected_response", "The claim does not match the completed jobs");
+    const parsed = readCompleteResponse(answer, claim !== undefined);
+    let { refill, refillError } = parsed;
+    const { results } = parsed;
+    if (results.length !== items.length) {
+      throw new SystoleError("unexpected_response", "The completion results do not match the completed jobs");
     }
-    return { results, refill };
+    if (refill && (refill.length > items.length || results.some((r) => r !== null))) {
+      refill = undefined;
+      refillError = new SystoleError("unexpected_response", "The claim does not match the completed jobs");
+    }
+    return refillError === undefined ? { results, refill } : { results, refill, refillError };
   }
 
   async fail(lease: string, id: string, failure: { error: string; retry?: boolean; retryInMs?: number | undefined }, signal: AbortSignal): Promise<void> {

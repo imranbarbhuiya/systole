@@ -237,8 +237,9 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     return {
       queues: this.#options.queues,
       worker: this.name,
-      receive: (jobs: Claimed[] | undefined) => {
+      receive: (jobs: Claimed[] | undefined, error?: unknown) => {
         this.#refilling = false;
+        if (error !== undefined) this.#report(error);
         if (!jobs || jobs.length === count) this.#mayHaveWork = true;
         if (jobs && jobs.length > 0) this.#startJobs(jobs, askedAt);
       },

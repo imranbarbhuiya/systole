@@ -12,7 +12,7 @@ const MAX_BYTES = 8 * 1024 * 1024;
 export interface Refill {
   queues: readonly string[];
   worker: string;
-  receive: (jobs: Claimed[] | undefined) => void;
+  receive: (jobs: Claimed[] | undefined, error?: unknown) => void;
 }
 
 /**
@@ -75,7 +75,9 @@ export class Completer {
     this.#sending = false;
   }
 
-  async #sendOnce(batch: Run[]): Promise<{ results: ({ code: import("./errors.ts").ApiErrorCode; message: string } | null)[]; next: Refill | undefined; refill: Claimed[] | undefined }> {
+  async #sendOnce(
+    batch: Run[],
+  ): Promise<{ results: ({ code: import("./errors.ts").ApiErrorCode; message: string } | null)[]; next: Refill | undefined; refill: Claimed[] | undefined; refillError?: unknown }> {
     let anyUnsure = false;
     for (let i = 0; i < batch.length; i++) {
       if (Run.unsure(batch[i]!)) {
@@ -86,8 +88,8 @@ export class Completer {
     const next = this.#supported && !anyUnsure ? this.#refill(batch.length) : undefined;
     if (next) {
       try {
-        const { results, refill } = await this.#api.complete(batch, this.#timeoutMs, { queues: next.queues, worker: next.worker });
-        return { results, next, refill };
+        const { results, refill, refillError } = await this.#api.complete(batch, this.#timeoutMs, { queues: next.queues, worker: next.worker });
+        return { results, next, refill, refillError };
       } catch (error) {
         next.receive(undefined);
         // Older servers refuse unknown fields. The token may also have lost a queue,
@@ -100,7 +102,7 @@ export class Completer {
   }
 
   async #deliver(batch: Run[]): Promise<void> {
-    let sent: { results: ({ code: import("./errors.ts").ApiErrorCode; message: string } | null)[]; next: Refill | undefined; refill: Claimed[] | undefined };
+    let sent: { results: ({ code: import("./errors.ts").ApiErrorCode; message: string } | null)[]; next: Refill | undefined; refill: Claimed[] | undefined; refillError?: unknown };
     try {
       sent = await this.#sendOnce(batch);
     } catch (error) {
@@ -127,7 +129,7 @@ export class Completer {
       return;
     }
     this.#failures = 0;
-    const { results, next, refill } = sent;
+    const { results, next, refill, refillError } = sent;
     for (let i = 0; i < batch.length; i++) {
       const run = batch[i]!;
       const refusal = results[i];
@@ -141,7 +143,7 @@ export class Completer {
       }
     }
     // Deliver replacements right after the completed slots are freed and before waking the claim loop or drain waiters.
-    if (next) next.receive(refill);
+    if (next) next.receive(refill, refillError);
     this.#onSettled();
   }
 

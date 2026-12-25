@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as abortableSleep } from "node:timers/promises";
-import { JobCancelledError, JobError, LeaseLostError, Systole, Worker, WorkerStoppedError, defineJobs, payload, type Handler } from "../src/index.ts";
+import { JobCancelledError, JobError, LeaseLostError, Systole, SystoleError, Worker, WorkerStoppedError, defineJobs, payload, type Handler } from "../src/index.ts";
 import { Network, connect, finished, newQueue, sleep, testFetch, token, until, url, work } from "./harness.ts";
 
 const fast = { kind: "fixed", baseMs: 1 } as const;
@@ -867,4 +867,53 @@ test("failed completion with refill clears refilling flag so later refills proce
   assert.deepEqual(ran, [1, 2, 3]);
   assert.ok(completeWithClaimCalls >= 2, `expected refill to resume after failure, saw ${completeWithClaimCalls} complete+claim calls`);
   await worker.stop({ timeoutMs: 500 });
+});
+
+test("unreadable refill jobs report via onError without failing saved completions", { timeout: 10_000 }, async (t) => {
+  const queue = newQueue();
+  let claimed = 0;
+  let completes = 0;
+  const reported: Array<{ error: unknown; job: unknown }> = [];
+  const client = new Systole({
+    url, token, retries: 0,
+    fetch: async (address, init) => {
+      const { pathname } = new URL(address);
+      if (pathname === "/v1/events") {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(": hi\n\n"));
+            init.signal?.addEventListener("abort", () => controller.close(), { once: true });
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (pathname === "/v1/next") return Response.json({ error: { code: "not_found", message: "none" } }, { status: 404 });
+      if (pathname === "/v1/claim") {
+        if (claimed > 0) return Response.json({ jobs: [] });
+        claimed++;
+        return Response.json({
+          jobs: [{
+            id: "ok-1", lease: "ok-1.1", queue, group: null, name: "job", attempt: 1, max_attempts: 1,
+            payload: null, lease_until: Date.now() + 30_000, steps: [], signals: [], after: null, on_lost: "retry", traceparent: null,
+          }],
+        });
+      }
+      if (pathname === "/v1/complete") {
+        completes++;
+        return Response.json({ results: [{ ok: true }], jobs: [{ id: 12345 }] });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+  const worker = new Worker(client, {
+    queues: [queue],
+    concurrency: 1,
+    handlers: { job: () => "saved" },
+    onError: (error, job) => { reported.push({ error, job }); },
+  }).start();
+  t.after(() => worker.stop({ timeoutMs: 500 }));
+  await until("bad refill reported", () => reported.length >= 1, 3_000);
+  await worker.stop({ timeoutMs: 500 });
+  assert.equal(completes, 1, "saved completion must not be retried when refill jobs are unreadable");
+  assert.ok(reported.some((r) => r.job === undefined && r.error instanceof SystoleError && r.error.code === "unexpected_response"));
+  assert.ok(reported.every((r) => r.job === undefined), "saved completion must not report a per-job error");
 });

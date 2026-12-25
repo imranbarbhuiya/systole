@@ -459,7 +459,10 @@ export function readClaimedList(answer: Json): Claimed[] {
   return out;
 }
 
-export function readCompleteResponse(answer: Json, withClaim: boolean): { results: ({ code: ApiErrorCode; message: string } | null)[]; refill: Claimed[] | undefined } {
+export function readCompleteResponse(
+  answer: Json,
+  withClaim: boolean,
+): { results: ({ code: ApiErrorCode; message: string } | null)[]; refill: Claimed[] | undefined; refillError?: unknown } {
   const rec = asRecord(answer, "object");
   const resList = rec["results"];
   if (!Array.isArray(resList)) throw bad("results");
@@ -480,13 +483,19 @@ export function readCompleteResponse(answer: Json, withClaim: boolean): { result
     }
   }
   let refill: Claimed[] | undefined;
+  let refillError: unknown;
   if (withClaim && rec["jobs"] !== undefined && rec["jobs"] !== null) {
-    const jobList = rec["jobs"];
-    if (!Array.isArray(jobList)) throw bad("jobs");
-    refill = new Array<Claimed>(jobList.length);
-    for (let i = 0; i < jobList.length; i++) refill[i] = readClaimedRaw(jobList[i], "jobs");
+    try {
+      const jobList = rec["jobs"];
+      if (!Array.isArray(jobList)) throw bad("jobs");
+      refill = new Array<Claimed>(jobList.length);
+      for (let i = 0; i < jobList.length; i++) refill[i] = readClaimedRaw(jobList[i], "jobs");
+    } catch (error) {
+      refill = undefined;
+      refillError = error;
+    }
   }
-  return { results, refill };
+  return refillError === undefined ? { results, refill } : { results, refill, refillError };
 }
 
 export function readClaimed(job: Fields): Claimed {

@@ -41,6 +41,12 @@ export class Transport {
   constructor(options: TransportOptions) {
     const url = new URL(options.url);
     if (url.protocol !== "http:" && url.protocol !== "https:") throw new TypeError(`The server URL must be http or https: ${options.url}`);
+    if (options.token !== undefined) {
+      for (let i = 0; i < options.token.length; i++) {
+        const c = options.token.charCodeAt(i);
+        if (c < 0x20 || c >= 0x7f) throw new TypeError("The token must not contain control or non-ASCII characters");
+      }
+    }
     this.#options = options;
     this.server = Object.freeze({ address: url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port) || (url.protocol === "https:" ? 443 : 80) });
     this.#prefix = url.pathname.replace(/\/+$/, "");
@@ -49,7 +55,7 @@ export class Transport {
     // raw persistent TCP sockets to avoid per-request HTTP stream/agent/timer overhead
     // and avoid loading undici for plain-HTTP SSE streams.
     const runtime = globalThis.process;
-    if (!options.fetch && url.protocol === "http:" && (options.token === undefined || !/[\r\n]/.test(options.token))) {
+    if (!options.fetch && url.protocol === "http:" && typeof Buffer === "function" && typeof Buffer.byteLength === "function") {
       const net = runtime?.getBuiltinModule?.("node:net");
       if (net) this.#pool = new NetPool(net, this.server.address, this.server.port, url.host, this.#prefix, options.token);
     }

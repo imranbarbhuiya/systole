@@ -100,24 +100,9 @@ export class Completer {
   }
 
   async #deliver(batch: Run[]): Promise<void> {
+    let sent: { results: ({ code: import("./errors.ts").ApiErrorCode; message: string } | null)[]; next: Refill | undefined; refill: Claimed[] | undefined };
     try {
-      const { results, next, refill } = await this.#sendOnce(batch);
-      this.#failures = 0;
-      for (let i = 0; i < batch.length; i++) {
-        const run = batch[i]!;
-        const refusal = results[i];
-        // After a lost answer, a refusal within the lease means that the first request got through.
-        if (refusal === null || (refusal?.code === "lease_lost" && Run.unsure(run) && !Run.leaseAborted(run))) {
-          this.#notify(run);
-        } else if (refusal === undefined) {
-          this.#notify(run, new SystoleError("unexpected_response", "The server skipped a result"));
-        } else {
-          this.#notify(run, new SystoleError(refusal.code, `The result was refused: ${refusal.message}`));
-        }
-      }
-      // Deliver replacements right after the completed slots are freed and before waking the claim loop or drain waiters.
-      if (next) next.receive(refill);
-      this.#onSettled();
+      sent = await this.#sendOnce(batch);
     } catch (error) {
       if (worthRepeating(error)) {
         const retry: Run[] = [];
@@ -139,7 +124,25 @@ export class Completer {
         for (let i = 0; i < batch.length; i++) this.#notify(batch[i]!, error);
         this.#onSettled();
       }
+      return;
     }
+    this.#failures = 0;
+    const { results, next, refill } = sent;
+    for (let i = 0; i < batch.length; i++) {
+      const run = batch[i]!;
+      const refusal = results[i];
+      // After a lost answer, a refusal within the lease means that the first request got through.
+      if (refusal === null || (refusal?.code === "lease_lost" && Run.unsure(run) && !Run.leaseAborted(run))) {
+        this.#notify(run);
+      } else if (refusal === undefined) {
+        this.#notify(run, new SystoleError("unexpected_response", "The server skipped a result"));
+      } else {
+        this.#notify(run, new SystoleError(refusal.code, `The result was refused: ${refusal.message}`));
+      }
+    }
+    // Deliver replacements right after the completed slots are freed and before waking the claim loop or drain waiters.
+    if (next) next.receive(refill);
+    this.#onSettled();
   }
 
   #take(): Run[] {

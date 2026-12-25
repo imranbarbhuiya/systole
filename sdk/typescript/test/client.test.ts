@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import type { Socket } from "node:net";
+import { createServer as createTcpServer, type Socket } from "node:net";
 import { test } from "node:test";
+import { promisify } from "node:util";
+import { Transport } from "../src/http.ts";
 import { Systole, SystoleError, defineJobs, payload, type Json, type StandardSchema } from "../src/index.ts";
 import { Network, connect, newQueue, token, url } from "./harness.ts";
+
+const execFileAsync = promisify(execFile);
 
 const code = (expected: string) => (error: unknown) => error instanceof SystoleError && error.code === expected;
 
@@ -297,21 +302,23 @@ test("plain HTTP reads a split UTF-8 response, rejects redirects and aborts inco
   assert.deepEqual(requests, ["/api%20v1/v1/jobs", "/api%20v1/v1/jobs", "/v1/jobs/1"]);
 });
 
-test("plain HTTP pool handles Connection: close, 100 Continue, chunked splits and SSE errors", async (t) => {
-  const { createServer: createTcpServer } = await import("node:net");
+test("plain HTTP pool handles Connection: close, 100 Continue, chunked splits and keep-alive reuse", async (t) => {
   const sockets = new Set<Socket>();
+  let connections = 0;
   let count = 0;
   const tcp = createTcpServer((socket) => {
+    connections++;
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
     socket.on("data", () => {
       count++;
       if (count === 1) {
-        // 100 Continue followed by Connection: close EOF-delimited JSON
-        socket.write("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"id\":\"1\",\"duplicate\":false");
-        setTimeout(() => socket.end(",\"replaced\":false}"), 10);
+        // 100 Continue followed by Connection: close with Content-Length (server does NOT close first,
+        // so the pool itself must honor Connection: close and open a new connection for request 2).
+        const body = '{"id":"1","duplicate":false,"replaced":false}';
+        socket.write(`HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
       } else if (count === 2) {
-        // Chunked response split across chunks in the middle of a multi-byte UTF-8 sequence
+        // Chunked response split across chunks in the middle of a multi-byte UTF-8 sequence.
         const body = Buffer.from('{"id":"🎉","duplicate":false,"replaced":false}');
         const mid = body.indexOf(0xf0) + 2;
         const p1 = body.subarray(0, mid);
@@ -324,7 +331,7 @@ test("plain HTTP pool handles Connection: close, 100 Continue, chunked splits an
           socket.write("\r\n0\r\n\r\n");
         }, 10);
       } else {
-        // Reused keep-alive socket after chunked response
+        // Reused keep-alive socket after chunked response.
         const body = '{"id":"3","duplicate":false,"replaced":false}';
         socket.write(`HTTP/1.1 201 Created\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
       }
@@ -341,5 +348,383 @@ test("plain HTTP pool handles Connection: close, 100 Continue, chunked splits an
   const client = new Systole({ url: `http://127.0.0.1:${address.port}`, token: "secret", retries: 0, timeoutMs: 1_000 });
   assert.equal((await client.enqueue({ queue: "a" })).id, "1");
   assert.equal((await client.enqueue({ queue: "b" })).id, "🎉");
+  assert.equal(connections, 2, "Connection: close must open a fresh socket for the next request");
   assert.equal((await client.enqueue({ queue: "c" })).id, "3");
+  assert.equal(connections, 2, "keep-alive chunked response should reuse the second socket");
+});
+
+test("package imports and enqueues through custom fetch without global Buffer", () => {
+  const script = `
+    delete globalThis.Buffer;
+    const { Systole } = await import("./src/index.ts");
+    let seenBody = "";
+    const client = new Systole({
+      url: "http://127.0.0.1:7717",
+      token: "tok",
+      retries: 0,
+      fetch: async (_url, init) => {
+        seenBody = String(init.body ?? "");
+        return {
+          status: 201,
+          text: async () => JSON.stringify({ id: "42", duplicate: false }),
+        };
+      },
+    });
+    const res = await client.enqueue({ queue: "q", name: "n", payload: { text: "héllo 🚀" } });
+    if (res.id !== "42" || !seenBody.includes("héllo 🚀")) process.exit(2);
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: new URL("..", import.meta.url),
+    timeout: 5_000,
+    stdio: "pipe",
+  });
+});
+
+test("token rejects control and non-ASCII characters", () => {
+  for (const bad of ["a\x00b", "a\rb", "a\nb", "a\tb", "a\x7fb", "tokén", "tok🚀"]) {
+    assert.throws(() => new Systole({ url: "http://127.0.0.1:7717", token: bad }), TypeError, JSON.stringify(bad));
+  }
+});
+
+test("plain HTTP pool enforces Content-Length bytes, strict header validation, peer close, extra bytes and truncation", async (t) => {
+  const sockets = new Set<Socket>();
+  let connections = 0;
+  let mode = "";
+  let lastSocket: Socket | undefined;
+  let observedCl = -1;
+  let observedBodyBytes = -1;
+  let observedParsed: unknown;
+  const tcp = createTcpServer((socket) => {
+    connections++;
+    lastSocket = socket;
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => sockets.delete(socket));
+    let buf = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const sep = buf.indexOf("\r\n\r\n");
+      if (sep === -1) return;
+      const head = buf.subarray(0, sep).toString("latin1");
+      const clMatch = /content-length:\s*(\d+)/i.exec(head);
+      const cl = clMatch ? Number(clMatch[1]) : 0;
+      if (buf.length < sep + 4 + cl) return;
+      const bodySlice = buf.subarray(sep + 4, sep + 4 + cl);
+      buf = buf.subarray(sep + 4 + cl);
+      if (mode === "non-ascii") {
+        observedCl = cl;
+        observedBodyBytes = bodySlice.length;
+        observedParsed = JSON.parse(bodySlice.toString("utf8"));
+        const resp = '{"id":"1","duplicate":false}';
+        socket.write(`HTTP/1.1 201 Created\r\nContent-Length: ${resp.length}\r\n\r\n${resp}`);
+      } else if (mode === "extra-bytes") {
+        const resp = '{"ok":true}';
+        socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${resp.length}\r\n\r\n${resp}GARBAGE`);
+      } else if (mode === "ok") {
+        const resp = '{"ok":true}';
+        socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${resp.length}\r\n\r\n${resp}`);
+      } else if (mode === "truncated") {
+        socket.end('HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{"ok":true}');
+      } else if (mode === "dup-cl-diff") {
+        socket.write('HTTP/1.1 200 OK\r\nContent-Length: 11\r\nContent-Length: 12\r\n\r\n{"ok":true} ');
+      } else if (mode === "dup-cl-same") {
+        socket.write('HTTP/1.1 200 OK\r\nContent-Length: 11\r\nContent-Length: 11\r\n\r\n{"ok":true}');
+      } else if (mode === "bad-cl") {
+        socket.end('HTTP/1.1 200 OK\r\nContent-Length: 11x\r\nConnection: close\r\n\r\n{"ok":true}');
+      } else if (mode === "empty-cl") {
+        socket.end('HTTP/1.1 200 OK\r\nContent-Length: \r\nConnection: close\r\n\r\n{"ok":true}');
+      }
+    });
+  });
+  tcp.listen(0, "127.0.0.1");
+  await once(tcp, "listening");
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    tcp.close();
+  });
+  const address = tcp.address();
+  assert.ok(address && typeof address === "object");
+  const client = new Systole({ url: `http://127.0.0.1:${address.port}`, token: "secret", retries: 0, timeoutMs: 1_000 });
+
+  // Non-ASCII body Content-Length must be in UTF-8 bytes, not UTF-16 code units.
+  mode = "non-ascii";
+  const payloadText = "héllo 世界 🚀";
+  await client.enqueue({ queue: "q", name: "n", payload: payloadText });
+  assert.ok(observedCl > JSON.stringify(payloadText).length);
+  assert.equal(observedCl, observedBodyBytes);
+  assert.equal((observedParsed as { payload: string }).payload, payloadText);
+
+  // Extra trailing bytes after Content-Length must taint the socket so the next call opens a new one.
+  const connBeforeExtra = connections;
+  mode = "extra-bytes";
+  await client.schedules.delete("s1");
+  mode = "ok";
+  await client.schedules.delete("s2");
+  assert.equal(connections, connBeforeExtra + 1, "socket with trailing bytes must not be reused");
+
+  // Peer closing an idle socket must be detected so the next request opens a fresh connection.
+  const connBeforePeerClose = connections;
+  const closed = once(lastSocket!, "close");
+  lastSocket!.end();
+  await closed;
+  await new Promise((r) => setTimeout(r, 20));
+  mode = "ok";
+  await client.schedules.delete("s3");
+  assert.equal(connections, connBeforePeerClose + 1, "peer-closed idle socket must not be reused");
+
+  // Truncated Content-Length body must fail instead of returning partial JSON.
+  mode = "truncated";
+  await assert.rejects(client.schedules.delete("s4"), code("network"));
+
+  // Duplicate differing Content-Length and non-plain-digit Content-Length must be rejected at once.
+  for (const m of ["dup-cl-diff", "bad-cl", "empty-cl"]) {
+    mode = m;
+    await assert.rejects(client.schedules.delete(m), code("network"), m);
+  }
+  // Identical duplicate Content-Length is accepted.
+  mode = "dup-cl-same";
+  await client.schedules.delete("same");
+});
+
+test("plain HTTP pool honors abort, reports timeout in ms, unrefs idle sockets, and closes aborted streams", async (t) => {
+  const sockets = new Set<Socket>();
+  let mode: "hang" | "sse-open" | "sse-chunked-error" | "ok" = "hang";
+  let lastSocket: Socket | undefined;
+  const tcp = createTcpServer((socket) => {
+    lastSocket = socket;
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => {
+      sockets.delete(socket);
+    });
+    socket.on("data", () => {
+      if (mode === "ok") {
+        const body = '{"queues":[]}';
+        socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
+      } else if (mode === "sse-open") {
+        socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n: hi\n\n\r\n");
+      } else if (mode === "sse-chunked-error") {
+        // Chunked 401 error on an SSE connection that stays open after 0\r\n\r\n.
+        const body = '{"error":{"code":"unauthorized","message":"bad token"}}';
+        socket.write(`HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\n\r\n${Buffer.byteLength(body).toString(16)}\r\n${body}\r\n0\r\n\r\n`);
+      }
+      // mode === "hang": intentionally never replies.
+    });
+  });
+  tcp.listen(0, "127.0.0.1");
+  await once(tcp, "listening");
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    tcp.close();
+  });
+  const address = tcp.address();
+  assert.ok(address && typeof address === "object");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  // 1. Timeout fails quickly and includes milliseconds.
+  mode = "hang";
+  const started = Date.now();
+  const slowClient = new Systole({ url: baseUrl, token: "secret", retries: 0, timeoutMs: 120 });
+  await assert.rejects(
+    Promise.race([
+      slowClient.queues.list(),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error("pool timeout did not fire")), 600)),
+    ]),
+    (error) => error instanceof SystoleError && error.code === "network" && /no answer in 120 ms/.test(error.message),
+  );
+  assert.ok(Date.now() - started < 1_000, "timeout must fail quickly");
+
+  // 2. Abort rejects promptly with the abort reason and closes the socket.
+  const transport = new Transport({ url: baseUrl, token: "secret", fetch: undefined, timeoutMs: 10_000, retries: 0 });
+  const ac = new AbortController();
+  const abortReason = new Error("stop-now");
+  setTimeout(() => ac.abort(abortReason), 25);
+  const abortStart = Date.now();
+  await assert.rejects(
+    Promise.race([
+      transport.call({ method: "GET", path: "/v1/queues", repeatable: true, signal: ac.signal }),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error("pool abort did not fire")), 600)),
+    ]),
+    (error) => error === abortReason,
+  );
+  assert.ok(Date.now() - abortStart < 1_000, "abort must settle promptly");
+  const abortSock = lastSocket!;
+  if (!abortSock.destroyed) {
+    await Promise.race([once(abortSock, "close"), new Promise((_, rej) => setTimeout(() => rej(new Error("socket stayed open")), 500))]);
+  }
+  assert.equal(abortSock.destroyed, true);
+
+  // 3. Chunked error on an open SSE stream reports the real error, not "the event stream went quiet".
+  mode = "sse-chunked-error";
+  const sseAbort = new AbortController();
+  const quietTimer = setTimeout(() => sseAbort.abort(new Error("the event stream went quiet")), 500);
+  try {
+    await assert.rejects(
+      transport.open("/v1/events", sseAbort.signal),
+      (error) => error instanceof SystoleError && error.code === "unauthorized" && error.message.includes("bad token"),
+    );
+  } finally {
+    clearTimeout(quietTimer);
+  }
+
+  // 4. Aborting an open SSE stream closes its underlying TCP socket promptly.
+  mode = "sse-open";
+  const streamAc = new AbortController();
+  const stream = await transport.open("/v1/events", streamAc.signal);
+  const sseSock = lastSocket!;
+  const iter = stream[Symbol.asyncIterator]();
+  const first = await iter.next();
+  assert.equal(first.done, false);
+  const streamClosed = once(sseSock, "close");
+  streamAc.abort(new Error("done"));
+  await Promise.race([streamClosed, new Promise((_, rej) => setTimeout(() => rej(new Error("stream socket stayed open")), 500))]);
+  assert.equal(sseSock.destroyed, true);
+
+  // 5. Idle pooled sockets must be unref'd so a Node process exits without waiting 30 s.
+  mode = "ok";
+  const child = `
+    const { Systole } = await import("./src/index.ts");
+    const c = new Systole({ url: ${JSON.stringify(baseUrl)}, token: "secret", retries: 0 });
+    await c.queues.list();
+  `;
+  await execFileAsync(process.execPath, ["--input-type=module", "-e", child], {
+    cwd: new URL("..", import.meta.url),
+    timeout: 3_000,
+  });
+});
+
+test("plain HTTP pool enforces head, body and stream chunk caps and handles many small chunks", async (t) => {
+  const sockets = new Set<Socket>();
+  let mode: "big-head" | "big-cl" | "big-chunked" | "big-stream-chunk" | "many-chunks" = "big-head";
+  const tcp = createTcpServer((socket) => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("data", () => {
+      if (mode === "big-head") {
+        socket.write("HTTP/1.1 200 OK\r\nX-Pad: " + "a".repeat(70 * 1024) + "\r\n\r\n");
+      } else if (mode === "big-cl") {
+        socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${21 * 1024 * 1024}\r\n\r\n{}`);
+      } else if (mode === "big-chunked") {
+        socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        const chunk = "a".repeat(1024 * 1024);
+        const frame = `${chunk.length.toString(16)}\r\n${chunk}\r\n`;
+        for (let i = 0; i < 21; i++) {
+          if (socket.destroyed) break;
+          socket.write(frame);
+        }
+      } else if (mode === "big-stream-chunk") {
+        socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+        // Unfinished chunk larger than 64 KiB cap.
+        socket.write("10001\r\n" + "x".repeat(1024));
+      } else if (mode === "many-chunks") {
+        socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        const json = JSON.stringify({ queues: Array.from({ length: 100 }, (_, i) => ({ name: `q${i}` })) });
+        // Write 500+ small chunks to exercise incremental decoding without O(N^2) concat.
+        const step = Math.max(1, Math.floor(json.length / 500));
+        for (let i = 0; i < json.length; i += step) {
+          const piece = json.slice(i, i + step);
+          socket.write(`${Buffer.byteLength(piece).toString(16)}\r\n${piece}\r\n`);
+        }
+        socket.write("0\r\n\r\n");
+      }
+    });
+  });
+  tcp.listen(0, "127.0.0.1");
+  await once(tcp, "listening");
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    tcp.close();
+  });
+  const address = tcp.address();
+  assert.ok(address && typeof address === "object");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const client = new Systole({ url: baseUrl, token: "secret", retries: 0, timeoutMs: 2_000 });
+  const transport = new Transport({ url: baseUrl, token: "secret", fetch: undefined, timeoutMs: 2_000, retries: 0 });
+
+  mode = "big-head";
+  await assert.rejects(client.queues.list(), (error) => error instanceof SystoleError && error.code === "network" && /64 KiB/.test(error.message));
+
+  mode = "big-cl";
+  await assert.rejects(client.queues.list(), (error) => error instanceof SystoleError && error.code === "network" && /exceeds/.test(error.message));
+
+  mode = "big-chunked";
+  await assert.rejects(client.queues.list(), (error) => error instanceof SystoleError && error.code === "network" && /exceeds/.test(error.message));
+
+  mode = "big-stream-chunk";
+  const ac = new AbortController();
+  const stream = await transport.open("/v1/events", ac.signal);
+  const capTimer = setTimeout(() => ac.abort(new Error("stream chunk cap did not fire")), 500);
+  try {
+    await assert.rejects(async () => {
+      for await (const _chunk of stream) {
+        // keep reading until cap triggers
+      }
+    }, /64 KiB/);
+  } finally {
+    clearTimeout(capTimer);
+  }
+
+  mode = "many-chunks";
+  const answer = await transport.call({ method: "GET", path: "/v1/queues", repeatable: true });
+  assert.equal((answer as { queues: unknown[] }).queues.length, 100);
+});
+
+test("merged enqueue isolates forbidden jobs without failing neighbours", async () => {
+  const seenPaths: string[] = [];
+  const client = new Systole({
+    url, token, retries: 0,
+    fetch: async (address, init) => {
+      const { pathname } = new URL(address);
+      seenPaths.push(pathname);
+      const body = JSON.parse(String(init.body));
+      if (pathname === "/v1/jobs/batch") {
+        if (body.jobs.some((j: { queue: string }) => j.queue === "b")) {
+          return Response.json({ error: { code: "forbidden", message: "queue b denied" } }, { status: 403 });
+        }
+        return Response.json({ jobs: body.jobs.map((j: { payload: string }) => ({ id: `id-${j.payload}`, duplicate: false })) }, { status: 201 });
+      }
+      if (body.queue === "b") {
+        return Response.json({ error: { code: "forbidden", message: "queue b denied" } }, { status: 403 });
+      }
+      return Response.json({ id: `id-${body.payload}`, duplicate: false }, { status: 201 });
+    },
+  });
+  const [a1, b, a2] = await Promise.allSettled([
+    client.enqueue({ queue: "a", payload: "1" }),
+    client.enqueue({ queue: "b", payload: "2" }),
+    client.enqueue({ queue: "a", payload: "3" }),
+  ]);
+  assert.equal(a1.status, "fulfilled");
+  assert.equal(a1.value.id, "id-1");
+  assert.equal(b.status, "rejected");
+  assert.ok(b.reason instanceof SystoleError && b.reason.code === "forbidden");
+  assert.equal(a2.status, "fulfilled");
+  assert.equal(a2.value.id, "id-3");
+  assert.ok(seenPaths.includes("/v1/jobs/batch"));
+});
+
+test("plain HTTP pool survives thousands of 100 Continue responses without stack overflow", async (t) => {
+  const sockets = new Set<Socket>();
+  const tcp = createTcpServer((socket) => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("data", () => {
+      const continues = "HTTP/1.1 100 Continue\r\n\r\n".repeat(15_000);
+      const body = '{"queues":[]}';
+      socket.write(`${continues}HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
+    });
+  });
+  tcp.listen(0, "127.0.0.1");
+  await once(tcp, "listening");
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    tcp.close();
+  });
+  const address = tcp.address();
+  assert.ok(address && typeof address === "object");
+  const client = new Systole({ url: `http://127.0.0.1:${address.port}`, token: "secret", retries: 0, timeoutMs: 5_000 });
+  const queues = await client.queues.list();
+  assert.deepEqual(queues, []);
 });

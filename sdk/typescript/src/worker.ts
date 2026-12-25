@@ -240,10 +240,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       receive: (jobs: Claimed[] | undefined) => {
         this.#refilling = false;
         if (!jobs || jobs.length === count) this.#mayHaveWork = true;
-        if (jobs && jobs.length > 0) {
-          const now = monotonic();
-          for (let i = 0; i < jobs.length; i++) this.#begin(jobs[i]!, askedAt, now);
-        }
+        if (jobs && jobs.length > 0) this.#startJobs(jobs, askedAt);
       },
     };
   }
@@ -286,8 +283,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
           retryWaitAt = retryWait();
           waitFailures = 0;
         }
-        const now = monotonic();
-        for (let i = 0; i < jobs.length; i++) this.#begin(jobs[i]!, askedAt, now);
+        if (jobs.length > 0) this.#startJobs(jobs, askedAt);
         if (jobs.length >= limit) this.#mayHaveWork = true;
       } catch (error) {
         if (wait && stopping.aborted) return;
@@ -339,41 +335,70 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     }
   }
 
+  #startJobs(jobs: Claimed[], askedAt: number): void {
+    const now = monotonic();
+    for (let i = 0; i < jobs.length; i++) {
+      try {
+        this.#begin(jobs[i]!, askedAt, now);
+      } catch (error) {
+        this.#report(error);
+      }
+    }
+  }
+
   #begin(job: Claimed, askedAt: number, now: number): void {
     const run = new Run(this.#api, job, this.#leaseMs, askedAt, now, this.#scheduleLease);
     this.#runs.add(run);
     this.#armLeaseTimer(Run.nextTickAt(run));
 
-    if (this.#stopping.signal.aborted) {
-      void this.#putBack(run).catch((error: unknown) => this.#report(error, run)).finally(() => this.#finishRun(run));
-      return;
-    }
-
-    // Zero-promise fast path for normal jobs (fresh lease, no tracing, no schema validator, non-held).
-    if (!this.#tracing && !this.#definitions && !Run.holdsWhenLost(run) && Run.isReadyFast(run, now)) {
-      const { handlers } = this.#options;
-      const handler = Object.hasOwn(handlers, job.name) ? (handlers as Readonly<Record<string, Handler<unknown> | undefined>>)[job.name] : undefined;
-      if (handler) {
-        let value: unknown;
-        try {
-          value = handler(job.payload, run);
-        } catch (error) {
-          void this.#afterOutcome(run, { error }, Run.handlerAborted(run)).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run));
-          return;
-        }
-        if (value !== null && (typeof value === "object" || typeof value === "function") && typeof (value as PromiseLike<unknown>).then === "function") {
-          void (value as PromiseLike<unknown>).then(
-            (resolved) => this.#afterSyncOrAsyncSuccess(run, resolved),
-            (error) => void this.#afterOutcome(run, { error }, Run.handlerAborted(run)).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run)),
-          );
-          return;
-        }
-        this.#afterSyncOrAsyncSuccess(run, value);
+    try {
+      if (this.#stopping.signal.aborted) {
+        void this.#putBack(run).catch((error: unknown) => this.#report(error, run)).finally(() => this.#finishRun(run));
         return;
       }
-    }
 
-    void this.#run(run, job).catch((error: unknown) => this.#report(error, run)).finally(() => this.#finishRun(run));
+      // Zero-promise fast path for normal jobs (fresh lease, no tracing, no schema validator, non-held).
+      if (!this.#tracing && !this.#definitions && !Run.holdsWhenLost(run) && Run.isReadyFast(run, now)) {
+        const { handlers } = this.#options;
+        const handler = Object.hasOwn(handlers, job.name) ? (handlers as Readonly<Record<string, Handler<unknown> | undefined>>)[job.name] : undefined;
+        if (handler) {
+          let value: unknown;
+          let pending: Promise<unknown> | undefined;
+          try {
+            value = handler(job.payload, run);
+            if (value instanceof Promise && value.then === Promise.prototype.then) {
+              pending = value;
+            } else if (value !== null && (typeof value === "object" || typeof value === "function")) {
+              const then = (value as { then?: unknown }).then;
+              if (typeof then === "function") {
+                // Non-native thenables go through a real Promise so a throwing `then` fails only
+                // this job and a double-settling thenable can never settle the job twice.
+                pending = new Promise<unknown>((resolve, reject) => {
+                  then.call(value, resolve, reject);
+                });
+              }
+            }
+          } catch (error) {
+            void this.#afterOutcome(run, { error }, Run.handlerAborted(run)).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run));
+            return;
+          }
+          if (pending !== undefined) {
+            void pending.then(
+              (resolved) => this.#afterSyncOrAsyncSuccess(run, resolved),
+              (error) => void this.#afterOutcome(run, { error }, Run.handlerAborted(run)).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run)),
+            );
+            return;
+          }
+          this.#afterSyncOrAsyncSuccess(run, value);
+          return;
+        }
+      }
+
+      void this.#run(run, job).catch((error: unknown) => this.#report(error, run)).finally(() => this.#finishRun(run));
+    } catch (error) {
+      this.#report(error, run);
+      this.#finishRun(run);
+    }
   }
 
   #afterSyncOrAsyncSuccess(run: Run, value: unknown): void {

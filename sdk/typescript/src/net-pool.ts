@@ -7,7 +7,21 @@ const IDLE_MS = 30_000;
 const MAX_IDLE = 64;
 /** Cap cached static header prefixes so dynamic paths (e.g. /v1/jobs/{id}) stay bounded. */
 const MAX_HEAD_CACHE = 32;
-const CRLF2 = Buffer.from("\r\n\r\n");
+/** Cap HTTP response headers (status line + header block). */
+const MAX_HEAD_BYTES = 64 * 1024;
+/**
+ * Cap HTTP response bodies slightly above the server's largest valid claim answer:
+ * `MAX_CLAIM_BYTES` / `MAX_PART_BYTES` (16 MiB) + `MAX_TEXT_BYTES` (1 MiB payload)
+ * + `MAX_PARTS` / `MAX_AFTER` JSON framing overhead.
+ */
+const MAX_CLAIM_RESPONSE_BYTES = 20 * 1024 * 1024;
+/** Cap an unfinished SSE chunk or stream error body (server SSE `FRAME_BYTES` is 8 KiB). */
+const MAX_STREAM_CHUNK_BYTES = 64 * 1024;
+
+let crlf2: Buffer | undefined;
+function getCrlf2(): Buffer {
+  return (crlf2 ??= Buffer.from("\r\n\r\n"));
+}
 
 /** Module-level scratch fields populated by `parseHead` (JS is single-threaded, zero allocation). */
 let pStatus = 0;
@@ -25,10 +39,19 @@ interface ActiveReq {
   reject: (error: unknown) => void;
   onResponse: ((status: number, text: string) => unknown) | undefined;
   onError: ((cause: unknown) => unknown) | undefined;
+  timeoutMs: number;
   deadline: number;
   signal: AbortSignal | undefined;
   onAbort: (() => void) | undefined;
   aborted: boolean;
+}
+
+interface ChunkDecoder {
+  parts: Buffer[];
+  decodedBytes: number;
+  /** -1 = size line, >0 = remaining payload bytes, -2 = CRLF after payload, -3 = trailer end after 0\r\n */
+  rem: number;
+  tail: Buffer | null;
 }
 
 interface Conn {
@@ -37,6 +60,7 @@ interface Conn {
   idleAt: number;
   chunks: Buffer[] | null;
   chunksBytes: number;
+  chunkDec: ChunkDecoder | null;
   headEnd: number;
   status: number;
   contentLength: number;
@@ -54,6 +78,7 @@ export class NetPool {
   readonly #host: string;
   readonly #port: number;
   readonly #prefix: string;
+  readonly #idleMs: number;
   readonly #postHead: string;
   readonly #noBodyHead: string;
   readonly #emptyPostHead: string;
@@ -66,11 +91,12 @@ export class NetPool {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #timerAt = Infinity;
 
-  constructor(net: typeof Net, host: string, port: number, hostHeader: string, prefix: string, token: string | undefined) {
+  constructor(net: typeof Net, host: string, port: number, hostHeader: string, prefix: string, token: string | undefined, idleMs = IDLE_MS) {
     this.#net = net;
     this.#host = host;
     this.#port = port;
     this.#prefix = prefix;
+    this.#idleMs = idleMs;
     const auth = token === undefined ? "" : `Authorization: Bearer ${token}\r\n`;
     const common = ` HTTP/1.1\r\nHost: ${hostHeader}\r\n${auth}Accept: application/json\r\nAccept-Encoding: identity\r\nUser-Agent: systole\r\n`;
     this.#postHead = `${common}Content-Type: application/json\r\nContent-Length: `;
@@ -101,7 +127,7 @@ export class NetPool {
       if (signal?.aborted) return reject(signal.reason ?? new Error("aborted"));
       const conn = this.#acquire();
       const deadline = monotonic() + timeoutMs;
-      const active: ActiveReq = { resolve, reject, onResponse, onError, deadline, signal, onAbort: undefined, aborted: false };
+      const active: ActiveReq = { resolve, reject, onResponse, onError, timeoutMs, deadline, signal, onAbort: undefined, aborted: false };
       if (signal) {
         const onAbort = () => {
           active.aborted = true;
@@ -160,7 +186,9 @@ export class NetPool {
       let streamError: unknown;
       const queue: Buffer[] = [];
       let waiter: { resolve: (r: IteratorResult<Uint8Array>) => void; reject: (e: unknown) => void } | undefined;
-      let chunkBuf: Buffer = Buffer.alloc(0);
+      // Incremental chunked parser state for 200 SSE streams (never buffers > MAX_STREAM_CHUNK_BYTES).
+      let streamRem = -1;
+      let streamTail: Buffer | null = null;
 
       const pushChunk = (data: Buffer) => {
         if (data.length === 0) return;
@@ -209,26 +237,92 @@ export class NetPool {
           pushChunk(data);
           return;
         }
-        chunkBuf = chunkBuf.length === 0 ? data : Buffer.concat([chunkBuf, data]);
+        const buf = streamTail ? Buffer.concat([streamTail, data]) : data;
+        streamTail = null;
+        let pos = 0;
         for (;;) {
-          const crlf = chunkBuf.indexOf("\r\n");
-          if (crlf === -1) return;
-          const size = parseChunkSize(chunkBuf, 0, crlf);
-          if (size < 0) {
-            socket.destroy();
-            finishStream(new Error("malformed chunked stream"));
-            return;
+          if (streamRem === -1) {
+            const crlf = buf.indexOf("\r\n", pos);
+            if (crlf === -1) {
+              const left = buf.subarray(pos);
+              if (left.length > MAX_STREAM_CHUNK_BYTES) {
+                socket.destroy();
+                finishStream(new Error("stream chunk exceeds 64 KiB"));
+                return;
+              }
+              streamTail = left.length > 0 ? left : null;
+              return;
+            }
+            if (crlf - pos > MAX_STREAM_CHUNK_BYTES) {
+              socket.destroy();
+              finishStream(new Error("stream chunk exceeds 64 KiB"));
+              return;
+            }
+            const size = parseChunkSize(buf, pos, crlf);
+            if (size < 0) {
+              socket.destroy();
+              finishStream(new Error("malformed chunked stream"));
+              return;
+            }
+            if (size > MAX_STREAM_CHUNK_BYTES) {
+              socket.destroy();
+              finishStream(new Error("stream chunk exceeds 64 KiB"));
+              return;
+            }
+            pos = crlf + 2;
+            if (size === 0) {
+              streamRem = -3;
+              continue;
+            }
+            streamRem = size;
           }
-          if (size === 0) {
-            if (chunkBuf.length < crlf + 4) return;
+          if (streamRem > 0) {
+            const avail = buf.length - pos;
+            if (avail === 0) return;
+            const take = avail < streamRem ? avail : streamRem;
+            pushChunk(buf.subarray(pos, pos + take));
+            streamRem -= take;
+            pos += take;
+            if (streamRem === 0) streamRem = -2;
+          }
+          if (streamRem === -2) {
+            if (buf.length - pos < 2) {
+              streamTail = buf.subarray(pos);
+              return;
+            }
+            if (buf[pos] !== 13 || buf[pos + 1] !== 10) {
+              socket.destroy();
+              finishStream(new Error("malformed chunked stream"));
+              return;
+            }
+            pos += 2;
+            streamRem = -1;
+          }
+          if (streamRem === -3) {
+            if (buf.length - pos < 2) {
+              streamTail = buf.subarray(pos);
+              return;
+            }
+            if (buf[pos] === 13 && buf[pos + 1] === 10) {
+              socket.destroy();
+              finishStream();
+              return;
+            }
+            const end = buf.indexOf(getCrlf2(), pos);
+            if (end === -1) {
+              const left = buf.subarray(pos);
+              if (left.length > MAX_STREAM_CHUNK_BYTES) {
+                socket.destroy();
+                finishStream(new Error("stream chunk exceeds 64 KiB"));
+                return;
+              }
+              streamTail = left;
+              return;
+            }
             socket.destroy();
             finishStream();
             return;
           }
-          const end = crlf + 2 + size;
-          if (chunkBuf.length < end + 2) return;
-          pushChunk(chunkBuf.subarray(crlf + 2, end));
-          chunkBuf = chunkBuf.subarray(end + 2);
         }
       };
 
@@ -253,24 +347,56 @@ export class NetPool {
         },
       };
 
-      let errorChunks: Buffer[] | undefined;
       let errorStatus = 0;
       let errorContentLength = -1;
+      let errorChunks: Buffer[] | undefined;
+      let errorBytes = 0;
+      let errorChunkDec: ChunkDecoder | null = null;
+
+      const resolveError = (text: string) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        socket.destroy();
+        resolve({ status: errorStatus, body: iterable, errorText: text });
+      };
+
+      const feedError = (data: Buffer) => {
+        if (errorChunkDec) {
+          const state = feedChunked(errorChunkDec, data, MAX_STREAM_CHUNK_BYTES);
+          if (state === "invalid") {
+            failBeforeOpen(new Error("malformed chunked response"));
+            return;
+          }
+          if (state === "too_large") {
+            failBeforeOpen(new Error("response body exceeds limit"));
+            return;
+          }
+          if (state === "done" || state === "done_extra") {
+            const out = errorChunkDec.parts.length === 1 ? errorChunkDec.parts[0]! : Buffer.concat(errorChunkDec.parts, errorChunkDec.decodedBytes);
+            resolveError(out.toString("utf8"));
+          }
+          return;
+        }
+        if (data.length > 0) {
+          errorChunks!.push(data);
+          errorBytes += data.length;
+        }
+        if (errorContentLength >= 0) {
+          if (errorBytes >= errorContentLength) {
+            const raw = errorChunks!.length === 1 ? errorChunks![0]! : Buffer.concat(errorChunks!, errorBytes);
+            resolveError(raw.toString("utf8", 0, errorContentLength));
+          }
+          return;
+        }
+        if (errorBytes > MAX_STREAM_CHUNK_BYTES) {
+          failBeforeOpen(new Error("response body exceeds limit"));
+        }
+      };
 
       socket.on("data", (chunk: Buffer) => {
-        if (errorChunks) {
-          errorChunks.push(chunk);
-          if (errorContentLength >= 0) {
-            let total = 0;
-            for (const c of errorChunks) total += c.length;
-            if (total >= errorContentLength) {
-              const text = Buffer.concat(errorChunks).toString("utf8", 0, errorContentLength);
-              settled = true;
-              signal.removeEventListener("abort", onAbort);
-              socket.destroy();
-              resolve({ status: errorStatus, body: iterable, errorText: text });
-            }
-          }
+        if (errorChunks || errorChunkDec) {
+          feedError(chunk);
           return;
         }
         if (settled) {
@@ -278,37 +404,56 @@ export class NetPool {
           return;
         }
         headBuf = headBuf === null ? chunk : Buffer.concat([headBuf, chunk]);
-        const sep = headBuf.indexOf(CRLF2);
-        if (sep === -1) return;
-        if (!parseHead(headBuf, sep)) {
-          failBeforeOpen(new Error("malformed HTTP response"));
-          return;
-        }
-        const status = pStatus;
-        const contentLength = pContentLength;
-        const isChunked = pChunked;
-        if (status >= 300 && status < 400) {
-          failBeforeOpen(new Error("unexpected redirect"));
-          return;
-        }
-        const rest = headBuf.subarray(sep + 4);
-        headBuf = null;
-        chunked = isChunked;
-        if (status < 200 || status > 299) {
-          errorStatus = status;
-          errorContentLength = contentLength;
-          errorChunks = rest.length > 0 ? [rest] : [];
-          if (errorContentLength >= 0 && rest.length >= errorContentLength) {
-            settled = true;
-            signal.removeEventListener("abort", onAbort);
-            socket.destroy();
-            resolve({ status: errorStatus, body: iterable, errorText: rest.toString("utf8", 0, errorContentLength) });
+        for (;;) {
+          const sep = headBuf.indexOf(getCrlf2());
+          if (sep === -1) {
+            if (headBuf.length > MAX_HEAD_BYTES) failBeforeOpen(new Error("response headers exceed 64 KiB"));
+            return;
           }
+          if (sep > MAX_HEAD_BYTES) {
+            failBeforeOpen(new Error("response headers exceed 64 KiB"));
+            return;
+          }
+          if (!parseHead(headBuf, sep)) {
+            failBeforeOpen(new Error("malformed HTTP response"));
+            return;
+          }
+          const status = pStatus;
+          const contentLength = pContentLength;
+          const isChunked = pChunked;
+          const rest = headBuf.subarray(sep + 4);
+          if (status >= 100 && status < 200) {
+            headBuf = rest.length > 0 ? rest : null;
+            if (!headBuf) return;
+            continue;
+          }
+          if (status >= 300 && status < 400) {
+            failBeforeOpen(new Error("unexpected redirect"));
+            return;
+          }
+          headBuf = null;
+          chunked = isChunked;
+          if (status < 200 || status > 299) {
+            errorStatus = status;
+            errorContentLength = contentLength;
+            if (!isChunked && contentLength > MAX_STREAM_CHUNK_BYTES) {
+              failBeforeOpen(new Error("response body exceeds limit"));
+              return;
+            }
+            if (isChunked) {
+              errorChunkDec = newChunkDecoder();
+            } else {
+              errorChunks = [];
+              errorBytes = 0;
+            }
+            feedError(rest);
+            return;
+          }
+          settled = true;
+          resolve({ status, body: iterable });
+          if (rest.length > 0) feedBody(rest);
           return;
         }
-        settled = true;
-        resolve({ status, body: iterable });
-        if (rest.length > 0) feedBody(rest);
       });
 
       socket.on("error", (err) => {
@@ -317,17 +462,16 @@ export class NetPool {
       });
 
       socket.on("end", () => {
-        if (errorChunks && !settled) {
-          settled = true;
-          signal.removeEventListener("abort", onAbort);
-          const raw = Buffer.concat(errorChunks);
-          const decoded = chunked ? decodeChunked(raw) : undefined;
-          const text = decoded && decoded !== "invalid" ? decoded.body.toString("utf8") : raw.toString("utf8");
-          resolve({ status: errorStatus, body: iterable, errorText: text });
-          return;
+        if (!settled) {
+          if (errorChunks && errorContentLength === -1) {
+            const raw = errorChunks.length === 1 ? errorChunks[0]! : Buffer.concat(errorChunks, errorBytes);
+            resolveError(raw.toString("utf8"));
+            return;
+          }
+          failBeforeOpen(new Error("unexpected end of response"));
+        } else {
+          finishStream();
         }
-        if (!settled) failBeforeOpen(new Error("unexpected end of response"));
-        else finishStream();
       });
 
       socket.on("close", () => {
@@ -354,6 +498,7 @@ export class NetPool {
       idleAt: 0,
       chunks: null,
       chunksBytes: 0,
+      chunkDec: null,
       headEnd: -1,
       status: 0,
       contentLength: -1,
@@ -371,6 +516,7 @@ export class NetPool {
   #reset(conn: Conn): void {
     conn.chunks = null;
     conn.chunksBytes = 0;
+    conn.chunkDec = null;
     conn.headEnd = -1;
     conn.status = 0;
     conn.contentLength = -1;
@@ -392,7 +538,7 @@ export class NetPool {
       conn.idleAt = monotonic();
       conn.socket.unref();
       this.#free.push(conn);
-      this.#armTimer(conn.idleAt + IDLE_MS);
+      this.#armTimer(conn.idleAt + this.#idleMs);
     }
     if (!active.aborted) {
       if (active.onResponse) {
@@ -453,17 +599,128 @@ export class NetPool {
     }
   }
 
-  #onData(conn: Conn, chunk: Buffer): void {
-    if (!conn.active) {
-      this.#fail(conn, new Error("unexpected data on idle socket"));
+  #feedChunkedBody(conn: Conn, data: Buffer): void {
+    const dec = (conn.chunkDec ??= newChunkDecoder());
+    const state = feedChunked(dec, data, MAX_CLAIM_RESPONSE_BYTES);
+    if (state === "invalid") {
+      this.#fail(conn, new Error("malformed chunked response"));
       return;
     }
+    if (state === "too_large") {
+      this.#fail(conn, new Error(`response body exceeds ${MAX_CLAIM_RESPONSE_BYTES} bytes`));
+      return;
+    }
+    if (state === "done" || state === "done_extra") {
+      const out = dec.parts.length === 1 ? dec.parts[0]! : Buffer.concat(dec.parts, dec.decodedBytes);
+      this.#finish(conn, conn.status, out.toString("utf8"), conn.closeAfter || state === "done_extra");
+    }
+  }
 
-    // Fast path: entire response (headers + Content-Length body) in a single TCP chunk.
-    if (conn.chunks === null && conn.headEnd === -1) {
-      const sep = chunk.indexOf(CRLF2);
-      if (sep !== -1) {
-        if (!parseHead(chunk, sep)) {
+  #onData(conn: Conn, chunk: Buffer): void {
+    for (;;) {
+      if (!conn.active) {
+        this.#fail(conn, new Error("unexpected data on idle socket"));
+        return;
+      }
+
+      // Fast path: entire response (headers + Content-Length body) in a single TCP chunk.
+      if (conn.chunks === null && conn.chunkDec === null && conn.headEnd === -1) {
+        const sep = chunk.indexOf(getCrlf2());
+        if (sep !== -1) {
+          if (sep > MAX_HEAD_BYTES) {
+            this.#fail(conn, new Error("response headers exceed 64 KiB"));
+            return;
+          }
+          if (!parseHead(chunk, sep)) {
+            this.#fail(conn, new Error("malformed HTTP response"));
+            return;
+          }
+          const status = pStatus;
+          const contentLength = pContentLength;
+          const chunked = pChunked;
+          const closeAfter = pCloseAfter;
+          if (status >= 100 && status < 200) {
+            chunk = chunk.subarray(sep + 4);
+            if (chunk.length === 0) return;
+            continue;
+          }
+          if (status >= 300 && status < 400) {
+            this.#fail(conn, new Error("unexpected redirect"));
+            return;
+          }
+          if (status === 204 || status === 304) {
+            this.#finish(conn, status, "", closeAfter || chunk.length > sep + 4);
+            return;
+          }
+          if (!chunked && contentLength > MAX_CLAIM_RESPONSE_BYTES) {
+            this.#fail(conn, new Error(`response body exceeds ${MAX_CLAIM_RESPONSE_BYTES} bytes`));
+            return;
+          }
+          const bodyStart = sep + 4;
+          if (!chunked && contentLength >= 0) {
+            const bodyEnd = bodyStart + contentLength;
+            if (chunk.length === bodyEnd) {
+              this.#finish(conn, status, chunk.toString("utf8", bodyStart, bodyEnd), closeAfter);
+              return;
+            }
+            if (chunk.length > bodyEnd) {
+              this.#finish(conn, status, chunk.toString("utf8", bodyStart, bodyEnd), true);
+              return;
+            }
+          }
+          const bodyPart = chunk.subarray(bodyStart);
+          conn.headEnd = 0;
+          conn.status = status;
+          conn.contentLength = contentLength;
+          conn.chunked = chunked;
+          conn.closeAfter = closeAfter;
+          if (chunked) {
+            this.#feedChunkedBody(conn, bodyPart);
+            return;
+          }
+          if (contentLength === -1 && bodyPart.length > MAX_CLAIM_RESPONSE_BYTES) {
+            this.#fail(conn, new Error(`response body exceeds ${MAX_CLAIM_RESPONSE_BYTES} bytes`));
+            return;
+          }
+          conn.chunks = bodyPart.length > 0 ? [bodyPart] : [];
+          conn.chunksBytes = bodyPart.length;
+          return;
+        }
+        if (chunk.length > MAX_HEAD_BYTES) {
+          this.#fail(conn, new Error("response headers exceed 64 KiB"));
+          return;
+        }
+        conn.chunks = [chunk];
+        conn.chunksBytes = chunk.length;
+        return;
+      }
+
+      // Multi-chunk path: if we are already decoding a chunked body, feed directly (O(N), zero re-concat).
+      if (conn.headEnd !== -1 && conn.chunked) {
+        this.#feedChunkedBody(conn, chunk);
+        return;
+      }
+
+      // Multi-chunk path: accumulating headers or Content-Length / EOF body.
+      conn.chunks!.push(chunk);
+      conn.chunksBytes += chunk.length;
+
+      if (conn.headEnd === -1) {
+        const buf = Buffer.concat(conn.chunks!, conn.chunksBytes);
+        const sep = buf.indexOf(getCrlf2());
+        if (sep === -1) {
+          if (buf.length > MAX_HEAD_BYTES) {
+            this.#fail(conn, new Error("response headers exceed 64 KiB"));
+            return;
+          }
+          conn.chunks = [buf];
+          return;
+        }
+        if (sep > MAX_HEAD_BYTES) {
+          this.#fail(conn, new Error("response headers exceed 64 KiB"));
+          return;
+        }
+        if (!parseHead(buf, sep)) {
           this.#fail(conn, new Error("malformed HTTP response"));
           return;
         }
@@ -472,118 +729,52 @@ export class NetPool {
         const chunked = pChunked;
         const closeAfter = pCloseAfter;
         if (status >= 100 && status < 200) {
-          const rest = chunk.subarray(sep + 4);
-          if (rest.length > 0) this.#onData(conn, rest);
-          return;
+          conn.chunks = null;
+          conn.chunksBytes = 0;
+          chunk = buf.subarray(sep + 4);
+          if (chunk.length === 0) return;
+          continue;
         }
         if (status >= 300 && status < 400) {
           this.#fail(conn, new Error("unexpected redirect"));
           return;
         }
         if (status === 204 || status === 304) {
-          this.#finish(conn, status, "", closeAfter || chunk.length > sep + 4);
+          this.#finish(conn, status, "", closeAfter || buf.length > sep + 4);
           return;
         }
-        const bodyStart = sep + 4;
-        if (!chunked && contentLength >= 0) {
-          const bodyEnd = bodyStart + contentLength;
-          if (chunk.length === bodyEnd) {
-            this.#finish(conn, status, chunk.toString("utf8", bodyStart, bodyEnd), closeAfter);
-            return;
-          }
-          if (chunk.length > bodyEnd) {
-            this.#finish(conn, status, chunk.toString("utf8", bodyStart, bodyEnd), true);
-            return;
-          }
+        if (!chunked && contentLength > MAX_CLAIM_RESPONSE_BYTES) {
+          this.#fail(conn, new Error(`response body exceeds ${MAX_CLAIM_RESPONSE_BYTES} bytes`));
+          return;
         }
-        if (chunked) {
-          const decoded = decodeChunked(chunk, bodyStart);
-          if (decoded === "invalid") {
-            this.#fail(conn, new Error("malformed chunked response"));
-            return;
-          }
-          if (decoded !== undefined) {
-            this.#finish(conn, status, decoded.body.toString("utf8"), closeAfter || decoded.end !== chunk.length);
-            return;
-          }
-        }
-        const bodyPart = chunk.subarray(bodyStart);
+        const bodyPart = buf.subarray(sep + 4);
         conn.headEnd = 0;
         conn.status = status;
         conn.contentLength = contentLength;
         conn.chunked = chunked;
         conn.closeAfter = closeAfter;
+        if (chunked) {
+          conn.chunks = null;
+          conn.chunksBytes = 0;
+          this.#feedChunkedBody(conn, bodyPart);
+          return;
+        }
         conn.chunks = bodyPart.length > 0 ? [bodyPart] : [];
         conn.chunksBytes = bodyPart.length;
-        return;
       }
-      conn.chunks = [chunk];
-      conn.chunksBytes = chunk.length;
-      return;
-    }
 
-    // Slow path: multi-chunk response.
-    conn.chunks!.push(chunk);
-    conn.chunksBytes += chunk.length;
-
-    if (conn.headEnd === -1) {
-      const buf = Buffer.concat(conn.chunks!, conn.chunksBytes);
-      const sep = buf.indexOf(CRLF2);
-      if (sep === -1) {
-        conn.chunks = [buf];
+      if (conn.contentLength >= 0) {
+        if (conn.chunksBytes >= conn.contentLength) {
+          const buf = conn.chunks!.length === 1 ? conn.chunks![0]! : Buffer.concat(conn.chunks!, conn.chunksBytes);
+          this.#finish(conn, conn.status, buf.toString("utf8", 0, conn.contentLength), conn.closeAfter || conn.chunksBytes > conn.contentLength);
+        }
         return;
       }
-      if (!parseHead(buf, sep)) {
-        this.#fail(conn, new Error("malformed HTTP response"));
-        return;
-      }
-      const status = pStatus;
-      const contentLength = pContentLength;
-      const chunked = pChunked;
-      const closeAfter = pCloseAfter;
-      if (status >= 100 && status < 200) {
-        conn.chunks = null;
-        conn.chunksBytes = 0;
-        const rest = buf.subarray(sep + 4);
-        if (rest.length > 0) this.#onData(conn, rest);
-        return;
-      }
-      if (status >= 300 && status < 400) {
-        this.#fail(conn, new Error("unexpected redirect"));
-        return;
-      }
-      if (status === 204 || status === 304) {
-        this.#finish(conn, status, "", closeAfter || buf.length > sep + 4);
-        return;
-      }
-      const bodyPart = buf.subarray(sep + 4);
-      conn.headEnd = 0;
-      conn.status = status;
-      conn.contentLength = contentLength;
-      conn.chunked = chunked;
-      conn.closeAfter = closeAfter;
-      conn.chunks = bodyPart.length > 0 ? [bodyPart] : [];
-      conn.chunksBytes = bodyPart.length;
-    }
-
-    if (!conn.chunked && conn.contentLength >= 0) {
-      if (conn.chunksBytes >= conn.contentLength) {
-        const buf = conn.chunks!.length === 1 ? conn.chunks![0]! : Buffer.concat(conn.chunks!, conn.chunksBytes);
-        this.#finish(conn, conn.status, buf.toString("utf8", 0, conn.contentLength), conn.closeAfter || conn.chunksBytes > conn.contentLength);
+      // EOF-delimited body cap.
+      if (conn.chunksBytes > MAX_CLAIM_RESPONSE_BYTES) {
+        this.#fail(conn, new Error(`response body exceeds ${MAX_CLAIM_RESPONSE_BYTES} bytes`));
       }
       return;
-    }
-    if (conn.chunked) {
-      const buf = conn.chunks!.length === 1 ? conn.chunks![0]! : Buffer.concat(conn.chunks!, conn.chunksBytes);
-      conn.chunks = [buf];
-      const decoded = decodeChunked(buf, 0);
-      if (decoded === "invalid") {
-        this.#fail(conn, new Error("malformed chunked response"));
-        return;
-      }
-      if (decoded !== undefined) {
-        this.#finish(conn, conn.status, decoded.body.toString("utf8"), conn.closeAfter || decoded.end !== buf.length);
-      }
     }
   }
 
@@ -605,14 +796,14 @@ export class NetPool {
       const active = conn.active;
       if (!active) continue;
       if (active.deadline <= now) {
-        this.#fail(conn, new Error("no answer in time"));
+        this.#fail(conn, new Error(`no answer in ${Math.round(active.timeoutMs)} ms`));
       } else if (active.deadline < next) {
         next = active.deadline;
       }
     }
     for (let i = this.#free.length - 1; i >= 0; i--) {
       const conn = this.#free[i]!;
-      const expireAt = conn.idleAt + IDLE_MS;
+      const expireAt = conn.idleAt + this.#idleMs;
       if (expireAt <= now) {
         this.#free.splice(i, 1);
         conn.closed = true;
@@ -622,6 +813,79 @@ export class NetPool {
       }
     }
     if (next < Infinity) this.#armTimer(next);
+  }
+}
+
+function newChunkDecoder(): ChunkDecoder {
+  return { parts: [], decodedBytes: 0, rem: -1, tail: null };
+}
+
+/**
+ * Incrementally decodes HTTP/1.1 chunked transfer encoding without re-joining earlier decoded chunks.
+ * Enforces `MAX_HEAD_BYTES` on chunk headers/trailers and `maxBodyBytes` on decoded body length.
+ */
+function feedChunked(dec: ChunkDecoder, data: Buffer, maxBodyBytes: number): "more" | "done" | "done_extra" | "invalid" | "too_large" {
+  const buf = dec.tail ? (data.length > 0 ? Buffer.concat([dec.tail, data]) : dec.tail) : data;
+  dec.tail = null;
+  let pos = 0;
+  for (;;) {
+    if (dec.rem === -1) {
+      const crlf = buf.indexOf("\r\n", pos);
+      if (crlf === -1) {
+        const left = buf.subarray(pos);
+        if (left.length > MAX_HEAD_BYTES) return "too_large";
+        dec.tail = left.length > 0 ? left : null;
+        return "more";
+      }
+      if (crlf - pos > MAX_HEAD_BYTES) return "too_large";
+      const size = parseChunkSize(buf, pos, crlf);
+      if (size < 0) return "invalid";
+      pos = crlf + 2;
+      if (size === 0) {
+        dec.rem = -3;
+        continue;
+      }
+      if (dec.decodedBytes + size > maxBodyBytes) return "too_large";
+      dec.rem = size;
+    }
+    if (dec.rem > 0) {
+      const avail = buf.length - pos;
+      if (avail === 0) return "more";
+      const take = avail < dec.rem ? avail : dec.rem;
+      dec.parts.push(buf.subarray(pos, pos + take));
+      dec.decodedBytes += take;
+      dec.rem -= take;
+      pos += take;
+      if (dec.rem === 0) dec.rem = -2;
+    }
+    if (dec.rem === -2) {
+      if (buf.length - pos < 2) {
+        dec.tail = buf.subarray(pos);
+        return "more";
+      }
+      if (buf[pos] !== 13 || buf[pos + 1] !== 10) return "invalid";
+      pos += 2;
+      dec.rem = -1;
+    }
+    if (dec.rem === -3) {
+      if (buf.length - pos < 2) {
+        dec.tail = buf.subarray(pos);
+        return "more";
+      }
+      if (buf[pos] === 13 && buf[pos + 1] === 10) {
+        pos += 2;
+        return pos < buf.length ? "done_extra" : "done";
+      }
+      const end = buf.indexOf(getCrlf2(), pos);
+      if (end === -1) {
+        const left = buf.subarray(pos);
+        if (left.length > MAX_HEAD_BYTES) return "too_large";
+        dec.tail = left;
+        return "more";
+      }
+      pos = end + 4;
+      return pos < buf.length ? "done_extra" : "done";
+    }
   }
 }
 
@@ -663,17 +927,16 @@ function parseHead(buf: Buffer, sep: number): boolean {
       let valEnd = end;
       while (valEnd > valStart && (buf[valEnd - 1] === 32 || buf[valEnd - 1] === 9)) valEnd--;
       if (nameLen === 14 && matchAsciiLower(buf, pos, "content-length")) {
+        if (valStart >= valEnd) return false;
         let n = 0;
-        let valid = valStart < valEnd;
         for (let i = valStart; i < valEnd; i++) {
           const c = buf[i]! - 48;
-          if (c < 0 || c > 9) {
-            valid = false;
-            break;
-          }
+          if (c < 0 || c > 9) return false;
           n = n * 10 + c;
+          if (n > Number.MAX_SAFE_INTEGER) return false;
         }
-        if (valid) contentLength = n;
+        if (contentLength !== -1 && contentLength !== n) return false;
+        contentLength = n;
       } else if (nameLen === 17 && matchAsciiLower(buf, pos, "transfer-encoding")) {
         if (containsAsciiLower(buf, valStart, valEnd, "chunked")) chunked = true;
       } else if (nameLen === 10 && matchAsciiLower(buf, pos, "connection")) {
@@ -720,36 +983,8 @@ function parseChunkSize(buf: Buffer, start: number, end: number): number {
     else if (b >= 65 && b <= 70) d = b - 55;
     else return -1;
     n = n * 16 + d;
+    if (n > Number.MAX_SAFE_INTEGER) return -1;
     digits++;
   }
   return digits > 0 ? n : -1;
-}
-
-/** Decodes a complete HTTP/1.1 chunked body starting at `offset`, or returns `undefined` if incomplete. */
-function decodeChunked(buf: Buffer, offset = 0): { body: Buffer; end: number } | "invalid" | undefined {
-  const parts: Buffer[] = [];
-  let total = 0;
-  let pos = offset;
-  for (;;) {
-    const crlf = buf.indexOf("\r\n", pos);
-    if (crlf === -1) return undefined;
-    const size = parseChunkSize(buf, pos, crlf);
-    if (size < 0) return "invalid";
-    pos = crlf + 2;
-    if (size === 0) {
-      // Must see terminating CRLF (either immediately or after trailer headers).
-      if (pos + 2 <= buf.length && buf[pos] === 13 && buf[pos + 1] === 10) {
-        return { body: parts.length === 1 ? parts[0]! : Buffer.concat(parts, total), end: pos + 2 };
-      }
-      const end = buf.indexOf(CRLF2, pos - 2);
-      if (end === -1) return undefined;
-      return { body: parts.length === 1 ? parts[0]! : Buffer.concat(parts, total), end: end + 4 };
-    }
-    const end = pos + size;
-    if (end + 2 > buf.length) return undefined;
-    if (buf[end] !== 13 || buf[end + 1] !== 10) return "invalid";
-    parts.push(buf.subarray(pos, end));
-    total += size;
-    pos = end + 2;
-  }
 }

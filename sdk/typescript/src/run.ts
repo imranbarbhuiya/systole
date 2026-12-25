@@ -487,7 +487,7 @@ export class Run implements JobContext {
   }
 
   async #beat(): Promise<void> {
-    this.#nextTickAt = Infinity;
+    this.#schedule();
     const askedAt = monotonic();
     let next = this.#leaseMs / 3;
     try {

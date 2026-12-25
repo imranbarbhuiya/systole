@@ -34,7 +34,11 @@ test("never claims more than its free slots", async (t) => {
   const limits: string[] = [];
   network.fault = ({ path, body }) => {
     // `worker` exists by now: the first claim leaves after `work` returns.
-    if (path === "/v1/claim") limits.push(`${JSON.parse(body).limit <= 3 - active}`);
+    if (path === "/v1/claim" || path === "/v1/next") limits.push(`${JSON.parse(body).limit <= 3 - active}`);
+    else if (path === "/v1/complete") {
+      const parsed = JSON.parse(body);
+      if (parsed.claim) limits.push(`${parsed.claim.limit <= 3 - active}`);
+    }
     return undefined;
   };
   work(t, client, {
@@ -473,4 +477,234 @@ test("destructured context methods work and shared lease timer beats slow alongs
   const done = await finished(client, slow.id);
   assert.deepEqual([done.state, done.attempt, done.progress, done.result], ["completed", 1, 50, 42]);
   assert.deepEqual(errors, []);
+});
+
+test("throwing and double-settling thenables fail only their own job without dropping siblings or blocking stop", async (t) => {
+  const client = connect();
+  const queue = newQueue();
+  const jobs = await client.enqueueMany([
+    { queue, name: "job", payload: "throw-then", maxAttempts: 1 },
+    { queue, name: "job", payload: "throw-getter", maxAttempts: 1 },
+    { queue, name: "job", payload: "double-settle", maxAttempts: 1 },
+    { queue, name: "job", payload: "native-promise", maxAttempts: 1 },
+    { queue, name: "job", payload: "sync", maxAttempts: 1 },
+  ]);
+  let doubleRuns = 0;
+  const { worker, errors } = work(t, client, {
+    queues: [queue],
+    concurrency: 5,
+    handlers: {
+      job: (kind) => {
+        if (kind === "throw-then") {
+          return {
+            then() {
+              throw new Error("boom-then");
+            },
+          };
+        }
+        if (kind === "throw-getter") {
+          return Object.defineProperty({}, "then", {
+            get() {
+              throw new Error("boom-getter");
+            },
+          });
+        }
+        if (kind === "double-settle") {
+          doubleRuns++;
+          return {
+            then(resolve: (v: unknown) => void, reject: (e: unknown) => void) {
+              resolve("first");
+              resolve("second");
+              reject(new Error("late-reject"));
+            },
+          };
+        }
+        if (kind === "native-promise") return Promise.resolve("native");
+        return "sync-ok";
+      },
+    },
+  });
+  const results = await Promise.all(jobs.map(({ id }) => finished(client, id)));
+  assert.equal(results[0]!.state, "failed");
+  assert.match(results[0]!.error ?? "", /boom-then/);
+  assert.equal(results[1]!.state, "failed");
+  assert.match(results[1]!.error ?? "", /boom-getter/);
+  assert.equal(results[2]!.state, "completed");
+  assert.equal(results[2]!.result, "first");
+  assert.equal(doubleRuns, 1);
+  assert.equal(results[3]!.state, "completed");
+  assert.equal(results[3]!.result, "native");
+  assert.equal(results[4]!.state, "completed");
+  assert.equal(results[4]!.result, "sync-ok");
+  assert.equal(errors.length, 2, "only the two throwing thenables should report errors");
+  await worker.stop({ timeoutMs: 1_000 });
+});
+
+test("refill jobs are delivered, never ask for more than freed slots, and throwing refill siblings don't fail completed jobs", async (t) => {
+  // 1. Dedicated refill test: /v1/claim returns job 1 once and empty thereafter; job 2 ONLY arrives via refill.
+  const queue = newQueue();
+  let claims = 0;
+  const completed: Record<string, unknown> = {};
+  const failed: Record<string, string> = {};
+  const leaseUntil = Date.now() + 30_000;
+  const makeClaim = (id: string, payload: unknown) => ({
+    id, lease: `${id}.1`, queue, group: null, name: "job", attempt: 1, max_attempts: 1,
+    payload, lease_until: leaseUntil, steps: [], signals: [], after: null, on_lost: "retry", traceparent: null,
+  });
+  const customClient = new Systole({
+    url, token, retries: 0,
+    fetch: async (address, init) => {
+      const { pathname } = new URL(address);
+      if (pathname === "/v1/events") {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(": hi\n\n"));
+            init.signal?.addEventListener("abort", () => controller.close(), { once: true });
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (pathname === "/v1/next") return Response.json({ error: { code: "not_found", message: "none" } }, { status: 404 });
+      if (pathname === "/v1/claim") {
+        claims++;
+        return Response.json({ jobs: claims === 1 ? [makeClaim("1", "first")] : [] });
+      }
+      if (pathname === "/v1/complete") {
+        const body = JSON.parse(String(init.body));
+        for (const item of body.jobs) completed[item.id] = item.result;
+        if (body.claim && body.jobs.some((j: { id: string }) => j.id === "1")) {
+          assert.equal(body.claim.limit, 1, "refill must ask for at most the freed slots");
+          return Response.json({
+            results: body.jobs.map(() => ({ ok: true })),
+            jobs: [makeClaim("2", "throw-then"), makeClaim("3", "refill-ok")].slice(0, body.claim.limit),
+          });
+        }
+        return Response.json({ results: body.jobs.map(() => ({ ok: true })) });
+      }
+      if (pathname.endsWith("/fail")) {
+        const id = pathname.split("/")[3]!;
+        failed[id] = JSON.parse(String(init.body)).error;
+        return Response.json({ ok: true });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+  // Verify job 2 delivered solely through refill actually runs (catches dropped refills).
+  const w1 = new Worker(customClient, {
+    queues: [queue],
+    concurrency: 1,
+    handlers: { job: (p) => (p === "throw-then" ? { then() { throw new Error("refill-boom"); } } : `ran:${String(p)}`) },
+    onError: () => {},
+  }).start();
+  t.after(() => w1.stop({ timeoutMs: 500 }));
+  await until("refill job failed cleanly without failing job 1", () => "1" in completed && "2" in failed);
+  assert.equal(completed["1"], "ran:first");
+  assert.match(failed["2"] ?? "", /refill-boom/);
+
+  // 2. Partial refill: concurrency 3, 2 jobs stay busy while 1 finishes -> refill limit must equal 1 (freed slots), not 3.
+  const refillLimits: number[] = [];
+  let releaseBusy!: () => void;
+  const busyRelease = new Promise<void>((r) => { releaseBusy = r; });
+  const started = new Set<string>();
+  const netClient = new Systole({
+    url, token, retries: 0,
+    fetch: async (address, init) => {
+      const { pathname } = new URL(address);
+      if (pathname === "/v1/events") {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(": hi\n\n"));
+            init.signal?.addEventListener("abort", () => controller.close(), { once: true });
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (pathname === "/v1/next") return Response.json({ error: { code: "not_found", message: "none" } }, { status: 404 });
+      if (pathname === "/v1/claim") {
+        if (started.size === 0) {
+          return Response.json({ jobs: [makeClaim("a", "busy"), makeClaim("b", "busy"), makeClaim("c", "fast")] });
+        }
+        return Response.json({ jobs: [] });
+      }
+      if (pathname === "/v1/complete") {
+        const body = JSON.parse(String(init.body));
+        if (body.claim) refillLimits.push(body.claim.limit);
+        return Response.json({ results: body.jobs.map(() => ({ ok: true })), jobs: [] });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+  const w2 = new Worker(netClient, {
+    queues: [queue],
+    concurrency: 3,
+    handlers: {
+      job: async (p, ctx) => {
+        started.add(ctx.id);
+        if (p === "busy") await busyRelease;
+        return "ok";
+      },
+    },
+    onError: () => {},
+  }).start();
+  t.after(async () => { releaseBusy(); await w2.stop({ timeoutMs: 500 }); });
+  await until("fast job completed with refill", () => refillLimits.length >= 1);
+  assert.equal(refillLimits[0], 1, "refill must ask for 1 freed slot while 2 handlers stay busy");
+  releaseBusy();
+  await w2.stop({ timeoutMs: 1_000 });
+});
+
+test("fast path checks lease after a slow claim and completion stops retrying once its lease expires", { timeout: 6_000 }, async (t) => {
+  // 1. Slow claim past leaseMs + heartbeat 409 lease_lost must prevent a sync fast-path handler from running.
+  const queue = newQueue();
+  let slowRan = 0;
+  let slowErrors = 0;
+  const slowClaimClient = new Systole({
+    url, token, retries: 0,
+    fetch: async (address, init) => {
+      const { pathname } = new URL(address);
+      if (pathname === "/v1/events") {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(": hi\n\n"));
+            init.signal?.addEventListener("abort", () => controller.close(), { once: true });
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (pathname === "/v1/next") return Response.json({ error: { code: "not_found", message: "none" } }, { status: 404 });
+      if (pathname === "/v1/claim") {
+        await sleep(1_100);
+        return Response.json({
+          jobs: [{
+            id: "slow-1", lease: "slow-1.1", queue, group: null, name: "sync", attempt: 1, max_attempts: 1,
+            payload: null, lease_until: Date.now() - 100, steps: [], signals: [], after: null, on_lost: "retry", traceparent: null,
+          }],
+        });
+      }
+      if (pathname.endsWith("/heartbeat")) {
+        return Response.json({ error: { code: "lease_lost", message: "expired" } }, { status: 409 });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+  const wSlow = new Worker(slowClaimClient, {
+    queues: [queue],
+    leaseMs: 1_000,
+    handlers: { sync: () => { slowRan++; return "should-not-run"; } },
+    onError: (err) => { if (err instanceof LeaseLostError) slowErrors++; },
+  }).start();
+  t.after(() => wSlow.stop({ timeoutMs: 500 }));
+  await until("lease loss reported on slow claim", () => slowErrors >= 1);
+  assert.equal(slowRan, 0, "fast path must not run handler when claim arrived after lease");
+  await wSlow.stop({ timeoutMs: 500 });
+
+  // 2. Completion whose network fails repeatedly must stop retrying once its lease expires (must not hang).
+  const network = new Network();
+  const client = connect(network);
+  const q2 = newQueue();
+  await client.enqueue({ queue: q2, name: "job" });
+  network.fault = ({ path }) => (path === "/v1/complete" || path.endsWith("/heartbeat") ? "lost" : undefined);
+  const { worker, errors } = work(t, client, { queues: [q2], leaseMs: 1_000, handlers: { job: () => "done" } });
+  t.after(() => { network.fault = () => undefined; });
+  const start = Date.now();
+  await until("lease lost reported instead of retrying forever", () => errors.some((e) => e.error instanceof LeaseLostError), 2_200);
+  await worker.stop({ timeoutMs: 500 });
+  assert.ok(Date.now() - start < 2_800, "expired completion must stop retrying quickly");
 });

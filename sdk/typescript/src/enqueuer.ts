@@ -75,8 +75,8 @@ export class Enqueuer {
         else items[i]!.reject(new SystoleError("unexpected_response", "The server skipped a job"));
       }
     } catch (error) {
-      // `conflict`: too many jobs wait for one that is in some `after`.
-      if (items.length > 1 && (isBadRequest(error) || hasCode(error, "conflict"))) {
+      // `conflict`: too many jobs wait for one that is in some `after`. `forbidden`: token can't add to one queue.
+      if (items.length > 1 && (isBadRequest(error) || hasCode(error, "conflict") || hasCode(error, "forbidden"))) {
         // The server added none of them. Halve until the bad one is alone with its error.
         const half = items.length >> 1;
         await this.#send(items.slice(0, half));

@@ -1,10 +1,12 @@
 // Pure functions: these need no server.
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
+import net from "node:net";
 import { test } from "node:test";
 import { EventParser } from "../src/events.ts";
 import { WebhookVerificationError, verifyWebhook } from "../src/index.ts";
 import { byteLength, checkName, checkText } from "../src/json.ts";
+import { NetPool } from "../src/net-pool.ts";
 import { parseTraceparent } from "../src/traceparent.ts";
 import { readClaimedList, readCompleteResponse, readEnqueuedList, readEnqueuedRaw } from "../src/wire.ts";
 
@@ -129,4 +131,35 @@ test("raw wire readers validate shapes identically to Fields", () => {
   const completed = readCompleteResponse({ results: [{ ok: true }, { error: { code: "lease_lost", message: "gone" } }] }, false);
   assert.deepEqual(completed.results, [null, { code: "lease_lost", message: "gone" }]);
   assert.throws(() => readCompleteResponse({ results: [{ ok: false }] }, false), /usable ok/);
+});
+
+test("NetPool closes idle sockets after idleMs", async () => {
+  let closed!: () => void;
+  const socketClosed = new Promise<void>((r) => { closed = r; });
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.on("data", () => {
+      sock.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+    });
+    sock.once("close", () => {
+      sockets.delete(sock);
+      closed();
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as net.AddressInfo;
+  const pool = new NetPool(net, "127.0.0.1", port, `127.0.0.1:${port}`, "", undefined, 40);
+  try {
+    const res = await pool.request("GET", "/v1/health", undefined, 2000);
+    assert.equal(res.status, 200);
+    const closedInTime = await Promise.race([
+      socketClosed.then(() => true),
+      new Promise<boolean>((r) => setTimeout(() => r(false), 500)),
+    ]);
+    assert.equal(closedInTime, true, "idle socket was not closed after idleMs");
+  } finally {
+    for (const s of sockets) s.destroy();
+    server.close();
+  }
 });

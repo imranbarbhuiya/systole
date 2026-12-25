@@ -27,9 +27,10 @@ const theme = `try{const t=localStorage.getItem("systole-theme");if(t)document.d
 const styles = await Bun.build({ entrypoints: [join(here, "src/style.css")], minify: true, external: ["/fonts/*", "/*.svg"] });
 if (!styles.success) throw new AggregateError(styles.logs, "The styles didn't build");
 let css = (await styles.outputs[0].text()).trim();
-// Older browsers don't know light-dark(). They get the day.
-const twofold = css.match(/[^{}]+\{[^{}]*light-dark\([^{}]*\}/g).map((r) => r.replace(/light-dark\(([^,()]+),[^()]+\)/g, "$1")).join("");
-css += `@supports not (color:light-dark(red,red)){${twofold}}`;
+// Older browsers don't know light-dark(). They get the day. Bun 1.4, which Cloudflare builds with, already
+// rewrites it for them; Bun 1.5 leaves it in.
+const twofold = (css.match(/[^{}]+\{[^{}]*light-dark\([^{}]*\}/g) ?? []).map((r) => r.replace(/light-dark\(([^,()]+),[^()]+\)/g, "$1")).join("");
+if (twofold) css += `@supports not (color:light-dark(red,red)){${twofold}}`;
 
 // Apps keep a link's picture for long, so a new one needs a new address.
 const card = createHash("sha256").update(readFileSync(join(here, "public/card.png"))).digest("hex").slice(0, 8);

@@ -886,7 +886,8 @@ test "random ops agree with the model" (seed: u64) {
             let states = m_states(m)
             let tx = sql.Db.begin(.Immediate)?
             let left: Vec<str> = []
-            let changes = provide { sql.InTx(tx) } {
+            let (changes, deadline) = provide { sql.InTx(tx) } {
+                let old = next_wake()?
                 let g = Group.new(now)
                 if roll(mut dice, 3) == 0 && !back {
                     assert !g.tick(.{}, mut Sweep {})?
@@ -905,14 +906,16 @@ test "random ops agree with the model" (seed: u64) {
                     assert same_reply(got, want)
                 }
                 check_work(states, g)
-                Group.finish(move g)?
+                let (events, earlier) = Group.finish_writes(move g)?
+                (move events, sooner(old, earlier))
             }
             sql.Db.commit(tx)?
             check_events(m, states, changes.jobs)
             for q in m.queues { assert oldest_ready(q.name)? == m_oldest(m, q.name) }
             check_all(m)?
-            // The server asks right after `finish`, so what is due may still be waiting for a tick.
+            // A stale timer can wake the writer early, never late.
             let wake = next_wake()?
+            assert sooner(deadline, wake) == deadline
             assert wake == m_next_wake(m, now) || (wake is .Some(at) && at <= now)
             for i in 0..names.len() {
                 let told = changes.ready.contains(names[i])

@@ -4,6 +4,29 @@ namespace systole.core
 
 const C: i64 = 50_000_000
 
+test "the writer hears about earlier leases, rate limits and scheduled jobs between ticks" {
+    provide { TestDb } {
+        migrate()?
+        let _ = add(C, 4)?
+        let group = Group.new(C)
+        for ms in [20_000i64, 10_000, 30_000] {
+            assert group.apply(.Claim { queues: ["q"], limit: 1, worker: "", lease_ms: ms })? is .Claimed(_)
+        }
+        let (_, lease) = Group.finish_writes(move group)?
+        assert lease == .Some(C + 10_000)
+        let _ = patch(C, "r", QueuePatch { rate: .Set { to: .Some(RateLimit { limit: 1, per_ms: 1_000 }) } })?
+        let limited = Group.new(C)
+        let _ = limited.apply(.Enqueue { jobs: [NewJob { queue: "r" }, NewJob { queue: "r" }] })?
+        let _ = limited.apply(.Claim { queues: ["r"], limit: 1, worker: "", lease_ms: 30_000 })?
+        let (_, rate) = Group.finish_writes(move limited)?
+        assert rate == .Some(C + 1_000)
+        let later = Group.new(C)
+        let _ = later.apply(.Enqueue { jobs: [NewJob { queue: "q", start: .After { delay_ms: 100 } }] })?
+        let (_, scheduled) = Group.finish_writes(move later)?
+        assert scheduled == .Some(C + 100)
+    }
+}
+
 test "a late answer counts until a tick takes the job back" {
     provide { TestDb } {
         migrate()?

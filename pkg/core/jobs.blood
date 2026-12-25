@@ -88,6 +88,9 @@ priv fn take_back(mut g: Group, mut h: Stored) needs { sql.Db } fails { sql.Erro
 }
 
 priv fn note(mut g: Group, id: i64, queue: str, state: State) {
+    // Includes a job put back when the clock went back. Claims create
+    // lease timers directly, but a scheduled time needs the index lookup.
+    if state is .Scheduled | .Waiting { g.scan_timers = true }
     g.changes.jobs.push(Event { id, queue: queue.clone(), state })
 }
 
@@ -315,6 +318,7 @@ priv fn claim(mut g: Group, queues: Vec<str>, limit: i64, worker: str, lease_ms:
         // has something to claim. Every such claim moved a job, so this ends.
         if full || early >= CHUNK || jobs.len().to_i64() == limit { g.lanes[lane].nudged = true }
     }
+    if !jobs.is_empty() { g.earlier = sooner(g.earlier, .Some(g.now_ms + lease_ms)) }
     jobs
 }
 

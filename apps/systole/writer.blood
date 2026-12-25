@@ -154,13 +154,9 @@ priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>,
             }
             if group.moved_jobs() { wrote = true }
             work = group.work()
-            // See the final queue counters in this snapshot. Running these
-            // queries after commit would open a new read transaction per query.
-            let behind = group.is_behind()
             if group.alerted() { rings = true }
-            let events = group.finish()?
+            let (events, next) = group.finish_writes()?
             if retoken { tokens = systole.core.list_tokens()? }
-            let next: Option<i64> = if behind { .Some(now) } else { systole.core.next_wake()? }
             applied = std.sys.Clock.now()
             (move events, next)
         }

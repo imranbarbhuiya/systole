@@ -2,7 +2,7 @@ name: Site
 on:
   push:
     branches: [main]
-    paths: &paths [site/**, docs/**, sdk/*/README.md, CHANGELOG.md, bench/results/**, .github/workflows/site.yml]
+    paths: &paths [site/**, apps/systole/web/**, docs/**, sdk/*/README.md, CHANGELOG.md, bench/results/**, .github/workflows/site.yml]
   pull_request:
     paths: *paths
 permissions:

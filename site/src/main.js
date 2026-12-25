@@ -227,6 +227,24 @@ for (const b of document.querySelectorAll(".copy")) {
   });
 }
 
+// ---- The dashboard: the picture gives way to the real one. A small screen follows the link to its own page.
+const demo = $("demo");
+if (demo) {
+  const open = demo.querySelector(".try"), [about, note] = demo.querySelectorAll("figcaption p"), [again, close] = note.querySelectorAll("button");
+  let frame = null;
+  open.addEventListener("click", (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || matchMedia("(max-width:900px)").matches) return;
+    e.preventDefault();
+    if (frame) return;
+    frame = Object.assign(document.createElement("iframe"), { src: "/demo", title: "Systole's dashboard, with made-up jobs" });
+    open.firstChild.textContent = "Starting";
+    frame.addEventListener("load", () => { demo.dataset.on = ""; about.hidden = true; note.hidden = false; frame.focus(); }, { once: true });
+    open.before(frame);
+  });
+  again.addEventListener("click", () => frame.contentWindow.location.replace("/demo"));
+  close.addEventListener("click", () => { frame.remove(); frame = null; delete demo.dataset.on; about.hidden = false; note.hidden = true; open.firstChild.textContent = "Try the dashboard"; open.focus({ preventScroll: true }); });
+}
+
 if (matchMedia("(min-width:1000px)").matches) for (const d of document.querySelectorAll("aside details")) d.open = true;
 
 // ---- The scrollbar

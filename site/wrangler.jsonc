@@ -1,0 +1,19 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "systole",
+	"main": "worker.js",
+	"compatibility_date": "2026-12-01",
+	// To move the site, change this and `url` in site.js.
+	"routes": [{ "pattern": "systole.parbez.me", "custom_domain": true }],
+	"workers_dev": false,
+	"preview_urls": false,
+	"assets": {
+		"directory": "./dist",
+		"binding": "ASSETS",
+		"html_handling": "drop-trailing-slash",
+		"not_found_handling": "404-page",
+		// Files are served without running the worker, except the home page, so curl gets text.
+		"run_worker_first": ["/"],
+	},
+	"observability": { "enabled": true },
+}

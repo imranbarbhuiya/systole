@@ -11,6 +11,7 @@ COPY --from=files /usr/share/zoneinfo /usr/share/zoneinfo
 COPY --from=files /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=files --chown=65532:65532 /data /data
 COPY --from=files /systole /systole
+COPY apps/systole/web/anton-OFL.txt /LICENSE-Anton.txt
 USER 65532:65532
 VOLUME /data
 EXPOSE 7717

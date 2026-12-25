@@ -513,7 +513,7 @@ function seedHostile() {
 
 function policy(html) {
   const hash = (tag) => `'sha256-${createHash('sha256').update(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(html)?.[1] ?? '').digest('base64')}'`;
-  return `default-src 'none'; script-src ${hash('script')}; style-src ${hash('style')}; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+  return `default-src 'none'; script-src ${hash('script')}; style-src ${hash('style')}; connect-src 'self'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
 }
 
 function body(req, limit) {
@@ -697,7 +697,7 @@ const server = http.createServer(async (req, res) => {
   try {
     if (url.pathname === '/healthz') return send(200, 'ok\n', 'text/plain');
     if (url.pathname === '/' && req.method === 'GET') {
-      const html = readFileSync(PAGE, 'utf8');
+      const html = readFileSync(PAGE, 'utf8').replace(/url\(([\w-]+\.woff2)\)/g, (_, f) => `url(data:font/woff2;base64,${readFileSync(new URL(f, PAGE), 'base64')})`);
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': policy(html),
         'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
       return res.end(html);

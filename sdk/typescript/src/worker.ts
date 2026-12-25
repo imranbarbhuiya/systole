@@ -160,10 +160,10 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     }
   }
 
-  /** When all slots finish together, ask for their replacements in the same commit.
-   * The claim loop has no free slots until this request returns. */
+  /** These completions still occupy their slots in #runs. The claim loop can
+   * use other free slots, even while the server is finding replacements. */
   #refill(count: number) {
-    if (count !== this.#concurrency || count > MAX_CLAIM || !this.#mayHaveWork || this.#stopping.signal.aborted) return;
+    if (this.#pending || count > MAX_CLAIM || !this.#mayHaveWork || this.#stopping.signal.aborted) return;
     this.#mayHaveWork = false;
     const askedAt = monotonic();
     this.#lastClaim = askedAt;
@@ -172,7 +172,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       worker: this.name,
       receive: (jobs: Claimed[] | undefined) => {
         if (!jobs || jobs.length === count) this.#mayHaveWork = true;
-        if (jobs?.length) this.#pending = { jobs, askedAt };
+        if (jobs?.length) this.#pending = { jobs: jobs.reverse(), askedAt };
       },
     };
   }
@@ -222,10 +222,13 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
         run.span?.end(run.outcome ?? (run.leaseSignal.reason instanceof JobCancelledError ? "cancelled" : "lease_lost"), run.failure);
         run.close();
         this.#runs.delete(run);
-        if (this.#pending && this.#runs.size === 0) {
+        // Transfer this slot before waking the ordinary claim loop. At most one
+        // replacement per completion, so the last completion drains the batch.
+        if (this.#pending) {
           const { jobs, askedAt } = this.#pending;
-          this.#pending = undefined;
-          for (const next of jobs) this.#begin(next, askedAt);
+          const next = jobs.pop()!;
+          if (!jobs.length) this.#pending = undefined;
+          this.#begin(next, askedAt);
         }
         this.#wake();
       });

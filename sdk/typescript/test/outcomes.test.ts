@@ -789,6 +789,39 @@ test("works with older servers", { skip: older.length === 0 ? "needs SYSTOLE_TES
   }
 });
 
+test("a partial completion refills only its own slot while the other handler is busy", real, async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const jobs = await client.enqueueMany(Array.from({ length: 6 }, (_, payload) => ({ queue, name: "run", payload })));
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const seen: unknown[] = [];
+  const { worker, errors } = work(t, client, {
+    queues: [queue],
+    concurrency: 2,
+    handlers: {
+      run: async (value) => {
+        seen.push(value);
+        if (value === 0) await gate;
+      },
+    },
+  });
+  try {
+    await inState(client, jobs[5]!.id, "completed");
+    assert.deepEqual(seen, [0, 1, 2, 3, 4, 5]);
+    assert.equal(network.count("/v1/claim"), 1);
+    for (const { body, path } of network.sent) {
+      if (path === "/v1/complete") assert.equal(JSON.parse(body).claim.limit, 1);
+    }
+  } finally {
+    release();
+    await worker.stop();
+  }
+  assert.deepEqual(errors, []);
+  assert.equal(worker.running, 0);
+});
+
 test("a full worker replaces its jobs without a separate claim and returns a late batch on stop", real, async (t) => {
   const network = new Network();
   const client = connect(network);

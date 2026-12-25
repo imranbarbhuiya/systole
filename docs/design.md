@@ -281,7 +281,7 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 
 **Completing and claiming together.** During shutdown a batch completion saves its results and leaves out the claim, so the answer has only `results`. Otherwise, with `claim` in a batch completion, the server checks the requested queues, worker, limit and lease before writing any results. If every completion succeeds it claims in the same transaction, after releasing slots and waking dependent jobs. The answer has both `results` and `jobs`, possibly empty. If a completion fails, the others still count and the answer has only `results`. Both parts wait for the same flush. After a lost answer, repeat only the completions. Any jobs in the lost claim keep their leases as usual.
 
-The TypeScript worker asks for replacements when all its slots finish together and there may be more work. It never delays a result to fill a batch. It counts leases from before the request and returns late claims on shutdown. A server that rejects the extra field gets separate requests from then on.
+When there may be more work, the TypeScript worker asks for up to one replacement per completion, even when other handlers are still busy. The jobs being completed keep their slots until the answer. Each slot passes directly to a replacement before the ordinary claim loop can use it. It never delays a result to fill a batch. It counts leases from before the request and returns late claims on shutdown. A server that rejects the extra field gets separate requests from then on.
 
 **Idle workers don't poll.** A worker opens one event stream and claims on `ready` or `refresh`, plus once every 15 s in case an event was lost. Cancellation hints trigger a lease check. The database is the truth.
 

@@ -42,6 +42,7 @@ For an enqueue, claim or completion of at most 1,024 body bytes, the reactor can
 | `sdk/typescript` | | Client, worker and Postgres outbox for Node, Bun and Deno |
 | `sdk/rust` | | Client and worker for Tokio |
 | `sdk/python` | `systole_client` | Client and worker for Python 3.11 and later, packaged as `systole-client` |
+| `sdk/blood` | `systole` | Client and worker for Blood |
 | `bench` | | Comparisons with other job systems |
 
 ## Job states
@@ -352,6 +353,19 @@ A woken handler starts again from the top and learns what happened from the clai
 
 A client that wakes early calls `wait` again for the time left. This needs three things from the server: `lease_until` in a claim is exactly the claim's time plus `lease_ms`, which tells the client the server's time. A `wait` for a signal that is already saved makes the job `ready` at once. A job whose `wait` ran out is never claimable before `timeout_ms` has passed.
 
+## Blood client
+
+`sdk/blood` is a package of its own, `systole`. It depends on Blood's `http` and on nothing of the server, because a user installs only that folder. The [HTTP API](#http-api) is all they share, so it also works with servers from 0.1 on.
+
+- **The network is a service**, `systole.Client`, with one layer over `http.Client`. Tests put a layer in between that loses requests, answers and time.
+- **Handlers are a service** of the user's, one function per job name. `@derive(systole.Jobs)` writes the dispatch and a typed constructor for each job, so the compiler checks names, payloads and results on both sides.
+- **The board** holds what the worker's threads share: jobs, leases, heartbeats and when to claim. It is plain data behind one mutex. Its functions take the time and send nothing, so tests decide the time. No request is made while the mutex is held.
+- **Threads.** One claims, one sends results, one is the timer, one follows the events, and up to 8 send heartbeats. A running handler has two: its own, and one that cancels its scope when the timer says so. The timer never waits for the server, so a handler hears that its lease ended on time, also while a heartbeat has no answer.
+- **Results** go out as they come. What finishes while a request is out goes with the next one. A batch that is refused as a whole is sent again job by job, so only the culprit fails. A job that can't be read is reported as failed, and the rest of its claim runs.
+- **Adding jobs** never merges calls of different callers. Use `enqueue_many` for that.
+- **Stopping**: the worker lets the open wait end, gives running handlers their time, then tells them to stop, and then cancels their scopes. It gives back what isn't done, and jobs that arrive late, with `wait` and a timeout of 1 ms, which doesn't use the attempt. It returns when it has no job left. Without a server it gives up after the grace, and the leases end by themselves.
+- **What Blood can't do**: stop a handler that never waits, or catch a trap in one. The first keeps its lease, since giving the job away would run it twice. The second ends the program, and the leases end by themselves.
+
 ## Schedules
 
 Five-field cron and the `@daily` style presets, through Blood's `schedule` and `time` packages, in any IANA time zone (default `UTC`). A local time that a clock change skips fires at the change. One that happens twice fires the first time only. `every_ms` is at least 1,000 and counts from the previous due time, so it doesn't drift. Saving a schedule again with the same timing keeps its next run. A schedule accepts every field of a job in its template except `after` and `traceparent`, and returns `group` when set. A scheduled job may have `delay_ms` but not `run_at`.
@@ -456,4 +470,6 @@ systole mcp | version
 - Two workers, one job: only one current lease.
 - `node apps/systole/tests/outcomes.mjs ./systole`: held jobs, unique keys, `after` and `then` over HTTP, webhooks that are out while the server stops, and `kill -9` between the transactions of a wake-up.
 - Run `node apps/systole/tests/upgrade.mjs ./systole /path/to/old/systole` with the released binaries of 0.1.0, 0.2.0 and 0.3.0. All seven original job states, a lease and a schedule must survive. The first two servers must refuse the upgraded file. Version 0.3.0 uses the same schema and must reopen it and see a newly saved result.
+- `blood test sdk/blood`: the Blood client against real servers, with a network that fails on demand: `kill -9` in each part of a workflow and between confirmed jobs, a stop in the middle of work (no job left active, none run twice), a lease that ends while heartbeats go unanswered, a cancel, a lost answer, a refused batch, and the released servers in `SYSTOLE_OLD_BINS`.
+- `bash sdk/blood/tests/install.sh ./systole`: installs that client from the last commit into a new project with the grants of its README, then builds and runs the README's program.
 - Run `node apps/systole/tests/groups-load.mjs ./systole 100000` to compare claims, completions, cap changes and group lookups with and without a full group's backlog, then with another 8,000 active groups each holding back a job.

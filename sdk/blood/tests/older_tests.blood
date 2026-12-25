@@ -15,11 +15,22 @@ fn works_with_an_older_server() needs { Parts } fails { Wrong } {
 
 fn older_results(ids: Vec<str>, unsure: str, order: str) needs { Parts } fails { Wrong } {
     for id in ids { completes_at_once(id)? }
-    let failed = reaches(unsure, .Failed)?
-    let why = failed.job.error ?? ""
-    check(why.starts_with("maybe paid") && why.contains("can't hold jobs"), "the job failed with $why")?
+    noted("report job $unsure", 1)?
+    let ended = held_or_failed(unsure)?
+    let why = ended.job.error ?? ""
+    check(why.starts_with("maybe paid"), "the job ended with $why")?
+    check(ended.job.state is .Held || why.contains("can't hold jobs"), "nobody can see why it failed: $why")?
     check(result_of(order)? == "\"timed out\"", "the wait went wrong")?
     picked_up_at_once("sent /v1/next")?
+}
+
+fn held_or_failed(id: str) -> systole.JobDetail needs { Parts } fails { Wrong } {
+    for _ in 0..1_000 {
+        let found = job_of(id)?
+        if found.job.state is .Held | .Failed { return found }
+        let _ = systole.Client.pause(20)
+    }
+    fail Wrong { what: "job $id is ${job_of(id)?.job.state.name()}" }
 }
 
 test "a worker works with older servers" {

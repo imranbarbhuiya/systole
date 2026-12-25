@@ -27,9 +27,8 @@ priv fn send_mail(to: str) -> str { "message-to-$to" }
 
 /// `mail add <address>` adds a job. `mail work` works until SIGINT or SIGTERM.
 fn main() needs { std.sys.Env } fails { systole.Error, std.sys.IoError } {
-    provide {
-        systole.Host, http.Client.Reactor(systole.http_config()), systole.Client.Live(systole.Config.from_env()), Mail.Live, Mail.Handlers,
-    } {
+    let config = systole.Config.from_vars { name => std.sys.Env.var(name) }
+    provide { systole.Host, http.Client.Reactor(systole.http_config()), systole.Client.Live(config), Mail.Live, Mail.Handlers } {
         match std.sys.Env.arg(0) ?? "" {
             "add" => {
                 let job = Mail.Job.welcome("mail", Welcome { to: std.sys.Env.arg(1) ?? "ada" })

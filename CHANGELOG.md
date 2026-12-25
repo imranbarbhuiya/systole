@@ -1,5 +1,9 @@
 # Changes
 
+## Unreleased: Blood client
+
+- **A client and worker for [Blood](sdk/blood/README.md)**, the language Systole is written in. It adds, reads and manages jobs, and runs them with typed handlers, steps, sleeps, signals and held jobs. It works with every server so far. Add it with `blood pkg add`: the README has the rights it needs.
+
 ## 0.4.0
 
 Faster, mostly for the TypeScript client. On one Linux machine, against 0.3.0: jobs are added 1.4 to 1.7 times as fast, completed 1.3 to 2.5 times as fast, and picked up in half the time. [Every number](bench/results/v0.4.0.md).

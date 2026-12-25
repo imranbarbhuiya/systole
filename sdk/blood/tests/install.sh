@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Installs the client like the README says, from the last commit, into a new project outside the
+# repository. Builds the program of the README there and runs it against a server.
+# Usage: bash sdk/blood/tests/install.sh ./systole
+set -euo pipefail
+systole=$(realpath "$1")
+repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+dir=$(mktemp -d)
+server= worker=
+trap 'kill $server $worker 2>/dev/null || true; rm -rf "$dir"' EXIT
+
+# The first two examples: the package file and the program.
+mkdir "$dir/mail" && cd "$dir/mail"
+awk '/^```blood$/ { n++; on = 1; next } /^```$/ { on = 0 } on { print > (n == 1 ? "package.blood" : n == 2 ? "main.blood" : "/dev/null") }' "$repo/sdk/blood/README.md"
+blood pkg add "file://$repo" --rev "$(git -C "$repo" rev-parse HEAD)" --name systole --path sdk/blood \
+  --caps Clock,Process,Random,Scheduler,Stdio
+cat package.blood
+blood build mail.main -o mail
+
+export SYSTOLE_TOKEN=test-token SYSTOLE_URL="http://127.0.0.1:${PORT:-27717}"
+"$systole" serve --addr "${SYSTOLE_URL#http://}" --data "$dir/systole.db" > "$dir/server.log" 2>&1 &
+server=$!
+api() { curl -fsS --retry 20 --retry-connrefused --retry-delay 1 -H "Authorization: Bearer $SYSTOLE_TOKEN" "$SYSTOLE_URL$1"; }
+api /v1/queues > /dev/null
+./mail work 2> "$dir/worker.log" &
+worker=$!
+id=$(./mail add ada@example.com)
+for _ in $(seq 100); do
+  job=$(api "/v1/jobs/$id")
+  [[ $job == *'"state":"completed"'* ]] && break
+  sleep 0.1
+done
+echo "$job"
+[[ $job == *'"result":{"message_id":"message-to-ada@example.com"}'* ]]
+kill -TERM $worker
+wait $worker
+worker=
+test ! -s "$dir/worker.log"
+echo "Installed, built, ran a job and stopped"

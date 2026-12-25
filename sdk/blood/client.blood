@@ -19,11 +19,12 @@ pub struct Config {
     pub allow_unaudited_tls: bool = false
 }
 
-/// `SYSTOLE_URL` and `SYSTOLE_TOKEN` where they are set, and the defaults for the rest.
-pub fn Config.from_env() -> Config needs { std.sys.Env } {
+/// `SYSTOLE_URL` and `SYSTOLE_TOKEN` where `read` finds them, and the defaults for the rest. Pass
+/// `{ name => std.sys.Env.var(name) }`, so that this package needs no right to read the environment.
+pub fn Config.from_vars(read: (str) -> Option<str>) -> Config {
     let config = Config {}
-    if std.sys.Env.var("SYSTOLE_URL") is .Some(url) && url != "" { config.url = url.clone() }
-    if std.sys.Env.var("SYSTOLE_TOKEN") is .Some(token) && token != "" { config.token = .Some(token.clone()) }
+    if read("SYSTOLE_URL") is .Some(url) && url != "" { config.url = url.clone() }
+    if read("SYSTOLE_TOKEN") is .Some(token) && token != "" { config.token = .Some(token.clone()) }
     config
 }
 

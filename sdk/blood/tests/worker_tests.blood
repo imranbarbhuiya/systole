@@ -116,12 +116,18 @@ fn repeats_a_result_after_a_lost_answer() needs { Parts } fails { Wrong } {
     // The lost answer brings the second one, which then waits for its lease to end.
     let ids = [add(Work.Job.echo("q", 1))?, add(Work.Job.echo("q", 2))?]
     World.add_fault(Fault { path: "/v1/complete", times: 1, kind: .Unanswered })
-    during(systole.Worker { queues: ["q"], concurrency: 1 }) { try completes_at_once(ids[0]) }?
+    during(systole.Worker { queues: ["q"], concurrency: 1 }) { try repeated(ids[0]) }?
     check(count_notes("start echo ${ids[0]}") == 1, "a job ran twice")?
     check(count_notes("report") == 0, "a lost answer that was made good is nothing to report: ${World.notes()}")?
     let sent: Vec<str> = []
     for note in World.notes() { if note.starts_with("sent /v1/complete") { sent.push(note.clone()) } }
     check(sent.len() >= 2 && sent[0].contains("\"claim\"") && !sent[1].contains("\"claim\""), "the repeat must not ask for more jobs: $sent")?
+}
+
+/// The job is complete before the worker knows it, and a worker that stops never asks for jobs.
+fn repeated(id: str) needs { Parts } fails { Wrong } {
+    noted("sent /v1/complete", 2)?
+    completes_at_once(id)?
 }
 
 fn a_result_that_is_refused_fails_for_good() needs { Parts } fails { Wrong } {

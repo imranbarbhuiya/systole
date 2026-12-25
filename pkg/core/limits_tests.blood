@@ -21,12 +21,17 @@ test "ready runs and exceptional jobs keep their ids, fields, events and counter
             if i == INSERT_ROWS { batch.push(NewJob { queue: "grouped", group: .Some("g") }) }
             batch.push(NewJob {
                 queue: if i % 2 == 0 { "a" } else { "b" }, name: "job-$i", payload: "$i",
-                priority: i.to_i64(), start: .At { unix_ms: L - i.to_i64() }, max_attempts: 7,
+                priority: 7, start: .At { unix_ms: L - i.to_i64() }, max_attempts: 7,
                 backoff: Backoff { kind: .Fixed, base_ms: 300, max_ms: 900 },
                 on_lost: .Hold, traceparent: .Some(TRACE),
             })
         }
-        let (reply, changes) = run_noting(L, .Enqueue { jobs: batch.clone() })?
+        let g = Group.new(L)
+        let reply = g.apply(.Enqueue { jobs: batch.clone() })?
+        let added = 0u64
+        for t in g.work() { added += t.work.added }
+        assert added == batch.len()
+        let changes = Group.finish(move g)?
         let .Enqueued { jobs } = reply else { fail sql.Error.Usage }
         assert jobs.len() == batch.len() && changes.jobs.len() == batch.len()
         for i in 0..batch.len() {
@@ -43,8 +48,35 @@ test "ready runs and exceptional jobs keep their ids, fields, events and counter
         assert find_queue("a")? is .Some(q) && q.counts.ready == INSERT_ROWS.to_i64() + 1
         assert find_queue("b")? is .Some(q) && q.counts.ready == INSERT_ROWS.to_i64()
         assert next_wake()? == .Some(L + 1)
-        let highest = INSERT_ROWS * 2
-        assert take(L, "a")?.payload == "$highest"
+        // Equal priorities, with the earliest run_at last in the input.
+        let claimed = take_all(L, "a", 100)?
+        assert claimed.len() == INSERT_ROWS + 1
+        for i in 0..claimed.len() {
+            let expected = (INSERT_ROWS - i) * 2
+            assert claimed[i].payload == "$expected"
+        }
+    }
+}
+
+test "a key, a dependency or a delay in the middle of a ready run keeps its effect" {
+    provide { TestDb } {
+        migrate()?
+        let first = put(L, NewJob { queue: "first" })?
+        let key = NewJob { queue: "q", unique: .Some(Unique { key: "one" }) }
+        let linked = NewJob { queue: "q", after: .Some(After { jobs: [first], when: .Completed }) }
+        let later = NewJob { queue: "q", start: .After { delay_ms: 10 } }
+        for special in [key.clone(), linked, later] {
+            let jobs = [NewJob { queue: "q" } for _i in 0..INSERT_ROWS]
+            jobs[INSERT_ROWS / 2] = special.clone()
+            let .Enqueued(made) = run(L, .Enqueue(move jobs))? else { fail sql.Error.Usage }
+            let id = made[INSERT_ROWS / 2].id
+            if special.unique.is_some() { assert put(L, key)? == id }
+            if special.after.is_some() {
+                assert job(id)?.state is .Blocked
+                assert detail(id)?.after == .Some([Awaited { id: first, state: .Some(.Ready), waiting: true }])
+            }
+            if special.start is .After { assert job(id)?.state is .Scheduled && job(id)?.run_at == L + 10 }
+        }
     }
 }
 

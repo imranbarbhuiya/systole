@@ -148,6 +148,8 @@ priv fn commit_group(stats: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>,
                 if op is .PatchQueue { changed = true }
                 if op is .PutToken | .DeleteToken { retoken = true }
                 if op is .PutAlert { rings = true }
+                // During shutdown save the results without giving out new leases.
+                if op is .Refill { items, .. } && Hints.draining() { op = .Complete(items.clone()) }
                 let reply = group.apply_for(by,move op)?
                 if reply is .Moved | .Extended | .Step | .Token | .Alert(.Some(_)) | .Done { wrote = true }
                 replies.push(move reply)

@@ -72,7 +72,8 @@ jobs:
             name=$(basename "$dir")
             chmod 755 "$dir/systole"
             cp LICENSE "$dir"
-            tar -C "$dir" -czf "out/systole-$name.tar.gz" systole LICENSE
+            cp apps/systole/web/anton-OFL.txt "$dir/LICENSE-Anton.txt" # The dashboard has this font in it.
+            tar -C "$dir" -czf "out/systole-$name.tar.gz" systole LICENSE LICENSE-Anton.txt
           done
           (cd sdk/typescript && npm ci --ignore-scripts && npm pack --pack-destination ../../out)
           mv out/systole-[0-9]*.tgz out/systole-typescript.tgz

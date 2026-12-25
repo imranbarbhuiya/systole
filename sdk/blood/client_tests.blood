@@ -138,6 +138,21 @@ test "names are encoded for a URL" {
     assert (try check_key("step key", "$$x")).is_err() && (try check_key("step key", "x$$")).is_ok()
 }
 
+priv fn ask_nowhere() -> Result<Option<JobRecord>, Error> {
+    provide { Client.Nowhere } { try Client.job_by_key("secret-queue", "secret-key") }
+}
+
+test "an error names the call without the query, which can hold private names" {
+    assert ask_nowhere() is .Err(e) && e.text().contains("GET /v1/jobs") && !e.text().contains("secret")
+}
+
+test "a log line without a target is only the message" {
+    provide { std.sys.Stdio.Capture } {
+        provide { Stderr } { std.Log.error("job 7: no") }
+        assert std.sys.Stdio.Capture.stderr_text()? == "job 7: no\n"
+    }
+}
+
 test "a server address is checked before use" {
     for url in ["", "jobs.example.com", "ftp://a", "http://", "http://a?b", "http://a#b", "http://u:p@a", "http://a b", "https://a"] {
         assert (try base_url(Config { url: url.clone() })).is_err()

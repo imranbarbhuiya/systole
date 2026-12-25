@@ -76,6 +76,20 @@ fn main() needs { std.sys.Env } fails { systole.Error, std.sys.IoError } {
 
 The address comes from `SYSTOLE_URL` and `SYSTOLE_TOKEN`, or set the fields of `systole.Config` yourself. `https` is refused unless you set `allow_unaudited_tls`, because nobody has audited Blood's TLS yet. Use `http` on one machine or a private network, or through a local proxy.
 
+`systole.http_config()` lets the program's `http.Client` speak plain `http` and reach private addresses. Handlers that use `http.Client` get the same rights, which is too much if they fetch addresses that come from outside. Give them one of their own:
+
+```blood
+fn main() needs { std.sys.Env } fails { systole.Error, std.sys.IoError } {
+    let config = systole.Config.from_vars { name => std.sys.Env.var(name) }
+    provide { systole.Host, http.Client.Reactor(systole.http_config()), systole.Client.Live(config) } {
+        // What the handlers get: `https` only, and no private addresses.
+        provide { http.Client.Reactor(http.ClientReactorConfig {}), Mail.Live, Mail.Handlers } {
+            systole.Worker { queues: ["mail"] }.run()?
+        }
+    }
+}
+```
+
 ## Client
 
 Every call needs `systole.Client` and fails with `systole.Error`.
@@ -141,12 +155,12 @@ For a worker that dies in the middle, add the job with `on_lost: .Some(.Hold)`. 
 
 **When a job has to stop**, because somebody cancelled it, its lease ended or a shutdown ran out of time, `job.stop_reason()` says why. Ask between two parts of a long work. After `stop_grace_ms` (default 3 s) the waits and requests of the handler are cancelled too.
 
-**Shutdown.** `run()` works until SIGINT or SIGTERM. `run_until(stop)` works until another task calls `stop.notify_all()` on a `std.sync.WaitFlag`. Running jobs may then finish for `shutdown_timeout_ms` (default 25 s). Those that don't are stopped as above and go back to the server without using an attempt. A job with `.Hold` was cut off in the middle then, so it is held instead: give `shutdown_timeout_ms` enough time for such jobs. An idle worker can take up to 3 seconds to stop, because it lets its open request end.
+**Shutdown.** `run()` works until SIGINT or SIGTERM. A second signal ends the program at once, and its jobs run again when their leases end. `run_until(stop)` works until another task calls `stop.notify_all()` on a `std.sync.WaitFlag`. Running jobs may then finish for `shutdown_timeout_ms` (default 25 s). Those that don't are stopped as above and go back to the server without using an attempt. A job with `.Hold` was cut off in the middle then, so it is held instead: give `shutdown_timeout_ms` enough time for such jobs. An idle worker can take up to 3 seconds to stop, because it lets its open request end.
 
 Know this about threads:
 
-- Every running handler takes two, and a few more serve the worker. `run()` refuses a `concurrency` that the program has no threads for.
-- A handler that never returns can't be stopped. It keeps its job, its lease and the worker, which reports it once. Put a timeout on everything it waits for.
+- Every job takes three: the handler, one that can cut it off and one for heartbeats. Blood 0.0.20 gives a program about 250, so `run()` refuses a `concurrency` over about 79.
+- A handler that never returns can't be stopped. It keeps its job, its lease and the worker, which reports it once. Only a second signal ends the program then. Put a timeout on everything it waits for.
 - A trap, such as `v[i]` out of range, ends the whole program. Its jobs run again when their leases end.
 
 The worker reports failed attempts and lost connections through `std.Log`. `systole.Host` writes them to standard error. To send them elsewhere, provide what is in that bundle yourself, with your own `std.Log`.

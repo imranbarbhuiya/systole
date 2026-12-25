@@ -1,0 +1,11 @@
+namespace apart
+
+fn main() needs { std.sys.Env } fails { systole.Error, std.sys.IoError } {
+    let config = systole.Config.from_vars { name => std.sys.Env.var(name) }
+    provide { systole.Host, http.Client.Reactor(systole.http_config()), systole.Client.Live(config) } {
+        // What the handlers get: `https` only, and no private addresses.
+        provide { http.Client.Reactor(http.ClientReactorConfig {}), mail.Mail.Live, mail.Mail.Handlers } {
+            systole.Worker { queues: ["mail"] }.run()?
+        }
+    }
+}

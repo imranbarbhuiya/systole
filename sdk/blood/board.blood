@@ -24,6 +24,7 @@ priv struct Entry {
     /// that has ended.
     lease_ends: u64
     next_beat: u64
+    /// A heartbeat is out, or about to be sent.
     beating: bool = false
     /// No more heartbeats.
     quiet: bool = false
@@ -66,7 +67,8 @@ priv struct Cut { lane: u64, serial: u64 }
 
 /// What is due now.
 priv struct Due {
-    beats: Vec<Beat>
+    /// The serials of jobs that need a heartbeat.
+    beats: Vec<u64>
     /// Handlers whose scope is to be cancelled.
     cuts: Vec<Cut>
     /// The ids of handlers that go on although they were told to stop.
@@ -137,7 +139,7 @@ priv fn tick(mut b: Board, now: u64) -> Due {
         check_lease(mut e, now, grace)
         if beats_at(e) is .Some(at) && now >= at {
             e.beating = true
-            due.beats.push(beat_of(e, now))
+            due.beats.push(e.serial)
         }
         if e.cut_at is .Some(at) && now >= at && e.lane is .Some(lane) && !e.cut {
             due.cuts.push(Cut { lane, serial: e.serial })
@@ -181,6 +183,16 @@ priv fn beat_of(e: Entry, now: u64) -> Beat {
     Beat { serial: e.serial, id: e.id.clone(), lease: e.lease.clone(), lease_ns: e.lease_ns, timeout_ms: if ms == 0 { 1 } else if ms > 10_000 { 10_000 } else { ms } }
 }
 
+/// What to send for a heartbeat that was due, by what holds now.
+priv fn begin_beat(mut b: Board, serial: u64, now: u64) -> Option<Beat> {
+    let .Some(i) = find_job(b, serial) else { return .None }
+    if b.entries[i].gone.is_some() || b.entries[i].quiet {
+        b.entries[i].beating = false
+        return .None
+    }
+    .Some(beat_of(b.entries[i], now))
+}
+
 /// The server answered a heartbeat that was sent at `asked_at`.
 priv fn beat_confirmed(mut b: Board, serial: u64, asked_at: u64, now: u64, cancelled: bool) {
     let .Some(i) = find_job(b, serial) else { return }
@@ -196,11 +208,13 @@ priv fn beat_refused(mut b: Board, serial: u64, reason: StopReason, now: u64) {
     if !b.entries[i].last_request { end_job(mut b.entries[i], reason, now, b.grace) }
 }
 
-/// A heartbeat of the timer is over. After a failed one the next is sooner.
-priv fn beat_over(mut b: Board, serial: u64, now: u64, answered: bool) {
+/// A heartbeat that the timer asked for is over. The next is due a third of the lease after this one
+/// was sent, so that a slow answer doesn't move it closer to the end. After a failed one it is sooner.
+priv fn beat_over(mut b: Board, serial: u64, asked_at: u64, now: u64, answered: bool) {
     let .Some(i) = find_job(b, serial) else { return }
+    let lease = b.entries[i].lease_ns
     b.entries[i].beating = false
-    b.entries[i].next_beat = now.saturating_add(b.entries[i].lease_ns / if answered { 3 } else { 10 })
+    b.entries[i].next_beat = if answered { asked_at.saturating_add(lease / 3) } else { now.saturating_add(lease / 10) }
 }
 
 /// Sends the next heartbeat of this job at once, to hear whether it was cancelled.

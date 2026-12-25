@@ -44,7 +44,7 @@ pub bundle Host = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, Stderr }
 pub layer Stderr: std.Log needs { std.sys.Stdio } {
     fn enabled(level: std.log.Level, _target: str) -> bool { level is .Warn | .Error }
     fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
-        if level is .Warn | .Error { std.sys.Stdio.eprintln("$target: $msg") }
+        if level is .Warn | .Error { std.sys.Stdio.eprintln(if target == "" { msg } else { "$target: $msg" }) }
     }
     fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
     fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = open.into_parts() }

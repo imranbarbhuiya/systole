@@ -2,18 +2,21 @@
 namespace systole
 
 const MAX_QUEUES: u64 = 100
-const MAX_BEATERS: u64 = 8
+/// The threads of a worker besides those of its jobs, with some to spare.
+const OTHER_THREADS: u64 = 16
 const MAX_BATCH_BYTES: u64 = 8_388_608 // Half of what the server takes.
 /// The timer looks at least this often while there are jobs.
 const TICK: u64 = 250_000_000
+/// How often `run` looks for a signal.
+const SIGNAL_TICK: u64 = 100_000_000
 
 /// Claims jobs and runs their handlers.
 ///
 /// It never claims more jobs than it has free places. Delivery is at least once: a worker that dies or
 /// loses its network makes its job run again, so use `job.info.id` to make a repeat harmless.
 ///
-/// Every handler runs on a thread of its own, next to one that can cut it off. A handler that never
-/// returns keeps its job and the worker. A trap in a handler ends the whole program, and its jobs run
+/// Every job has three threads: one for the handler, one that can cut it off and one for heartbeats. A
+/// handler that never returns keeps its job and the worker. A trap in a handler ends the whole program, and its jobs run
 /// again once their leases end.
 pub struct Worker {
     pub queues: Vec<str>
@@ -31,26 +34,43 @@ pub struct Worker {
     pub stop_grace_ms: u64 = 3_000
 }
 
-/// Works until the program gets SIGINT or SIGTERM, then stops cleanly. See [[Worker.run_until]].
+/// Works until the program gets SIGINT or SIGTERM, then stops cleanly. See [[Worker.run_until]]. A
+/// second signal ends the program at once, and its jobs run again when their leases end.
 ///
 /// Call it before the program starts threads of its own, because they could take the signal.
 pub fn Worker.run(worker: Worker) needs { Client, Handlers, std.Log, std.tasks.Tasks, std.sys.Signals } fails { Error, std.sys.IoError } {
+    check_worker(worker, Handlers.names())?
     let signals = std.sys.Signals.open([.Int, .Term])?
-    defer std.sys.SignalWatcher.close(move signals)?
     let stop = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move stop)
-    let outcome = scope {
-        let working = fork { try worker.run_until(stop) }
-        wait_for_signal(signals)
+    let over = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move over)
+    let (outcome, closed) = scope {
+        let working = fork { work_until(worker, stop, over) }
+        wait_for_signal(signals, over)
+        // Nobody watches for signals from here on, so the next one does what it does to any program.
+        let closed = try std.sys.SignalWatcher.close(move signals)
         stop.notify_all()
-        std.tasks.Task.join_ok(move working)
+        (std.tasks.Task.join_ok(move working), closed)
     }
     if outcome is .Err(error) { fail error.clone() }
+    if closed is .Err(error) { fail error.clone() }
 }
 
-priv fn wait_for_signal(signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.Log } {
-    let got = try std.sys.Signals.wait(signals, .None)
-    if got is .Err(_) { std.Log.error("can't wait for signals, so the worker stops") }
+/// Sets `over` when the worker has ended, whatever the reason.
+priv fn work_until(worker: Worker, stop: std.sync.WaitFlag, over: std.sync.WaitFlag) -> Result<(), Error> needs { Client, Handlers, std.Log, std.tasks.Tasks } {
+    let outcome = try worker.run_until(stop)
+    over.notify_all()
+    outcome
+}
+
+/// Returns on a signal, and when the worker ends without one.
+priv fn wait_for_signal(signals: std.sys.SignalWatcher, over: std.sync.WaitFlag) needs { std.sys.Signals, std.Log } {
+    while !over.wait_timeout(SIGNAL_TICK) {
+        let got = try std.sys.Signals.try_recv(signals)
+        if got is .Err(_) { std.Log.error("can't wait for signals, so the worker stops") }
+        if !(got is .Ok(.None)) { return }
+    }
 }
 
 /// Works until `stop` is set, then stops cleanly: it claims nothing more, gives running handlers
@@ -66,7 +86,7 @@ pub fn Worker.run_until(worker: Worker, stop: std.sync.WaitFlag) needs { Client,
     defer std.sync.Shared.release_mutex(move board)
     let todo = std.sync.Channel.unbounded<Delivery>()
     defer std.sync.Channel.release(move todo)
-    let beats = std.sync.Channel.unbounded<Beat>()
+    let beats = std.sync.Channel.unbounded<u64>()
     defer std.sync.Channel.release(move beats)
     let results = std.sync.Channel.unbounded<Item>()
     defer std.sync.Channel.release(move results)
@@ -95,7 +115,7 @@ pub fn Worker.run_until(worker: Worker, stop: std.sync.WaitFlag) needs { Client,
 priv fn run_threads(worker: Worker, desk: Desk, stop: std.sync.WaitFlag) needs { Client, Handlers, std.Log, std.tasks.Tasks } {
     scope {
         let lanes = fork { run_lanes(desk, worker.concurrency) }
-        let beating = fork { run_beaters(desk, at_most(worker.concurrency, MAX_BEATERS)) }
+        let beating = fork { run_beaters(desk, worker.concurrency) }
         let timing = fork { run_timer(desk) }
         let sending = fork { send_results(desk) }
         let claiming = fork { claim_jobs(desk) }
@@ -145,7 +165,7 @@ priv fn check_worker(worker: Worker, handlers: Vec<str>) needs { std.tasks.Tasks
     if bad is .Some(reason) { fail Error.Invalid { reason: reason.clone() } }
     for queue in worker.queues { check_name("queue", queue, MAX_NAME)? }
     if worker.name != "" { check_name("worker name", worker.name, MAX_NAME)? }
-    let threads = worker.concurrency.saturating_mul(2).saturating_add(MAX_BEATERS + 8)
+    let threads = worker.concurrency.saturating_mul(3).saturating_add(OTHER_THREADS)
     if threads > std.tasks.Tasks.carrier_limit() {
         fail Error.Invalid { reason: "a concurrency of ${worker.concurrency} needs $threads threads, and this program can have ${std.tasks.Tasks.carrier_limit()}" }
     }
@@ -162,7 +182,8 @@ priv struct Desk {
     board: view std.sync.Shared<std.sync.Mutex<Board>>
     /// Jobs for the lanes.
     todo: view std.sync.Channel<Delivery>
-    beats: view std.sync.Channel<Beat>
+    /// The serials of jobs whose heartbeat is due.
+    beats: view std.sync.Channel<u64>
     /// Results for the server.
     results: view std.sync.Channel<Item>
     // A bell has room for one ring, because a second one would say nothing new.
@@ -252,7 +273,7 @@ priv fn run_timer(desk: Desk) needs { Client, std.Log } {
     loop {
         let now = Client.now()
         let due = desk.board.with_mutex { mut b => tick(mut b, now) }
-        for beat in due.beats { let _ = desk.beats.send(beat.clone()) }
+        for serial in due.beats { let _ = desk.beats.send(serial) }
         for cut in due.cuts { let _ = desk.cuts[cut.lane].send(Watch { serial: cut.serial, cut: true }) }
         for id in due.stuck { std.Log.error("job $id: the handler did not stop in time. The worker waits for it") }
         let rest = match due.at {
@@ -263,12 +284,18 @@ priv fn run_timer(desk: Desk) needs { Client, std.Log } {
     }
 }
 
+/// Sends one heartbeat at a time. There is a thread like this for every place of the worker, so a
+/// heartbeat never waits for the answer to another job's.
 priv fn send_beats(desk: Desk) needs { Client } {
     loop {
-        let beat = desk.beats.recv() catch { std.sync.ChannelClosed {} => return }
-        let sent = try heartbeat(desk.board, beat, .None)
-        let now = Client.now()
-        desk.board.with_mutex { mut b => beat_over(mut b, beat.serial, now, sent.is_ok()) }
+        let serial = desk.beats.recv() catch { std.sync.ChannelClosed {} => return }
+        let asked_at = Client.now()
+        let due = desk.board.with_mutex { mut b => begin_beat(mut b, serial, asked_at) }
+        if due is .Some(beat) {
+            let sent = try heartbeat(desk.board, beat, .None)
+            let now = Client.now()
+            desk.board.with_mutex { mut b => beat_over(mut b, serial, asked_at, now, sent.is_ok()) }
+        }
         ring(desk.timer_bell)
     }
 }
@@ -447,7 +474,11 @@ priv fn send_results(desk: Desk) needs { Client, std.Log } {
                 for item in waiting { back.push(item.clone()) }
                 waiting = back
                 if !worth_repeating(error, true) { continue }
-                let _ = Client.pause(backoff(failures, 100, 2_000, Client.random()))
+                if was_cut(error) || !Client.pause(backoff(failures, 100, 2_000, Client.random())) {
+                    // The scope was cancelled, so nothing gets through any more. The leases end by themselves.
+                    for item in waiting { reply(desk, item, .Err(Error.NoAnswer { sent: item.unsure, reason: CANCELLED, call: "POST /v1/complete" })) }
+                    waiting = []
+                }
                 failures += 1
             },
         }
@@ -562,7 +593,7 @@ priv fn listen(desk: Desk) needs { Client, std.Log, std.tasks.Tasks } {
 }
 
 priv fn cancel_after(bell: std.sync.Channel<bool>, token: std.tasks.CancelToken) needs { std.tasks.Tasks } {
-    let _ = try bell.recv()
+    let _ = bell.recv() catch { std.sync.ChannelClosed {} => true }
     token.cancel()
 }
 

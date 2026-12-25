@@ -305,10 +305,10 @@ priv fn Job.next_beat(job: Job) -> Beat needs { Client } {
 /// The server no longer knows the lease. A job that was cancelled says so to one more heartbeat.
 priv fn Job.lost(job: Job) -> Error needs { Client } {
     if job.gone().is_none() {
-        let _ = try heartbeat(job.board, job.next_beat(), .None)
+        let heard = try heartbeat(job.board, job.next_beat(), .None)
         let serial = job.serial
         let refused: Option<StopReason> = job.board.with_mutex { mut b => if find_job(b, serial) is .Some(i) { b.entries[i].refused } else { Option<StopReason>.None } }
-        job.end(refused ?? .LeaseLost)
+        job.end(if heard is .Ok(.Some(reason)) { reason } else { refused ?? .LeaseLost })
     }
     Error.Stopped(job.gone() ?? .LeaseLost)
 }
@@ -415,15 +415,18 @@ priv fn Job.be_quiet(job: Job) needs { Client } {
     }
 }
 
-/// Sends one heartbeat, and tells the board what the server said.
-priv fn heartbeat(board: std.sync.Shared<std.sync.Mutex<Board>>, beat: Beat, progress: Option<u8>) needs { Client } fails { Error } {
+/// Sends one heartbeat, and tells the board what the server said. Returns why the job has to stop.
+priv fn heartbeat(board: std.sync.Shared<std.sync.Mutex<Board>>, beat: Beat, progress: Option<u8>) -> Option<StopReason> needs { Client } fails { Error } {
     let asked_at = Client.now()
     let body = std.json.encode(HeartbeatBody { lease: beat.lease.clone(), lease_ms: beat.lease_ns / MS, progress })
     let req = Request { method: .Post, path: "/v1/jobs/${segment("job id", beat.id)?}/heartbeat", body: .Some(body), timeout_ms: beat.timeout_ms }
     let outcome = try hear(req)
     let (serial, now) = (beat.serial, Client.now())
     match move outcome {
-        .Ok(cancelled) => board.with_mutex { mut b => beat_confirmed(mut b, serial, asked_at, now, cancelled) },
+        .Ok(cancelled) => {
+            board.with_mutex { mut b => beat_confirmed(mut b, serial, asked_at, now, cancelled) }
+            if cancelled { .Some(.Cancelled) } else { .None }
+        },
         .Err(error) => {
             if lease_gone(error) { board.with_mutex { mut b => beat_refused(mut b, serial, .LeaseLost, now) } }
             fail error
@@ -470,8 +473,8 @@ priv fn look_after(desk: Desk, lane: u64, move delivery: Delivery) needs { Clien
 
 priv fn run_attempt(desk: Desk, lane: u64, mut job: Job, problem: str) needs { Client, Handlers, std.Log, std.tasks.Tasks } fails { Error } {
     // The answer to the claim may have taken longer than the lease.
-    let _ = try job.confirm_lease()
-    if !enter(desk, job.serial, lane) {
+    let ours = (try job.confirm_lease()).is_ok()
+    if !ours || !enter(desk, job.serial, lane) {
         leave(desk, job.serial)
         // The first reason to stop decides. After a shutdown the job is still ours.
         job.go_on()?

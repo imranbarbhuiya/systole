@@ -1,5 +1,5 @@
 Workspace {
-    members: ["pkg/*", "apps/*", "sdk/blood", "sdk/blood/example", "sdk/blood/tests", "bench/blood"]
+    members: ["pkg/*", "apps/*", "sdk/blood", "sdk/blood/example", "sdk/blood/example/apart", "sdk/blood/tests", "bench/blood"]
     toolchain: "0.0.20"
     grants: [
         Grant { via: ["http", "tls"], caps: [.Fs] }

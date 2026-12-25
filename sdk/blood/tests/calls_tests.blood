@@ -132,13 +132,63 @@ test "a wrong token is refused and reported" {
     }
 }
 
+/// Fetches the address it is given, like a handler that calls a webhook.
+@derive(systole.Jobs)
+shareable service Fetch {
+    fn fetch(mut job: systole.Job, url: str) -> u16 fails { systole.JobError }
+}
+
+layer Fetch.Live: Fetch needs { http.Client } {
+    fn fetch(mut _job: systole.Job, url: str) -> u16 fails { systole.JobError } {
+        let got = http.Client.get(url) catch { error => fail systole.JobError.fatal("$error") }
+        got.status
+    }
+}
+
+/// Lets a worker fetch a page of the Systole server, which is `http` on a private address.
+fn fetches(server: Server) -> systole.JobDetail needs { Parts } fails { Wrong } {
+    let id = add(Fetch.Job.fetch("q", "http://127.0.0.1:${server.port}/"))?
+    during(systole.Worker { queues: ["q"] }) { try is_over(id) }?
+    job_of(id)?
+}
+
+fn is_over(id: str) needs { Parts } fails { Wrong } {
+    for _ in 0..1_000 {
+        if job_of(id)?.job.state.is_finished() { return }
+        let _ = systole.Client.pause(20)
+    }
+    fail Wrong { what: "job $id is not over" }
+}
+
+fn is_refused(outcome: Result<systole.JobDetail, Wrong>) fails { Wrong } {
+    match outcome {
+        .Ok(done) => check(done.job.state is .Failed && (done.job.error ?? "").contains("http"), "the handler reached a private address: ${done.result} ${done.job.error ?? ""}")?,
+        .Err(error) => fail error.clone(),
+    }
+}
+
+test "handlers can have an http client of their own, with fewer rights" {
+    provide { std.sys.Host } {
+        let server = start(server_program())?
+        defer stop_server(move server)
+        provide { std.tasks.PoolTasks, http.DnsLookup, World.Live, Reports, http.Client.Reactor(systole.http_config()), systole.Client.Live(config_of(server)) } {
+            provide { http.Client.Reactor(http.ClientReactorConfig {}), Fetch.Live, Fetch.Handlers } { explained(try is_refused(try fetches(server)))? }
+            provide { Fetch.Live, Fetch.Handlers } {
+                let reached = fetches(server)?
+                assert reached.job.state is .Completed && reached.result == "200"
+            }
+        }
+    }
+}
+
 /// A server that is gone is no reason to hang, or to say that all went well.
 fn stops_without_a_server(pid: u32) needs { Parts, std.sys.Process } fails { Wrong } {
     let _ = add(Work.Job.busy("q", 300))?
-    let worker = systole.Worker { queues: ["q"], shutdown_timeout_ms: 1_000, stop_grace_ms: 300 }
+    let worker = systole.Worker { queues: ["q"], lease_ms: 600_000, shutdown_timeout_ms: 1_000, stop_grace_ms: 300 }
     let begun = systole.Client.now()
     during(worker) { try work_then_kill(pid) }?
-    check(systole.Client.now() - begun < 15_000_000_000, "stopping took too long")?
+    // Without waiting for the lease.
+    check(systole.Client.now() - begun < 60_000_000_000, "stopping took too long")?
     check(count_notes("end busy") == 1 && count_notes("report") >= 1, "a result was lost and nobody was told")?
 }
 

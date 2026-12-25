@@ -197,9 +197,15 @@ shareable service Work {
     fn nap(mut job: systole.Job, ms: u64) -> u64 fails { std.tasks.Cancelled }
     /// Asks for a reason to stop every few milliseconds, up to 20 s.
     fn listen(mut job: systole.Job) fails { systole.Error }
+    /// Works this long, and notes if it is told to stop.
+    fn heed(mut job: systole.Job, ms: u64) fails { systole.Error }
     fn unsure(mut job: systole.Job) fails { systole.JobError }
     fn order(mut job: systole.Job, order: str) -> Vec<str> fails { systole.Error, std.tasks.Cancelled }
     fn awaits(mut job: systole.Job, ms: u64) -> str fails { systole.Error }
+    /// Goes on without the signal, sleeps, and starts again.
+    fn too_late(mut job: systole.Job) -> str fails { systole.Error }
+    /// Is done once a result is on its way.
+    fn follow(mut job: systole.Job)
 }
 
 priv fn enter(job: systole.Job) needs { World } { World.note("start ${job.info.name} ${job.info.id}") }
@@ -230,6 +236,17 @@ layer Work.Live: Work needs { World, systole.Client, std.tasks.Tasks } {
             let _ = systole.Client.pause(10)
         }
     }
+    fn heed(mut job: systole.Job, ms: u64) fails { systole.Error } {
+        enter(job)
+        let until = systole.Client.now() + ms * 1_000_000
+        while systole.Client.now() < until {
+            if job.stop_reason() is .Some(reason) {
+                World.note("told ${job.info.id} $reason")
+                fail systole.Error.Stopped(reason)
+            }
+            let _ = systole.Client.pause(10)
+        }
+    }
     fn unsure(mut job: systole.Job) fails { systole.JobError } { enter(job); fail systole.JobError.outcome_unknown("maybe paid") }
     fn order(mut job: systole.Job, order: str) -> Vec<str> fails { systole.Error, std.tasks.Cancelled } {
         enter(job)
@@ -247,6 +264,20 @@ layer Work.Live: Work needs { World, systole.Client, std.tasks.Tasks } {
     fn awaits(mut job: systole.Job, ms: u64) -> str fails { systole.Error } {
         enter(job)
         job.wait_for_signal<str>("never", std.time.nanos(ms * 1_000_000))? ?? "timed out"
+    }
+    fn too_late(mut job: systole.Job) -> str fails { systole.Error } {
+        enter(job)
+        let got: Option<str> = job.wait_for_signal<str>("late", std.time.millis(100))?
+        World.note("went on with ${got ?? "nothing"}")
+        job.sleep("nap", std.time.seconds(2))?
+        got ?? "nothing"
+    }
+    fn follow(mut job: systole.Job) {
+        enter(job)
+        for _ in 0..1_000 {
+            if count_notes("sent /v1/complete") > 0 { return }
+            let _ = systole.Client.pause(10)
+        }
     }
 }
 
@@ -298,6 +329,28 @@ fn during(worker: systole.Worker, body: () -> Result<(), Wrong>) needs { Parts }
         outcome
     }
     if outcome is .Err(error) { fail error.clone() }
+}
+
+/// Runs `work` in a scope, and cancels that once `what` is noted `times` times. Returns how often it was
+/// noted by then.
+fn cancelled_after(what: str, times: u64, work: () -> ()) -> u64 needs { Parts } fails { Wrong } {
+    let outcome = scope {
+        let token = std.tasks.scope_token()
+        let watching = fork { cancel_when_noted(what, times, token) }
+        work()
+        std.tasks.Task.join_ok(move watching)
+    }
+    match move outcome {
+        .Ok(seen) => seen,
+        .Err(error) => fail error,
+    }
+}
+
+fn cancel_when_noted(what: str, times: u64, token: std.tasks.CancelToken) -> Result<u64, Wrong> needs { Parts } {
+    let seen = try noted(what, times)
+    let count = count_notes(what)
+    token.cancel()
+    if seen is .Err(error) { .Err(error.clone()) } else { .Ok(count) }
 }
 
 fn work_until(worker: systole.Worker, stop: std.sync.WaitFlag) needs { Parts } {

@@ -15,11 +15,31 @@ test "a heartbeat is due after a third of the lease, and never twice at once" {
     let early = tick(mut b, 100 * SECOND)
     assert early.beats.is_empty() && early.at is .Some(at) && at == 101 * SECOND
     let due = tick(mut b, 101 * SECOND)
-    assert due.beats.len() == 1 && due.beats[0].id == "7" && due.beats[0].timeout_ms == 1_000
+    assert due.beats == [1]
+    assert begin_beat(mut b, 1, 101 * SECOND) is .Some(beat) && beat.id == "7" && beat.timeout_ms == 1_000
     assert tick(mut b, 102 * SECOND).beats.is_empty()
     // It got no answer, so the next one comes sooner.
-    beat_over(mut b, 1, 102 * SECOND, false)
+    beat_over(mut b, 1, 101 * SECOND, 102 * SECOND, false)
     assert tick(mut b, 102 * SECOND).at is .Some(at) && at == 102 * SECOND + SECOND * 3 / 10
+}
+
+test "a slow answer does not move the next heartbeat closer to the end of the lease" {
+    let b = one_job(false)
+    let _ = tick(mut b, 101 * SECOND)
+    beat_confirmed(mut b, 1, 101 * SECOND, 102 * SECOND - 1, false)
+    beat_over(mut b, 1, 101 * SECOND, 102 * SECOND - 1, true)
+    let next = tick(mut b, 102 * SECOND - 1)
+    assert next.beats.is_empty() && next.at is .Some(at) && at == 102 * SECOND
+}
+
+test "a heartbeat that had to wait goes out by what holds then, or not at all" {
+    let b = one_job(false)
+    assert tick(mut b, 101 * SECOND).beats == [1]
+    // Half a second of the lease is left, so the answer must come within that.
+    assert begin_beat(mut b, 1, 103 * SECOND - SECOND / 2) is .Some(beat) && beat.timeout_ms == 500
+    b.entries[0].quiet = true
+    assert begin_beat(mut b, 1, 102 * SECOND) is .None && !b.entries[0].beating
+    assert begin_beat(mut b, 9, 102 * SECOND) is .None
 }
 
 test "the lease counts from when it was asked for, and its end does not wait for a heartbeat" {

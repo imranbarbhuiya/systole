@@ -1,0 +1,108 @@
+/// The server's rules for names, times and waits.
+namespace systole
+
+const MAX_NAME: u64 = 200
+/// Shorter than a name, because the worker puts `$timeout:` in front of some.
+const MAX_KEY: u64 = 190
+/// Ten years, the server's limit for a delay or a wait.
+const MAX_DELAY_MS: u64 = 315_360_000_000
+/// The server's clock stops at the year 2200, and nothing may end later.
+const MAX_TIME_MS: i64 = 7_258_118_400_000
+const MAX_ERROR_CHARS: u64 = 4_000
+
+const HEX: str = "0123456789ABCDEF"
+
+/// Percent-encodes everything but letters, digits and `-_.~`, so that a name fits in a URL.
+priv fn percent_encode(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if is_plain(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(HEX.byte((c >> 4).to_u64()))
+            out.push_byte(HEX.byte((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_plain(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+}
+
+priv fn has_control(value: str) -> bool {
+    for c in value.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return true }
+    }
+    false
+}
+
+/// The first `max` characters of `text`.
+priv fn clip(text: str, max: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    let at: u64 = 0
+    // Every character is at least one byte, so a short text needs no walk.
+    if text.len() <= max { return text.clone() }
+    while at < text.len() && n < max {
+        let next = at + std.text.decode_char(text, at).len
+        out.push(text[at..next])
+        at = next
+        n += 1
+    }
+    out
+}
+
+/// A queue, a unique key or the like: 1 to `max` bytes without control characters.
+priv fn check_text(what: str, value: str, max: u64) fails { Error } {
+    if value.len() > 0 && value.len() <= max && !has_control(value) { return }
+    fail Error.Invalid { reason: "the $what must be 1 to $max bytes without control characters, not \"${clip(printable(value), 80)}\"" }
+}
+
+/// Like [[check_text]], for a name that becomes one segment of a URL. `.` and `..` can't.
+priv fn check_name(what: str, value: str, max: u64) fails { Error } {
+    if value == "." || value == ".." { fail Error.Invalid { reason: "the $what must not be \"$value\"" } }
+    check_text(what, value, max)?
+}
+
+priv fn segment(what: str, value: str) -> str fails { Error } {
+    check_name(what, value, MAX_NAME)?
+    percent_encode(value)
+}
+
+/// The key of a step or a sleep, or the name of a signal. `$` belongs to the client.
+priv fn check_key(what: str, key: str) fails { Error } {
+    check_name(what, key, MAX_KEY)?
+    if key.starts_with("$$") { fail Error.Invalid { reason: "the $what \"$key\" may not start with \"$$\"" } }
+}
+
+priv fn printable(value: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < value.len() {
+        let next = at + std.text.decode_char(value, at).len
+        let c: view str = value[at..next]
+        if has_control(c.to_owned()) { out.push("?") } else { out.push(c) }
+        at = next
+    }
+    out
+}
+
+/// Whole milliseconds, rounded up, so that no wait is shorter than asked. A negative one is 0.
+priv fn whole_ms(d: std.time.Duration) -> u64 {
+    if d.ns <= 0 { return 0 }
+    let ns = d.ns.to_u64()
+    if ns % 1_000_000 == 0 { ns / 1_000_000 } else { ns / 1_000_000 + 1 }
+}
+
+priv fn ms_to_ns(ms: u64) -> u64 { ms.saturating_mul(1_000_000) }
+
+/// Doubles from `base` to `max`. The random half keeps many clients from returning at once.
+priv fn backoff(failures: u64, base: u64, max: u64, random: u64) -> u64 {
+    let shift = if failures > 20 { 20 } else { failures }
+    let doubled = base.saturating_mul(1 << shift)
+    let full = if doubled > max { max } else { doubled }
+    full - full / 2 + random % (full / 2 + 1)
+}

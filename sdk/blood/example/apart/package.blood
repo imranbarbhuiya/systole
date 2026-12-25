@@ -1,0 +1,11 @@
+/// The worker of the README whose handlers have an `http.Client` of their own. It is a package of its own,
+/// because a package has one `main`.
+Package {
+    name: "apart"
+    version: "0.4.0"
+    entry: "apart.main"
+    deps: [
+        Dep { name: "systole", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mail", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

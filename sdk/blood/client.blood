@@ -1,0 +1,576 @@
+/// The connection to a server, and one function for each thing it does.
+namespace systole
+
+/// The most that is read of one answer. A claim gives up to 16 MiB of jobs, or one that is larger.
+const MAX_ANSWER: u64 = 67_108_864
+const MAX_BATCH: u64 = 1_000
+/// The server sends a comment every 15 s.
+const EVENTS_IDLE_MS: u64 = 45_000
+
+/// Where the server is and how to call it.
+pub struct Config {
+    pub url: str = "http://127.0.0.1:7717"
+    pub token: Option<str> = .None
+    /// How long one try of a call may take.
+    pub timeout_ms: u64 = 10_000
+    /// How often a call that is safe to repeat is tried again.
+    pub retries: u64 = 3
+    /// Lets the client speak `https`. Nobody has audited Blood's TLS yet.
+    pub allow_unaudited_tls: bool = false
+}
+
+/// `SYSTOLE_URL` and `SYSTOLE_TOKEN` where `read` finds them, and the defaults for the rest. Pass
+/// `{ name => std.sys.Env.var(name) }`, so that this package needs no right to read the environment.
+pub fn Config.from_vars(read: (str) -> Option<str>) -> Config {
+    let config = Config {}
+    if read("SYSTOLE_URL") is .Some(url) && url != "" { config.url = url.clone() }
+    if read("SYSTOLE_TOKEN") is .Some(token) && token != "" { config.token = .Some(token.clone()) }
+    config
+}
+
+/// Settings for `http.Client.Reactor` that let it reach a Systole server: `http`, also on a private
+/// network. [[Client.Live]] still refuses an `https` address unless you allow it. It keeps enough
+/// connections for as many threads as usually call at the same time.
+pub fn http_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 64 }
+}
+
+/// Everything a program needs besides `http.Client.Reactor`, [[Client.Live]] and its own layers: the
+/// operating system, threads, DNS and a log on standard error. Provide it in `main` or in a test.
+pub bundle Host = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, Stderr }
+
+/// Writes warnings and errors to standard error. The worker reports failed attempts and lost
+/// connections through `std.Log`, so provide another layer of that to send them elsewhere.
+pub layer Stderr: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level is .Warn | .Error }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        if level is .Warn | .Error { std.sys.Stdio.eprintln(if target == "" { msg } else { "$target: $msg" }) }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = open.into_parts() }
+}
+
+// ── The service ────────────────────────────────────────────────────────────────────────────
+
+/// One HTTP request to the server. The functions on [[Client]] make them.
+pub struct Request {
+    pub method: http.Method
+    /// The path and query, encoded.
+    pub path: str
+    /// JSON text.
+    pub body: Option<str> = .None
+    /// Whether it does no harm to send this twice.
+    pub repeatable: bool = false
+    /// `0` is the client's own setting.
+    pub timeout_ms: u64 = 0
+}
+
+/// What came back, whatever its status.
+pub struct Reply {
+    pub status: u16
+    pub body: Vec<u8>
+}
+
+/// A connection to a Systole server. Everything that talks to it `needs { systole.Client }`.
+///
+/// Calls that are safe to repeat are repeated after a network failure: reads, signals, settings, and
+/// an enqueue whose jobs all have a `unique_key`. The others are repeated only when they can't have
+/// reached the server.
+///
+/// [[Client.Live]] is the real one. A test can provide a layer of its own instead.
+pub shareable service Client {
+    /// Sends one request, once.
+    fn send(req: Request) -> Reply fails { Error }
+    /// How often a call that is safe to repeat is tried again.
+    fn retries() -> u64
+    fn open_events(path: str) -> EventStream fails { Error }
+    /// The next event, or `.None` when the server ends the stream.
+    fn next_event(mut stream: EventStream) -> Option<http.SseEvent> fails { Error }
+    fn close_events(move stream: EventStream)
+    /// Nanoseconds of a clock that never goes back.
+    fn now() -> u64
+    /// Waits, and is false if the scope was cancelled meanwhile.
+    fn pause(ms: u64) -> bool
+    fn random() -> u64
+}
+
+/// An open stream of the server's events.
+pub linear struct EventStream {
+    priv body: http.BodyHandle
+    priv parser: http.SseParser
+    priv chunk: Vec<u8>
+    priv at: u64
+}
+
+/// The server at `config.url`, over the program's `http.Client`. A wrong setting fails here, before
+/// anything is sent.
+pub layer Client.Live(config: Config): Client
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Error }
+{
+    let base: str = base_url(config)?
+    let bearer: Option<str> = checked_token(config)?
+    let seed: u64 = first_random()
+    let turn: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn send(req: Request) -> Reply fails { Error } {
+        let ms = if req.timeout_ms == 0 { config.timeout_ms } else { req.timeout_ms }
+        let call = call_name(req)
+        let limit = http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+        let out = prepare(base, bearer, req, call)?.with_timeout(limit).with_max_response_bytes(MAX_ANSWER)
+        let got = http.Client.execute(out) catch { e => fail http_failure(e, call) }
+        Reply { status: got.status, body: got.body }
+    }
+
+    fn retries() -> u64 { config.retries }
+
+    fn open_events(path: str) -> EventStream fails { Error } {
+        let req = Request { method: .Get, path: path.clone() }
+        let limit = http.ClientTimeout { connect_ms: config.timeout_ms, headers_ms: EVENTS_IDLE_MS, total_ms: 0, idle_ms: EVENTS_IDLE_MS }
+        let out = prepare(base, bearer, req, call_name(req))?.with_timeout(limit)
+        let opened = http.Client.open(out) catch { e => fail http_failure(e, call_name(req)) }
+        let (status, _, body) = opened.into_parts()
+        if status != 200 {
+            http.BodyHandle.close_quiet(move body)
+            fail Error.BadAnswer { status, reason: "the event stream did not open", call: call_name(req) }
+        }
+        EventStream { body, parser: http.SseParser.new(), chunk: [], at: 0 }
+    }
+
+    fn next_event(mut stream: EventStream) -> Option<http.SseEvent> fails { Error } {
+        read_event(mut stream)?
+    }
+
+    fn close_events(move stream: EventStream) {
+        let EventStream { body, .. } = move stream
+        http.BodyHandle.close_quiet(move body)
+    }
+
+    fn now() -> u64 { std.sys.Clock.now() }
+
+    fn pause(ms: u64) -> bool {
+        try {
+            std.tasks.sleep(std.time.nanos(ms_to_ns(ms)))?
+            true
+        } catch { std.tasks.Cancelled {} => false }
+    }
+
+    fn random() -> u64 { std.hash.mix64(seed ^ turn.fetch_add(1, .Relaxed)) }
+}
+
+/// Spreads clients out and names workers. Not for secrets.
+priv fn first_random() -> u64 needs { std.sys.Random, std.sys.Clock } {
+    let seed = std.sys.Clock.now()
+    for byte in std.sys.Random.bytes(8) ?? [] { seed = seed.rotate_left(8) ^ byte.to_u64() }
+    seed
+}
+
+priv fn read_event(mut stream: EventStream) -> Option<http.SseEvent> needs { http.Client } fails { Error } {
+    let call = "GET /v1/events"
+    loop {
+        let found = stream.parser.step(stream.chunk, mut stream.at) catch {
+            _ => fail Error.NoAnswer { sent: true, reason: "the event stream can't be read", call }
+        }
+        if found is .Some(event) { return .Some(event.clone()) }
+        let next = http.Client.read_body(mut stream.body, 65_536) catch { e => fail http_failure(e, call) }
+        // An end leaves nothing half-read that matters: an event counts only with its empty line.
+        if next.done && next.data.is_empty() { return .None }
+        stream.chunk = next.data
+        stream.at = 0
+    }
+}
+
+/// Without the query, which can hold private names.
+priv fn call_name(req: Request) -> str {
+    let path = req.path.split("?").get(0) ?? ""
+    "${method_name(req.method)} $path"
+}
+
+priv fn method_name(method: http.Method) -> str {
+    match method {
+        .Get => "GET",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        _ => "POST",
+    }
+}
+
+priv fn prepare(base: str, bearer: Option<str>, req: Request, call: str) -> http.ClientRequest fails { Error } {
+    let bad: Error = .Invalid { reason: "$call: a header can't be sent" }
+    let out = http.ClientRequest.new(req.method, "$base${req.path}")
+    out = out.with_header("User-Agent", "systole-blood") catch { _ => fail bad.clone() }
+    if req.body is .Some(text) { out = out.with_json_body(text) }
+    if bearer is .Some(token) { out = out.with_bearer(token) catch { _ => fail bad.clone() } }
+    out
+}
+
+/// The address without a trailing slash, once it is one that requests can be put behind.
+priv fn base_url(config: Config) -> str fails { Error } {
+    let shown = printable(clip(config.url, 200))
+    let bad = "the server URL"
+    let url = std.url.parse(config.url) catch { _ => fail Error.Invalid { reason: "$bad \"$shown\" is not a URL" } }
+    if url.userinfo != "" { fail Error.Invalid { reason: "$bad must not contain a password. Use the token for that" } }
+    if url.host == "" || url.query is .Some(_) || url.fragment is .Some(_) || has_control(config.url) || config.url.contains(" ") {
+        fail Error.Invalid { reason: "$bad \"$shown\" must be a scheme, a host and at most a port and a path" }
+    }
+    match url.scheme {
+        "http" => (),
+        "https" => {
+            if !config.allow_unaudited_tls {
+                fail Error.Invalid { reason: "$bad \"$shown\" needs TLS, and nobody has audited Blood's yet. Use http through a local proxy, or set allow_unaudited_tls" }
+            }
+        },
+        _ => fail Error.Invalid { reason: "$bad \"$shown\" must start with http:// or https://" },
+    }
+    let end = config.url.len()
+    while config.url.byte(end - 1) == '/' { end -= 1 }
+    // A slice can't be returned: "function returns a borrowed register as owned".
+    "${config.url[..end]}"
+}
+
+priv fn checked_token(config: Config) -> Option<str> fails { Error } {
+    if config.token is .Some(token) {
+        for i in 0..token.len() {
+            if token.byte(i) <= ' ' || token.byte(i) > '~' {
+                fail Error.Invalid { reason: "the token has characters that a header can't carry" }
+            }
+        }
+        if token == "" { return .None }
+    }
+    config.token.clone()
+}
+
+/// The network layer's failure, without the URL, which can hold private names.
+priv fn http_failure(e: http.ClientError, call: str) -> Error {
+    match e {
+        .Request { kind, .. } => {
+            let (sent, reason): (bool, str) = match kind {
+                .InvalidUrl { detail } => (false, "the URL is wrong: $detail"),
+                .InvalidHeader { .. } => (false, "a header can't be sent"),
+                .Insecure => (false, "http.Client does not allow plain http. Give it systole.http_config()"),
+                .Connect { detail } => (false, "can't connect: $detail"),
+                .Dns { detail, .. } => (false, "can't find the host: $detail"),
+                .Tls { kind: tls, detail } => (!(tls is .Disabled | .BadCert | .UnknownCa | .HostnameMismatch | .Expired), "TLS: $detail"),
+                .Timeout { phase } => (!(phase is .Connect), "it took too long"),
+                .Cancelled => (true, CANCELLED),
+                .Transport { detail } | .BodyRead { detail } => (true, "the connection broke: $detail"),
+                .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } => (true, "it was redirected"),
+            }
+            .NoAnswer { sent, reason, call: call.clone() }
+        },
+        .Response { status, kind, .. } => {
+            let reason = match kind {
+                .BodyTooLarge { max, .. } => "the answer is larger than $max bytes",
+                .Malformed { detail } | .Decode { detail } => "the answer can't be read: $detail",
+                .Status => "an unexpected status",
+            }
+            .BadAnswer { status, reason, call: call.clone() }
+        },
+    }
+}
+
+const CANCELLED: str = "the scope was cancelled"
+
+/// Whether the wait was cut short from this side.
+priv fn was_cut(error: Error) -> bool {
+    if error is .NoAnswer { reason, .. } { reason == CANCELLED } else { false }
+}
+
+// ── Calls ──────────────────────────────────────────────────────────────────────────────────
+
+@derive(std.Json)
+priv struct Refusal { code: str, message: str = "" }
+@derive(std.Json)
+priv struct Refused { error: Refusal }
+
+/// The body of a good answer. Anything else becomes an error.
+priv fn accepted(req: Request, reply: Reply) -> Vec<u8> fails { Error } {
+    if reply.status >= 200 && reply.status < 300 { return reply.body.clone() }
+    let call = call_name(req)
+    let Refused { error: Refusal { code, message } } = std.json.decode_bytes<Refused>(reply.body) catch {
+        _ => fail Error.BadAnswer { status: reply.status, reason: "not an answer of Systole", call }
+    }
+    fail Error.Refused { code: code_named(code), status: reply.status, message, call }
+}
+
+/// Sends `req` once and reads the answer.
+priv fn once(req: Request) -> Vec<u8> needs { Client } fails { Error } {
+    accepted(req, Client.send(req)?)?
+}
+
+/// Sends `req`, and again as long as that is safe and may help.
+priv fn call(req: Request) -> Vec<u8> needs { Client } fails { Error } {
+    let unsure = false
+    let failures: u64 = 0
+    loop {
+        let outcome = try once(req)
+        match outcome {
+            .Ok(body) => { return body },
+            .Err(error) => {
+                if failures >= Client.retries() || was_cut(error) || !worth_repeating(error, req.repeatable) {
+                    fail if unsure { after_unknown(error.clone()) } else { error.clone() }
+                }
+                unsure = unsure || error.outcome_unknown()
+            },
+        }
+        if !Client.pause(backoff(failures, 200, 5_000, Client.random())) {
+            fail Error.NoAnswer { sent: unsure, reason: CANCELLED, call: call_name(req) }
+        }
+        failures += 1
+    }
+}
+
+/// [[call]], with the answer read as a `T`.
+priv fn call_for<T: std.Json>(req: Request) -> T needs { Client } fails { Error } {
+    read_answer<T>(req, call(req)?)?
+}
+
+priv fn read_answer<T: std.Json>(req: Request, body: Vec<u8>) -> T fails { Error } {
+    std.json.decode_bytes<T>(body) catch { bad => fail unreadable(call_name(req), bad) }
+}
+
+/// The server did what it was asked, but its answer is of no use.
+priv fn unreadable(move call: str, bad: std.json.Bad) -> Error {
+    .BadAnswer { status: 200, reason: mismatch("the answer", bad).text(), call }
+}
+
+priv fn get(move path: str) -> Request { Request { method: .Get, path, repeatable: true } }
+priv fn post(move path: str) -> Request { Request { method: .Post, path } }
+priv fn post_json<T: std.Json>(move path: str, body: T) -> Request {
+    Request { method: .Post, path, body: .Some(std.json.encode(body)) }
+}
+
+@derive(Copy, std.Json)
+priv struct State { state: JobState }
+@derive(std.Json)
+priv struct Batch {
+    jobs: Vec<NewJob>
+    @std.Json(omit_empty: true) then: Option<Then> = .None
+}
+@derive(std.Json)
+priv struct Then { job: NewJob, when: When }
+@derive(std.Json)
+priv struct EnqueuedList { jobs: Vec<Enqueued> }
+@derive(std.Json)
+priv struct RecordList { jobs: Vec<JobRecord> }
+@derive(std.Json)
+priv struct QueueList { queues: Vec<Queue> }
+@derive(std.Json)
+priv struct ScheduleList { schedules: Vec<Schedule> }
+@derive(std.Json)
+priv struct ByKey { queue: str, unique_key: str }
+@derive(std.Json)
+priv struct Settled { @std.Json(raw: true) result: str }
+
+priv fn check_job(job: NewJob) fails { Error } {
+    check_name("queue", job.queue, MAX_NAME)?
+    if job.on_lost is .Some(.Unknown) || (job.backoff is .Some(b) && b.kind is .Unknown) {
+        fail Error.Invalid { reason: "Unknown is only for reading what a newer server says" }
+    }
+    if job.payload != "" { check_json("the payload", job.payload)? }
+}
+
+/// Blood's writer puts `null` in place of a text that is not JSON. A job must not lose its payload
+/// that way without a word.
+priv fn check_json(what: str, text: str) fails { Error } {
+    let _ = std.json.Cursor.new(std.bytes.of_str(text)).raw() catch {
+        bad => fail Error.Invalid { reason: "$what is not JSON that can be sent: expected ${bad.expected} at byte ${bad.at}" }
+    }
+}
+
+priv fn encoded<T: std.Json>(what: str, value: T) -> str fails { Error } {
+    let text = std.json.encode(value)
+    check_json(what, text)?
+    text
+}
+
+/// Adds a job.
+///
+/// Without a `unique_key`, a lost answer is an error and yours to handle: sending the job again could
+/// make two. With one, the client sends it again itself. The key is free again when its job finishes,
+/// so a repeat after that adds a second job, unless `unique_for_ms` covers the retries.
+pub fn Client.enqueue(job: NewJob) -> Enqueued needs { Client } fails { Error } {
+    check_job(job)?
+    call_for<Enqueued>(Request { repeatable: job.unique_key.is_some(), ..post_json("/v1/jobs", job) })?
+}
+
+/// Adds up to 1,000 jobs, all or none. The answers are in the same order.
+pub fn Client.enqueue_many(jobs: Vec<NewJob>) -> Vec<Enqueued> needs { Client } fails { Error } {
+    if jobs.is_empty() { return [] }
+    let req = batch_request(jobs, .None)?
+    let added = call_for<EnqueuedList>(req)?.jobs
+    all_of(req, added.len(), jobs.len())?
+    added
+}
+
+/// Like [[Client.enqueue_many]], with one more job that runs after all of them. Needs server 0.3.
+///
+/// If a job of the batch is a duplicate, `then` waits for the job that was already there. After an
+/// empty batch it can run at once. The call is repeated after a lost answer only if every job has a
+/// `unique_key`, `then` too.
+pub fn Client.enqueue_many_then(jobs: Vec<NewJob>, then: NewJob, when: When) -> EnqueuedThen needs { Client } fails { Error } {
+    if jobs.is_empty() { return EnqueuedThen { jobs: [], then: Client.enqueue(then)? } }
+    let req = batch_request(jobs, .Some(Then { job: then.clone(), when }))?
+    let added = call_for<EnqueuedThen>(req)?
+    all_of(req, added.jobs.len(), jobs.len())?
+    added
+}
+
+priv fn batch_request(jobs: Vec<NewJob>, move then: Option<Then>) -> Request fails { Error } {
+    if jobs.len() > MAX_BATCH { fail Error.Invalid { reason: "at most $MAX_BATCH jobs at a time, not ${jobs.len()}" } }
+    let repeatable = true
+    for job in jobs {
+        check_job(job)?
+        repeatable = repeatable && job.unique_key.is_some()
+    }
+    if then is .Some(last) {
+        check_job(last.job)?
+        repeatable = repeatable && last.job.unique_key.is_some()
+    }
+    Request { repeatable, ..post_json("/v1/jobs/batch", Batch { jobs: jobs.clone(), then }) }
+}
+
+priv fn all_of(req: Request, got: u64, sent: u64) fails { Error } {
+    if got != sent { fail Error.BadAnswer { status: 200, reason: "$got jobs came back for $sent", call: call_name(req) } }
+}
+
+/// Sends a signal to a job. It is kept if the job isn't waiting for it yet. The first one with a name
+/// wins. Returns the job's state. [[Null]] is no payload.
+///
+/// It is sent again after a lost answer. If somebody retries the finished job in that moment, the
+/// repeat can reach the new run.
+pub fn Client.signal<T: std.Json>(id: str, name: str, payload: T) -> JobState needs { Client } fails { Error } {
+    let path = "/v1/jobs/${segment("job id", id)?}/signals/${segment("signal name", name)?}"
+    moved(Request { method: .Post, path, body: .Some(encoded("the signal", payload)?), repeatable: true })?
+}
+
+/// Everything about one job, or `.None` if there is no such job.
+pub fn Client.job(id: str) -> Option<JobDetail> needs { Client } fails { Error } {
+    let req = get("/v1/jobs/${segment("job id", id)?}")
+    let body = call(req) catch {
+        Error.Refused { code: .NotFound, .. } => return .None,
+        _ => ?,
+    }
+    let job = read_answer<JobRecord>(req, body)?
+    let rest = read_answer<DetailRest>(req, body)?
+    .Some(JobDetail {
+        job, payload: rest.payload, result: rest.result, attempts: rest.attempts, steps: rest.steps, signals: rest.signals,
+        after: rest.after ?? [],
+    })
+}
+
+/// The job that has this unique key now. With `unique_for_ms` it can be a finished one. Needs server 0.3.
+pub fn Client.job_by_key(queue: str, unique_key: str) -> Option<JobRecord> needs { Client } fails { Error } {
+    check_text("unique key", unique_key, MAX_NAME)?
+    let found = call_for<RecordList>(get("/v1/jobs?queue=${segment("queue", queue)?}&unique_key=${percent_encode(unique_key)}"))?
+    found.jobs.get_cloned(0)
+}
+
+/// Jobs that match the filter, newest first.
+pub fn Client.jobs(filter: JobFilter) -> Vec<JobRecord> needs { Client } fails { Error } {
+    call_for<RecordList>(get(filter_path(filter)))?.jobs
+}
+
+priv fn filter_path(filter: JobFilter) -> str {
+    let parts: Vec<str> = []
+    if filter.queue != "" { parts.push("queue=${percent_encode(filter.queue)}") }
+    if filter.group != "" { parts.push("group=${percent_encode(filter.group)}") }
+    if filter.state is .Some(state) { parts.push("state=${state.name()}") }
+    if filter.name != "" { parts.push("name=${percent_encode(filter.name)}") }
+    if filter.before != "" { parts.push("before=${percent_encode(filter.before)}") }
+    if filter.limit is .Some(limit) { parts.push("limit=$limit") }
+    if parts.is_empty() { "/v1/jobs" } else { "/v1/jobs?${std.text.join(parts, "&")}" }
+}
+
+/// Stops an unfinished job for good. A running handler hears of it through [[Job.stop_reason]].
+pub fn Client.cancel(id: str) -> JobState needs { Client } fails { Error } { act(id, "cancel")? }
+
+/// [[Client.cancel]] for the job that has this unique key now. Needs server 0.3.
+pub fn Client.cancel_by_key(queue: str, unique_key: str) -> JobState needs { Client } fails { Error } {
+    act_by_key("cancel", queue, unique_key)?
+}
+
+/// Runs a failed, cancelled, completed or held job again, with all its attempts. A failed or
+/// cancelled one goes on from its saved steps.
+pub fn Client.retry(id: str) -> JobState needs { Client } fails { Error } { act(id, "retry")? }
+
+/// Lets a scheduled job go now, also one that waits for its next attempt. Needs server 0.3.
+pub fn Client.run_job(id: str) -> JobState needs { Client } fails { Error } { act(id, "run")? }
+
+/// [[Client.run_job]] for the job that has this unique key now. Needs server 0.3.
+pub fn Client.run_by_key(queue: str, unique_key: str) -> JobState needs { Client } fails { Error } {
+    act_by_key("run", queue, unique_key)?
+}
+
+/// Marks a held job as completed: you found out that it did its work. [[Null]] is no result. Needs server 0.3.
+pub fn Client.settle<T: std.Json>(id: str, result: T) -> JobState needs { Client } fails { Error } {
+    let path = "/v1/jobs/${segment("job id", id)?}/settle"
+    moved(post_json(move path, Settled { result: encoded("the result", result)? }))?
+}
+
+/// Removes the payload, result, errors, steps and signals of a finished job for good. Needs server 0.3.
+pub fn Client.redact(id: str) -> JobState needs { Client } fails { Error } {
+    moved(Request { repeatable: true, ..post("/v1/jobs/${segment("job id", id)?}/redact") })?
+}
+
+priv fn act(id: str, action: str) -> JobState needs { Client } fails { Error } {
+    moved(post("/v1/jobs/${segment("job id", id)?}/$action"))?
+}
+
+/// Not repeated after a lost answer, because another job may have the key by then.
+priv fn act_by_key(action: str, queue: str, unique_key: str) -> JobState needs { Client } fails { Error } {
+    check_name("queue", queue, MAX_NAME)?
+    check_text("unique key", unique_key, MAX_NAME)?
+    moved(post_json("/v1/jobs/$action", ByKey { queue: queue.clone(), unique_key: unique_key.clone() }))?
+}
+
+priv fn moved(req: Request) -> JobState needs { Client } fails { Error } { call_for<State>(req)?.state }
+
+pub fn Client.queues() -> Vec<Queue> needs { Client } fails { Error } { call_for<QueueList>(get("/v1/queues"))?.queues }
+
+pub fn Client.queue(name: str) -> Queue needs { Client } fails { Error } {
+    call_for<Queue>(get("/v1/queues/${segment("queue", name)?}"))?
+}
+
+/// Pauses, caps or otherwise changes a queue. What you don't set stays as it is.
+pub fn Client.update_queue(name: str, settings: QueueSettings) needs { Client } fails { Error } {
+    let path = "/v1/queues/${segment("queue", name)?}"
+    let _ = call(Request { method: .Put, path, body: .Some(settings_json(settings)), repeatable: true })?
+}
+
+/// Written by hand, because a derived writer turns `.Unchanged` into `null`, and that clears it.
+priv fn settings_json(settings: QueueSettings) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.object { mut o =>
+        o.field_opt("paused", settings.paused)
+        o.field_opt("max_active", settings.max_active)
+        o.field_opt("max_active_per_group", settings.max_active_per_group)
+        o.field_patch("rate_limit", settings.rate_limit)
+        o.field_patch("push", settings.push)
+        o.field_patch("keep_done_ms", settings.keep_done_ms)
+        o.field_patch("keep_failed_ms", settings.keep_failed_ms)
+        o.field_patch("redact_after_ms", settings.redact_after_ms)
+    }
+    w.finish()
+}
+
+pub fn Client.schedules() -> Vec<Schedule> needs { Client } fails { Error } {
+    call_for<ScheduleList>(get("/v1/schedules"))?.schedules
+}
+
+/// Creates or replaces a schedule. With the same timing as before, it keeps its next run.
+pub fn Client.put_schedule(name: str, schedule: NewSchedule) needs { Client } fails { Error } {
+    check_job(schedule.job)?
+    let path = "/v1/schedules/${segment("schedule", name)?}"
+    let _ = call(Request { method: .Put, path, body: .Some(std.json.encode(schedule)), repeatable: true })?
+}
+
+/// Deletes a schedule. The jobs it added stay.
+pub fn Client.delete_schedule(name: str) needs { Client } fails { Error } {
+    let _ = call(Request { method: .Delete, path: "/v1/schedules/${segment("schedule", name)?}" })?
+}
+
+/// Runs a schedule now, on top of its usual times.
+pub fn Client.run_schedule(name: str) needs { Client } fails { Error } {
+    let _ = call(post("/v1/schedules/${segment("schedule", name)?}/run"))?
+}

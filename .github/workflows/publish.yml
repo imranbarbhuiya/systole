@@ -42,6 +42,7 @@ jobs:
           if "v" + project["version"] != os.environ["GITHUB_REF_NAME"]:
               raise SystemExit("The Python package version must match the release tag")
           PY
+          test "v$(sed -n 's/^    version: "\(.*\)"$/\1/p' sdk/blood/package.blood)" = "$GITHUB_REF_NAME"
 
   npm:
     needs: check

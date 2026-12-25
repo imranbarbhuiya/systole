@@ -22,11 +22,12 @@ python3 run.py --out out
 python3 report.py out
 ```
 
-The `clients` suite also needs the Python and Rust clients:
+The `clients` suite also needs the Python, Rust and Blood clients:
 
 ```sh
 uv venv -p 3.14 .venv && uv pip install -p .venv/bin/python -r requirements.txt ../sdk/python
 cargo build --release --locked --manifest-path rust/Cargo.toml
+blood build driver.main -o blood/driver
 python3 run.py --suite clients --out out/clients
 python3 report.py out/clients
 ```
@@ -58,6 +59,7 @@ Actions builds the ref in `tools.systole.ref` using Blood 0.0.20 and records its
 | `python` | [`AsyncClient` and `AsyncWorker`](driver.py) on CPython 3.14 |
 | `python-threads` | `Client` and `Worker`, the blocking ones, with one thread per producer and a plain function as the handler |
 | `rust` | [The Rust client](rust/src/main.rs) on Tokio's multi-threaded runtime |
+| `blood` | [The Blood client](blood/main.blood), with a thread per producer and three per slot. Blood 0.0.20 gives a program about 250 threads, so it has no figures for 400 slots. The jobs of that case are still drained and checked, with 75 slots. |
 
 The jobs, cases and checks are those of the other suite, without the disk, memory and crash runs. One case is added: four producers sending batches of 100, then a worker with 400 slots.
 

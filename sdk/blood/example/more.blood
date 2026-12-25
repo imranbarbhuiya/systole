@@ -1,0 +1,45 @@
+/// The other examples of the README.
+namespace mail
+
+fn remind(to: str) -> str needs { systole.Client } fails { systole.Error } {
+    let job = systole.NewJob {
+        unique_key: .Some("remind:$to"),
+        delay_ms: .Some(60_000),
+        max_attempts: .Some(3),
+        ..Mail.Job.welcome("mail", Welcome { to: to.clone() })
+    }
+    systole.Client.enqueue(job)?.id
+}
+
+fn cancel(id: str) -> str needs { systole.Client } {
+    let outcome = try systole.Client.cancel(id)
+    match outcome {
+        .Ok(state) => state.name(),
+        .Err(error) => if error.outcome_unknown() { "look at the job before you try again" } else { error.text() },
+    }
+}
+
+@derive(std.Json)
+pub struct Order { id: str }
+
+@derive(std.Json)
+pub struct Shipment { charge: str, approved_by: Option<str> }
+
+@derive(systole.Jobs)
+pub shareable service Shop {
+    fn order(mut job: systole.Job, order: Order) -> Shipment fails { systole.Error }
+}
+
+pub layer Shop.Live: Shop needs { systole.Client } {
+    fn order(mut job: systole.Job, order: Order) -> Shipment fails { systole.Error } {
+        let charge: str = job.step("charge") { "paid ${order.id}" }?
+        let approved_by: Option<str> = job.wait_for_signal<str>("approval", std.time.seconds(86_400))?
+        if approved_by is .None {
+            let _: str = job.step("refund") { "refunded $charge" }?
+            return Shipment { charge, approved_by }
+        }
+        job.sleep("cool-off", std.time.seconds(60))?
+        let _: str = job.step("ship") { "shipped ${order.id}" }?
+        Shipment { charge, approved_by }
+    }
+}

@@ -2,12 +2,13 @@
 
 ## Unreleased
 
+- **A client and worker for [Blood](sdk/blood/README.md)**, the language Systole is written in. It adds, reads and manages jobs, and runs them with typed handlers, steps, sleeps, signals and held jobs. It works with every server so far. Add it with `blood pkg add`: the README has the rights it needs.
 - **TypeScript client and worker**: plain HTTP calls and event streams on Node and Bun use a persistent `node:net` HTTP/1.1 pool instead of `node:http` or `fetch` (so request mocks, proxy variables and APM hooks won't see plain-HTTP calls unless you pass `fetch`). Lazy per-job `Run` state, a single shared worker lease timer, a zero-promise completion fast path, and direct wire reading improve throughput and pickup latency.
 - **TypeScript worker context**: `ctx` methods (`step`, `sleep`, `waitForSignal`, `progress`) and `signal` moved to the prototype — destructure or pass `ctx`, don't spread it (`{ ...ctx }`).
 - **TypeScript client**: Deno is no longer supported or tested; Node 22+, Bun and fetch-based runtimes stay supported.
 - **Python client and worker**: `Worker` adds complete+refill, `POST /v1/next` waiting claims, lazy `Run` state and a single shared lease timer; the threaded `Client` and sync worker handlers coalesce across a thread-safe queue instead of waking the event loop per job. A sync handler that still runs when the program ends without `stop()` is cut off; before, the program waited for it.
 - **Rust client and worker**: enables `TCP_NODELAY`, pre-parses hot request URLs, merges concurrent `Client::enqueue` calls into `/v1/jobs/batch` while sending directly on the caller's task when idle, and adds complete+refill, `POST /v1/next` waiting claims and a single shared lease timer to `Worker`.
-- **All three clients**: a job refused as `forbidden` in a merged enqueue batch no longer fails jobs added at the same moment.
+- **The TypeScript, Python and Rust clients**: a job refused as `forbidden` in a merged enqueue batch no longer fails jobs added at the same moment.
 
 ## 0.4.0
 

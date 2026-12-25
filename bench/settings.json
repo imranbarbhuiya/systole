@@ -44,6 +44,7 @@
     "typescript": {"adapter": "systole"},
     "python": {"command": [".venv/bin/python", "driver.py"]},
     "python-threads": {"command": [".venv/bin/python", "driver.py"]},
-    "rust": {"command": ["rust/target/release/driver"]}
+    "rust": {"command": ["rust/target/release/driver"]},
+    "blood": {"command": ["blood/driver"], "maxSlots": 75}
   }
 }

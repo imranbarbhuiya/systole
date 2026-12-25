@@ -1,0 +1,11 @@
+/// Drives the server with the Blood client, for the `clients` suite.
+Package {
+    name: "driver"
+    version: "0.0.0"
+    entry: "driver.main"
+    ffi: Ffi { symbols: ["getrusage"] }
+    deps: [
+        Dep { name: "systole", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

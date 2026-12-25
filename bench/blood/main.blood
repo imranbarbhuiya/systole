@@ -1,0 +1,223 @@
+/// One producer or worker process with the Blood client, like driver.mjs.
+namespace driver
+
+const QUEUE: str = "bench"
+const MS: u64 = 1_000_000
+
+/// Which part of the benchmark this process does. The other drivers get the same.
+@derive(std.Json)
+struct Opts { port: u16, token: str, role: str, n: u64, c: u64, batch: u64, rate: u64, warm: u64, pad: u64 }
+
+@derive(std.Json)
+struct Item { id: u64, sent: i64, data: str }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+struct Sent { seconds: f64, cpu: f64, peak: u64, lag_ms: f64 }
+
+@derive(std.Json)
+struct Worked { seconds: f64, cpu: f64, peak: u64, verified: u64, latency: Vec<i64> }
+
+// ── What the process used ──────────────────────────────────────────────────────────────────
+
+/// `struct rusage`: seconds and microseconds of user time, the same of system time, the most memory,
+/// and more. On macOS the microseconds have 32 bits, with padding after them.
+@repr(C)
+struct Rusage { words: [i64; 18] }
+
+extern service Usage {
+    fn getrusage(who: i32, mut out: Rusage) -> i32 = "getrusage"
+}
+
+/// User and system time in seconds, and the memory high water mark in KiB.
+fn usage() -> (f64, u64) needs { Usage, std.sys.Fs } {
+    let used = Rusage { words: [0; 18] }
+    let code = Usage.getrusage(0, mut used)
+    assert code == 0
+    let w = used.words
+    let cpu = (w[0] + w[2]).to_f64() + (w[1] + w[3]).to_f64() / 1e6
+    (cpu, high_water() ?? w[4].to_u64() / 1024)
+}
+
+/// getrusage can include the parent's high water mark before exec, so Linux has a better one.
+fn high_water() -> Option<u64> needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for line in status.lines() {
+        if line.starts_with("VmHWM:") {
+            let kib = std.text.parse_u64(line[6..].trim().split(" ").get(0) ?? "") catch { std.Malformed | std.Overflow => return .None }
+            return .Some(kib)
+        }
+    }
+    .None
+}
+
+fn now_us() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000 }
+
+fn seconds_since(start: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - start).to_f64() / 1e9 }
+
+// ── The worker ─────────────────────────────────────────────────────────────────────────────
+
+struct Seen { ids: Vec<bool> = [], count: u64 = 0, latency: Vec<i64> = [] }
+
+/// The jobs that have come. A repeated or unexpected one ends the program.
+shareable service Tally {
+    fn take(item: Item, start: i64)
+    /// Whether all of them have come.
+    fn all_here() -> bool
+    fn count() -> u64
+    fn latency() -> Vec<i64>
+}
+
+/// Notes the latency of jobs from `timed_from` on.
+layer Tally.Live(n: u64, length: u64, timed_from: u64): Tally {
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let pad: str = padding(length)
+    let seen: std.sync.Mutex<Seen> = std.sync.Mutex.new<Seen>(Seen {})
+    fn take(item: Item, start: i64) {
+        assert item.data == pad && item.id < n
+        let last = seen.with { mut s =>
+            if s.ids.is_empty() { s.ids = Vec.filled<bool>(n, false) }
+            assert !s.ids[item.id]
+            s.ids[item.id] = true
+            s.count += 1
+            if item.id >= timed_from { s.latency.push(start - item.sent) }
+            s.count == n
+        }
+        if last { done.store(true, .Release) }
+    }
+    fn all_here() -> bool { done.load(.Acquire) }
+    fn count() -> u64 { seen.with { mut s => s.count } }
+    fn latency() -> Vec<i64> { seen.with { mut s => s.latency.clone() } }
+}
+
+@derive(systole.Jobs)
+shareable service Bench {
+    fn bench(mut job: systole.Job, item: Item)
+}
+
+layer Bench.Live: Bench needs { Tally, std.sys.Clock } {
+    fn bench(mut _job: systole.Job, item: Item) { Tally.take(item, now_us()) }
+}
+
+/// Whatever the worker reports ends the run.
+layer Fatal: std.Log needs { std.sys.Stdio, std.sys.Process } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level is .Warn | .Error }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        if level is .Warn | .Error {
+            std.sys.Stdio.eprintln("worker error $msg")
+            std.sys.Process.exit(1)
+        }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = open.into_parts() }
+}
+
+fn work(o: Opts) needs { systole.Client, systole.Handlers, Tally, Usage, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    std.sys.Stdio.write_out("\"ready\"\n")?
+    let start = std.sys.Clock.now()
+    let (used, _) = usage()
+    scope {
+        let working = fork { run_worker(o.c, stop) }
+        while !Tally.all_here() || unfinished() > 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        let seconds = seconds_since(start)
+        let (cpu, peak) = usage()
+        print_last(std.json.encode(Worked { seconds, cpu: cpu - used, peak, verified: Tally.count(), latency: Tally.latency() }))
+        std.tasks.Task.join_ok(move working)
+    }
+}
+
+fn run_worker(slots: u64, stop: std.sync.WaitFlag) needs { systole.Client, systole.Handlers, std.Log, std.tasks.Tasks } {
+    let ended = try systole.Worker { queues: [QUEUE], concurrency: slots }.run_until(stop)
+    if ended is .Err(error) { std.Log.error("$error") }
+}
+
+fn unfinished() -> u64 needs { systole.Client, std.Log } {
+    let queue = systole.Client.queue(QUEUE) catch { error => {
+        std.Log.error("$error")
+        return 1
+    } }
+    let counts = queue.counts
+    counts.ready + counts.active + counts.waiting + counts.failed
+}
+
+/// Ends the program without waiting for the worker, like the other drivers.
+fn print_last(line: str) needs { std.sys.Stdio, std.sys.Process } {
+    let written = try std.sys.Stdio.write_out("$line\n")
+    std.sys.Process.exit(if written.is_ok() { 0 } else { 1 })
+}
+
+// ── The producer ───────────────────────────────────────────────────────────────────────────
+
+fn put(o: Opts) needs { systole.Client, Usage, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if o.rate == 0 { let _ = send(o, 0, o.warm) }
+    let (used, _) = usage()
+    let start = std.sys.Clock.now()
+    let late = send(o, if o.rate == 0 { o.warm } else { 0 }, o.n)
+    let seconds = seconds_since(start)
+    let (cpu, peak) = usage()
+    print_last(std.json.encode(Sent { seconds, cpu: cpu - used, peak, lag_ms: late.to_f64() / 1e6 }))
+}
+
+/// Adds the jobs from `from` up to `end`. Returns how late the latest was, in nanoseconds.
+fn send(o: Opts, from: u64, end: u64) -> u64 needs { systole.Client, std.Log, std.tasks.Tasks, std.sys.Clock } {
+    let at = std.sync.Atomic.new<u64>(from)
+    let latest = std.sync.Mutex.new<u64>(0)
+    let start = std.sys.Clock.now()
+    scope {
+        let lanes = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..o.c { lanes.push_linear(fork { send_lane(o, at, latest, start, end) }) }
+        Vec.drain_with(move lanes) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Mutex.into_inner(move latest)
+}
+
+fn send_lane(o: Opts, at: std.sync.Atomic<u64>, latest: std.sync.Mutex<u64>, start: u64, end: u64) needs { systole.Client, std.Log, std.sys.Clock } {
+    let data = padding(o.pad)
+    loop {
+        let first = at.fetch_add(o.batch, .Relaxed)
+        if first >= end { return }
+        if o.rate > 0 {
+            let due = start + first * 1_000 * MS / o.rate
+            let now = std.sys.Clock.now()
+            if now < due { std.sys.Clock.sleep(std.time.nanos(due - now)) }
+            let late = std.sys.Clock.now().saturating_sub(due)
+            latest.with { mut most => if late > most { most = late } }
+        }
+        let sent = now_us()
+        let jobs = [ systole.NewJob.new(QUEUE.clone(), QUEUE.clone(), Item { id: first + i, sent, data: data.clone() }) for i in 0..o.batch ]
+        let outcome = if o.batch == 1 { add_one(jobs[0]) } else { add_all(jobs) }
+        if outcome is .Err(error) { std.Log.error("$error") }
+    }
+}
+
+fn add_one(job: systole.NewJob) -> Result<(), systole.Error> needs { systole.Client } {
+    let added = try systole.Client.enqueue(job)
+    match move added {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(error),
+    }
+}
+
+/// The client checks that there is an answer for each.
+fn add_all(jobs: Vec<systole.NewJob>) -> Result<(), systole.Error> needs { systole.Client } {
+    let added = try systole.Client.enqueue_many(jobs)
+    match move added {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(error),
+    }
+}
+
+fn padding(length: u64) -> str { std.text.join([ "x" for _ in 0..length ], "") }
+
+fn main() fails { systole.Error, std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, Fatal, Usage } {
+        let o = std.json.decode<Opts>(std.sys.Env.arg(0) ?? "")?
+        let config = systole.Config { url: "http://127.0.0.1:${o.port}", token: .Some(o.token.clone()) }
+        let timed_from = if o.rate == 0 { o.n } else { o.warm }
+        provide { http.Client.Reactor(systole.http_config()), systole.Client.Live(config), Tally.Live(o.n, o.pad, timed_from), Bench.Live, Bench.Handlers } {
+            if o.role == "work" { work(o)? } else { put(o) }
+        }
+    }
+}

@@ -1,0 +1,698 @@
+/// The worker: claims jobs, runs their handlers and tells the server how they went.
+namespace systole
+
+const MAX_QUEUES: u64 = 100
+/// The threads of a worker besides those of its jobs, with some to spare.
+const OTHER_THREADS: u64 = 16
+const MAX_BATCH_BYTES: u64 = 8_388_608 // Half of what the server takes.
+/// The timer looks at least this often while there are jobs.
+const TICK: u64 = 250_000_000
+/// How often `run` looks whether the worker has ended without a signal.
+const SIGNAL_TICK: u64 = 100_000_000
+
+/// Claims jobs and runs their handlers.
+///
+/// It never claims more jobs than it has free places. Delivery is at least once: a worker that dies or
+/// loses its network makes its job run again, so use `job.info.id` to make a repeat harmless.
+///
+/// Every job has three threads: one for the handler, one that can cut it off and one for heartbeats. A
+/// handler that never returns keeps its job and the worker. A trap in a handler ends the whole program, and its jobs run
+/// again once their leases end.
+pub struct Worker {
+    pub queues: Vec<str>
+    /// How many jobs run at the same time.
+    pub concurrency: u64 = 10
+    /// What the dashboard shows. A random name if left empty.
+    pub name: str = ""
+    /// How long the server waits for a sign of life before it gives a job to another worker, 1 s to 1 h.
+    pub lease_ms: u64 = 30_000
+    /// How often to look for jobs when no event says that there are any.
+    pub poll_ms: u64 = 15_000
+    /// How long running jobs may take to finish once the worker stops.
+    pub shutdown_timeout_ms: u64 = 25_000
+    /// How long a handler that was told to stop may go on before its waits are cancelled.
+    pub stop_grace_ms: u64 = 3_000
+}
+
+/// Works until the program gets SIGINT or SIGTERM, then stops cleanly. See [[Worker.run_until]]. A
+/// second signal ends the program at once, and its jobs run again when their leases end.
+///
+/// Call it before the program starts threads of its own, because they could take the signal.
+pub fn Worker.run(worker: Worker) needs { Client, Handlers, std.Log, std.tasks.Tasks, std.sys.Signals } fails { Error, std.sys.IoError } {
+    check_worker(worker, Handlers.names())?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    let over = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move over)
+    let (outcome, closed) = scope {
+        let working = fork { work_until(worker, stop, over) }
+        wait_for_signal(signals, over)
+        // Nobody watches for signals from here on, so the next one does what it does to any program.
+        let closed = try std.sys.SignalWatcher.close(move signals)
+        stop.notify_all()
+        (std.tasks.Task.join_ok(move working), closed)
+    }
+    if outcome is .Err(error) { fail error.clone() }
+    if closed is .Err(error) { fail error.clone() }
+}
+
+/// Sets `over` when the worker has ended, whatever the reason.
+priv fn work_until(worker: Worker, stop: std.sync.WaitFlag, over: std.sync.WaitFlag) -> Result<(), Error> needs { Client, Handlers, std.Log, std.tasks.Tasks } {
+    let outcome = try worker.run_until(stop)
+    over.notify_all()
+    outcome
+}
+
+/// Returns on a signal, and when the worker ends without one.
+priv fn wait_for_signal(signals: std.sys.SignalWatcher, over: std.sync.WaitFlag) needs { std.sys.Signals, std.Log } {
+    while !over.is_set() {
+        let got = try std.sys.Signals.wait(signals, .Some(SIGNAL_TICK))
+        if got is .Err(_) { std.Log.error("can't wait for signals, so the worker stops") }
+        if !(got is .Ok(.None)) { return }
+    }
+}
+
+/// Works until `stop` is set, then stops cleanly: it claims nothing more, gives running handlers
+/// `shutdown_timeout_ms` to finish, then tells them to stop, and gives back what isn't done. A job
+/// that is given back doesn't lose an attempt.
+///
+/// Set it with `stop.notify_all()` from another task. Cancelling the scope this runs in cuts off the
+/// requests that give the jobs back, and those then wait for their leases to end.
+pub fn Worker.run_until(worker: Worker, stop: std.sync.WaitFlag) needs { Client, Handlers, std.Log, std.tasks.Tasks } fails { Error } {
+    check_worker(worker, Handlers.names())?
+    let name = if worker.name == "" { "worker-${hex32(Client.random())}" } else { worker.name.clone() }
+    let board = std.sync.Shared.new_mutex(Board { concurrency: worker.concurrency, grace: ms_to_ns(worker.stop_grace_ms) })
+    defer std.sync.Shared.release_mutex(move board)
+    let todo = std.sync.Channel.unbounded<Delivery>()
+    defer std.sync.Channel.release(move todo)
+    let beats = std.sync.Channel.unbounded<u64>()
+    defer std.sync.Channel.release(move beats)
+    let results = std.sync.Channel.unbounded<Item>()
+    defer std.sync.Channel.release(move results)
+    let claim_bell = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move claim_bell)
+    let timer_bell = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move timer_bell)
+    let over_bell = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move over_bell)
+    let quiet_bell = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move quiet_bell)
+    let cuts = Vec.new_linear<std.sync.Channel<Watch>>()
+    defer Vec.drain_with(move cuts) { move c => std.sync.Channel.release(move c) }
+    let answers = Vec.new_linear<std.sync.Channel<Result<(), Error>>>()
+    defer Vec.drain_with(move answers) { move c => std.sync.Channel.release(move c) }
+    for _ in 0..worker.concurrency {
+        cuts.push_linear(std.sync.Channel.unbounded<Watch>())
+        answers.push_linear(std.sync.Channel.unbounded<Result<(), Error>>())
+    }
+    run_threads(worker, Desk {
+        queues: worker.queues.clone(), name, lease_ms: worker.lease_ms, poll_ms: worker.poll_ms, board, todo, beats, results, claim_bell,
+        timer_bell, over_bell, quiet_bell, cuts, answers,
+    }, stop)
+}
+
+priv fn run_threads(worker: Worker, desk: Desk, stop: std.sync.WaitFlag) needs { Client, Handlers, std.Log, std.tasks.Tasks } {
+    scope {
+        let lanes = fork { run_lanes(desk, worker.concurrency) }
+        let beating = fork { run_beaters(desk, worker.concurrency) }
+        let timing = fork { run_timer(desk) }
+        let sending = fork { send_results(desk) }
+        let claiming = fork { claim_jobs(desk) }
+        let listening = fork { listen(desk) }
+        let _ = stop.wait_cancel(.None)
+        stop_claiming(desk)
+        ring(desk.quiet_bell)
+        std.tasks.Task.join_ok(move listening)
+        // An open wait ends by itself after a few seconds, and what it brings is given back.
+        std.tasks.Task.join_ok(move claiming)
+        finish_jobs(desk, worker)
+        close_channels(desk)
+        std.tasks.Task.join_ok(move lanes)
+        std.tasks.Task.join_ok(move beating)
+        std.tasks.Task.join_ok(move timing)
+        std.tasks.Task.join_ok(move sending)
+    }
+}
+
+priv fn run_lanes(desk: Desk, count: u64) needs { Client, Handlers, std.Log, std.tasks.Tasks } {
+    scope {
+        let lanes = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for lane in 0..count { lanes.push_linear(fork { run_lane(desk, lane) }) }
+        Vec.drain_with(move lanes) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn run_beaters(desk: Desk, count: u64) needs { Client, std.tasks.Tasks } {
+    scope {
+        let beaters = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..count { beaters.push_linear(fork { send_beats(desk) }) }
+        Vec.drain_with(move beaters) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn check_worker(worker: Worker, handlers: Vec<str>) needs { std.tasks.Tasks } fails { Error } {
+    let bad: Option<str> = .None
+    let n = worker.queues.len()
+    if n == 0 || n > MAX_QUEUES { bad = .Some("a worker needs 1 to $MAX_QUEUES queues, not $n") }
+    if handlers.is_empty() { bad = .Some("a worker needs at least one handler") }
+    if worker.concurrency == 0 { bad = .Some("the concurrency must be at least 1") }
+    if worker.lease_ms < 1_000 || worker.lease_ms > 3_600_000 { bad = .Some("the lease must be 1 s to 1 h, not ${worker.lease_ms} ms") }
+    if worker.poll_ms == 0 { bad = .Some("the poll time must not be 0") }
+    if worker.poll_ms > MAX_DELAY_MS || worker.shutdown_timeout_ms > MAX_DELAY_MS || worker.stop_grace_ms > MAX_DELAY_MS {
+        bad = .Some("a worker's times must be at most ten years")
+    }
+    if bad is .Some(reason) { fail Error.Invalid { reason: reason.clone() } }
+    for queue in worker.queues { check_name("queue", queue, MAX_NAME)? }
+    if worker.name != "" { check_name("worker name", worker.name, MAX_NAME)? }
+    let threads = worker.concurrency.saturating_mul(3).saturating_add(OTHER_THREADS)
+    if threads > std.tasks.Tasks.carrier_limit() {
+        fail Error.Invalid { reason: "a concurrency of ${worker.concurrency} needs $threads threads, and this program can have ${std.tasks.Tasks.carrier_limit()}" }
+    }
+}
+
+// ── What the threads share ─────────────────────────────────────────────────────────────────
+
+/// Borrowed from [[Worker.run_until]], because a thread can't borrow a struct that owns channels.
+priv struct Desk {
+    queues: Vec<str>
+    name: str
+    lease_ms: u64
+    poll_ms: u64
+    board: view std.sync.Shared<std.sync.Mutex<Board>>
+    /// Jobs for the lanes.
+    todo: view std.sync.Channel<Delivery>
+    /// The serials of jobs whose heartbeat is due.
+    beats: view std.sync.Channel<u64>
+    /// Results for the server.
+    results: view std.sync.Channel<Item>
+    // A bell has room for one ring, because a second one would say nothing new.
+    claim_bell: view std.sync.Channel<bool>
+    timer_bell: view std.sync.Channel<bool>
+    over_bell: view std.sync.Channel<bool>
+    quiet_bell: view std.sync.Channel<bool>
+    /// One of each per lane.
+    cuts: view Vec<std.sync.Channel<Watch>>
+    answers: view Vec<std.sync.Channel<Result<(), Error>>>
+}
+
+/// What the watcher of a handler hears.
+@derive(Copy)
+priv struct Watch { serial: u64, cut: bool }
+
+/// A result on its way to the server.
+priv struct Item {
+    lane: u64
+    serial: u64
+    id: str
+    lease: str
+    result: str
+    /// An earlier request with it got no answer.
+    unsure: bool = false
+    /// The server refused a whole batch with it. Send it by itself, to find the culprit.
+    alone: bool = false
+}
+
+/// Ends every thread that waits for something to do.
+priv fn close_channels(desk: Desk) {
+    desk.todo.close()
+    desk.beats.close()
+    desk.results.close()
+    desk.timer_bell.close()
+}
+
+priv fn ring(bell: std.sync.Channel<bool>) { let _ = bell.try_send(true) }
+
+priv fn hex32(value: u64) -> str {
+    let out = ""
+    for i in 0..8 {
+        let digit = (value >> (i * 4)) & 15
+        out.push(HEX_LOWER[digit..digit + 1])
+    }
+    out
+}
+
+const HEX_LOWER: str = "0123456789abcdef"
+
+// ── Handlers ───────────────────────────────────────────────────────────────────────────────
+
+priv fn run_lane(desk: Desk, lane: u64) needs { Client, Handlers, std.Log, std.tasks.Tasks } {
+    loop {
+        let delivery = desk.todo.recv() catch { std.sync.ChannelClosed {} => return }
+        let serial = delivery.serial
+        look_after(desk, lane, move delivery)
+        let over = desk.board.with_mutex { mut b =>
+            forget_job(mut b, serial)
+            b.stopping && b.entries.is_empty()
+        }
+        ring(desk.claim_bell)
+        if over { ring(desk.over_bell) }
+    }
+}
+
+priv fn enter(desk: Desk, serial: u64, lane: u64) -> bool { desk.board.with_mutex { mut b => handler_starts(mut b, serial, lane) } }
+
+priv fn leave(desk: Desk, serial: u64) { desk.board.with_mutex { mut b => handler_ends(mut b, serial) } }
+
+/// Cancels the handler's scope if the timer says so before the handler is over.
+priv fn watch(cuts: std.sync.Channel<Watch>, serial: u64, token: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    loop {
+        let heard = cuts.recv() catch { std.sync.ChannelClosed {} => return }
+        // Something may be left over from an earlier job.
+        if heard.serial != serial { continue }
+        if !heard.cut { return }
+        token.cancel()
+    }
+}
+
+// ── Heartbeats ─────────────────────────────────────────────────────────────────────────────
+
+/// Decides when heartbeats are due and leases end. It never waits for the server, so it's always on
+/// time.
+priv fn run_timer(desk: Desk) needs { Client, std.Log } {
+    loop {
+        let now = Client.now()
+        let due = desk.board.with_mutex { mut b => tick(mut b, now) }
+        for serial in due.beats { let _ = desk.beats.send(serial) }
+        for cut in due.cuts { let _ = desk.cuts[cut.lane].send(Watch { serial: cut.serial, cut: true }) }
+        for id in due.stuck { std.Log.error("job $id: the handler did not stop in time. The worker waits for it") }
+        let rest = match due.at {
+            .Some(at) => at_most(at.saturating_sub(now), TICK),
+            .None => TICK * 4,
+        }
+        if desk.timer_bell.recv_timeout(if rest == 0 { 1 } else { rest }) is .Err(.Closed) { return }
+    }
+}
+
+/// Sends one heartbeat at a time. There is a thread like this for every place of the worker, so a
+/// heartbeat never waits for the answer to another job's.
+priv fn send_beats(desk: Desk) needs { Client } {
+    loop {
+        let serial = desk.beats.recv() catch { std.sync.ChannelClosed {} => return }
+        let asked_at = Client.now()
+        let due = desk.board.with_mutex { mut b => begin_beat(mut b, serial, asked_at) }
+        if due is .Some(beat) {
+            let sent = try heartbeat(desk.board, beat, .None)
+            let now = Client.now()
+            desk.board.with_mutex { mut b => beat_over(mut b, serial, asked_at, now, sent.is_ok()) }
+        }
+        ring(desk.timer_bell)
+    }
+}
+
+// ── Claims ─────────────────────────────────────────────────────────────────────────────────
+
+@derive(std.Json)
+priv struct ClaimBody { queues: Vec<str>, limit: u64, worker: str, lease_ms: u64 }
+@derive(std.Json)
+priv struct ClaimAnswer { @std.Json(raw: true) jobs: str }
+
+priv fn claim_jobs(desk: Desk) needs { Client, std.Log } {
+    let claims = new_claims(desk.poll_ms, desk.lease_ms)
+    loop {
+        let now = Client.now()
+        let move_now = desk.board.with_mutex { mut b => next_move(mut claims, mut b, now) }
+        match move_now {
+            .Stop => return,
+            .Rest { until } => {
+                let rest = match until {
+                    .Some(at) => at.saturating_sub(now) + 1,
+                    .None => TICK * 4,
+                }
+                let _ = desk.claim_bell.recv_timeout(rest)
+            },
+            .Claim { limit, wait } => claim_once(desk, mut claims, limit, wait),
+        }
+    }
+}
+
+priv fn claim_once(desk: Desk, mut claims: Claims, limit: u64, wait: bool) needs { Client, std.Log } {
+    let asked_at = Client.now()
+    let path: str = if wait { "/v1/next" } else { "/v1/claim" }
+    // Not repeated at once: if the answer got lost, its jobs are leased until the lease ends.
+    let req = Request { timeout_ms: at_most(desk.lease_ms, 10_000), ..post_json(path, claim_body(desk, limit)) }
+    let answer = try claimed_by(req)
+    let (now, random) = (Client.now(), Client.random())
+    match move answer {
+        .Ok(jobs) => {
+            let got = deliver(desk, jobs, asked_at, .None)
+            desk.board.with_mutex { mut b => claim_answered(mut claims, mut b, now, wait, got, limit, random) }
+        },
+        .Err(error) => {
+            let report = desk.board.with_mutex { mut b => claim_failed(mut claims, mut b, now, wait, error, random) }
+            if report { std.Log.error(error.text()) }
+        },
+    }
+}
+
+priv fn claim_body(desk: Desk, limit: u64) -> ClaimBody {
+    ClaimBody { queues: desk.queues.clone(), limit, worker: desk.name.clone(), lease_ms: desk.lease_ms }
+}
+
+priv fn claimed_by(req: Request) -> Vec<Arrived> needs { Client } fails { Error } {
+    let answer = read_answer<ClaimAnswer>(req, once(req)?)?
+    read_jobs(answer.jobs) catch { bad => fail unreadable(call_name(req), bad) }
+}
+
+/// One element of a claim's answer.
+priv enum Arrived {
+    Whole(Claimed)
+    /// We can't read it, but we can tell the server so.
+    Broken { stub: Stub, problem: str }
+    Lost { problem: str }
+}
+
+@derive(std.Json)
+priv struct Stub { id: str, lease: str, @std.Json(omit_empty: true) on_lost: Option<OnLost> = .None }
+
+/// Reads each job by itself, so that one that can't be read leaves the others alone.
+priv fn read_jobs(text: str) -> Vec<Arrived> fails { std.json.Bad } {
+    let jobs: Vec<Arrived> = []
+    let list = std.json.Cursor.new(std.bytes.of_str(text))
+    while list.next_elem()? is .Some(one) {
+        let whole = try one.decode<Claimed>()
+        match move whole {
+            .Ok(claimed) => jobs.push(Arrived.Whole(claimed)),
+            .Err(bad) => {
+                let problem = mismatch("the job that the server sent", bad).text()
+                let stub = try one.decode<Stub>()
+                match move stub {
+                    .Ok(stub) => jobs.push(Arrived.Broken { stub, problem }),
+                    .Err(_) => jobs.push(Arrived.Lost { problem }),
+                }
+            },
+        }
+    }
+    jobs
+}
+
+/// Gives claimed jobs to the lanes. Heartbeats start now, whether a lane is free or not. With `refill`,
+/// the completion that brought them is over in the same moment, so that the claims never see a free
+/// place that is already taken. Returns how many jobs there were.
+priv fn deliver(desk: Desk, jobs: Vec<Arrived>, asked_at: u64, refill: Option<bool>) -> u64 needs { Client, std.Log } {
+    let received_at = Client.now()
+    let lease_ns = ms_to_ns(desk.lease_ms)
+    let ready: Vec<Delivery> = []
+    for one in jobs {
+        match one {
+            .Whole(claimed) => ready.push(Delivery { serial: 0, claimed: claimed.clone(), received_at }),
+            .Broken { stub, problem } => ready.push(Delivery { serial: 0, claimed: unread(stub), received_at, problem: problem.clone() }),
+            // Its lease ends by itself.
+            .Lost { problem } => std.Log.error(problem),
+        }
+    }
+    desk.board.with_mutex { mut b =>
+        for one in mut ready {
+            let keeps = one.claimed.on_lost is .Some(.Hold)
+            one.serial = take_job(mut b, one.claimed.id, one.claimed.lease, lease_ns, keeps, asked_at)
+        }
+        if refill is .Some(more) { end_refill(mut b, more) }
+    }
+    for one in ready { let _ = desk.todo.send(one.clone()) }
+    ring(desk.timer_bell)
+    jobs.len()
+}
+
+priv fn unread(stub: Stub) -> Claimed {
+    Claimed {
+        id: stub.id.clone(), lease: stub.lease.clone(), on_lost: stub.on_lost, queue: "", name: "", payload: "null", attempt: 0,
+        max_attempts: 0, lease_until: 0, steps: [], signals: [],
+    }
+}
+
+// ── Results ────────────────────────────────────────────────────────────────────────────────
+
+@derive(std.Json)
+priv struct Completion { id: str, lease: str, @std.Json(raw: true) result: str }
+@derive(std.Json)
+priv struct CompleteBody { jobs: Vec<Completion>, @std.Json(omit_empty: true) claim: Option<ClaimBody> = .None }
+@derive(std.Json)
+priv struct Verdict { ok: bool = false, @std.Json(omit_empty: true) error: Option<Refusal> = .None }
+@derive(std.Json)
+priv struct CompleteAnswer { results: Vec<Verdict>, @std.Json(raw: true) jobs: str = "null" }
+
+/// Hands over a result and waits until the server has answered, or a try got no answer and the lease
+/// has ended.
+priv fn complete(desk: Desk, lane: u64, move item: Item) -> Result<(), Error> {
+    let _ = desk.results.send(item)
+    desk.answers[lane].recv() catch { _ => return .Err(Error.Stopped(.Shutdown)) }
+}
+
+/// Sends results in batches without ever waiting to fill one: whatever finishes while a request is out
+/// goes with the next. If there may be more jobs, the same request asks for as many new ones.
+priv fn send_results(desk: Desk) needs { Client, std.Log } {
+    let waiting: Vec<Item> = []
+    let failures: u64 = 0
+    loop {
+        if waiting.is_empty() { waiting.push(desk.results.recv() catch { std.sync.ChannelClosed {} => return }) }
+        let _ = desk.results.drain(mut waiting)
+        let batch = take_batch(mut waiting)
+        let unsure = for item in batch { if item.unsure { break true } } else { false }
+        let refill = desk.board.with_mutex { mut b => begin_refill(mut b, batch.len(), unsure) }
+        let asked_at = Client.now()
+        let answer = try send_batch(desk, batch, refill)
+        if refill && answer is .Err(error) {
+            let refused = is_permanent(error) || error.code() is .Some(.Forbidden)
+            let old = error.code() is .Some(.Invalid)
+            desk.board.with_mutex { mut b =>
+                if old { b.can_refill = false } // Before 0.4.
+                end_refill(mut b, true)
+            }
+            ring(desk.claim_bell)
+            if refused { answer = try send_batch(desk, batch, false) }
+        } else if refill && answer is .Ok(good) {
+            take_refill(desk, good, batch.len(), asked_at)
+        }
+        match move answer {
+            .Ok(good) => {
+                failures = 0
+                for i in 0..batch.len() { reply(desk, batch[i], judge(desk, batch[i], good.results[i])) }
+            },
+            .Err(error) => {
+                let back = not_saved(desk, batch, error)
+                if back.is_empty() { continue }
+                for item in waiting { back.push(item.clone()) }
+                waiting = back
+                if !worth_repeating(error, true) { continue }
+                if was_cut(error) || !Client.pause(backoff(failures, 100, 2_000, Client.random())) {
+                    // The scope was cancelled, so nothing gets through any more. The leases end by themselves.
+                    for item in waiting { reply(desk, item, .Err(Error.NoAnswer { sent: item.unsure, reason: CANCELLED, call: "POST /v1/complete" })) }
+                    waiting = []
+                }
+                failures += 1
+            },
+        }
+    }
+}
+
+priv fn reply(desk: Desk, item: Item, move answer: Result<(), Error>) { let _ = desk.answers[item.lane].send(answer) }
+
+priv fn gone_for(desk: Desk, item: Item) -> Option<StopReason> {
+    let serial = item.serial
+    desk.board.with_mutex { mut b =>
+        let .Some(i) = find_job(b, serial) else { return .Some(.LeaseLost) }
+        b.entries[i].gone
+    }
+}
+
+/// The jobs that came with a completion. They have their places before the finished ones give up theirs.
+priv fn take_refill(desk: Desk, answer: CompleteAnswer, count: u64, asked_at: u64) needs { Client, std.Log } {
+    let all_saved = for r in answer.results { if !r.ok { break false } } else { true }
+    let jobs = if answer.jobs == "null" { Option<Vec<Arrived>>.None } else {
+        let read = try read_jobs(answer.jobs)
+        match move read {
+            .Ok(jobs) => Option<Vec<Arrived>>.Some(jobs),
+            .Err(bad) => {
+                // The results are saved all the same.
+                std.Log.error(unreadable("POST /v1/complete", bad).text())
+                Option<Vec<Arrived>>.None
+            },
+        }
+    }
+    let got = jobs ?? []
+    // Without an answer to the claim, an ordinary one has to find out.
+    let _ = deliver(desk, got, asked_at, .Some(!all_saved || jobs.is_none() || got.len() >= count))
+    ring(desk.claim_bell)
+}
+
+/// What the server said about one result.
+priv fn judge(desk: Desk, item: Item, verdict: Verdict) -> Result<(), Error> {
+    let call = "POST /v1/complete"
+    match verdict {
+        Verdict { ok: true, error: .None } => .Ok(()),
+        Verdict { ok: false, error: .Some(refusal) } => {
+            // After a lost answer, a refusal within the lease means that the first request got through.
+            if item.unsure && refusal.code == "lease_lost" && gone_for(desk, item).is_none() { return .Ok(()) }
+            .Err(Error.Refused { code: code_named(refusal.code), status: 200, message: refusal.message.clone(), call })
+        },
+        _ => .Err(Error.BadAnswer { status: 200, reason: "a result is neither saved nor refused", call }),
+    }
+}
+
+/// Nothing is known to be saved. Returns what to send again.
+priv fn not_saved(desk: Desk, batch: Vec<Item>, error: Error) -> Vec<Item> {
+    let again: Vec<Item> = []
+    let repeat = worth_repeating(error, true)
+    for item in batch {
+        let unsure = item.unsure || error.outcome_unknown()
+        if repeat {
+            // Fencing makes the repeat safe.
+            match gone_for(desk, item) {
+                .None => again.push(Item { unsure, ..item.clone() }),
+                .Some(reason) => reply(desk, item, .Err(Error.Stopped(reason))),
+            }
+        } else if batch.len() == 1 {
+            reply(desk, item, .Err(if item.unsure && !is_permanent(error) { after_unknown(error.clone()) } else { error.clone() }))
+        } else {
+            again.push(Item { unsure, alone: true, ..item.clone() })
+        }
+    }
+    again
+}
+
+priv fn take_batch(mut waiting: Vec<Item>) -> Vec<Item> {
+    let batch: Vec<Item> = []
+    let bytes: u64 = 0
+    for item in waiting {
+        bytes += item.result.len() + 200
+        if !batch.is_empty() && (item.alone || batch.len() == MAX_BATCH || bytes > MAX_BATCH_BYTES) { break }
+        batch.push(item.clone())
+        if item.alone { break }
+    }
+    let rest: Vec<Item> = []
+    for i in batch.len()..waiting.len() { rest.push(waiting[i].clone()) }
+    waiting = rest
+    batch
+}
+
+priv fn send_batch(desk: Desk, batch: Vec<Item>, refill: bool) -> CompleteAnswer needs { Client } fails { Error } {
+    let jobs: Vec<Completion> = []
+    for item in batch { jobs.push(Completion { id: item.id.clone(), lease: item.lease.clone(), result: item.result.clone() }) }
+    let claim = if refill { Option<ClaimBody>.Some(claim_body(desk, batch.len())) } else { Option<ClaimBody>.None }
+    let req = Request { timeout_ms: at_most(desk.lease_ms / 2, 10_000), ..post_json("/v1/complete", CompleteBody { jobs, claim }) }
+    let answer = read_answer<CompleteAnswer>(req, once(req)?)?
+    all_of(req, answer.results.len(), batch.len())?
+    answer
+}
+
+// ── Events ─────────────────────────────────────────────────────────────────────────────────
+
+@derive(std.Json)
+priv struct ReadyEvent { queue: str }
+@derive(std.Json)
+priv struct CancelledEvent { id: str }
+
+/// Follows the events until the quiet bell rings.
+priv fn listen(desk: Desk) needs { Client, std.Log, std.tasks.Tasks } {
+    scope {
+        let token = std.tasks.scope_token()
+        let watching = fork { cancel_after(desk.quiet_bell, token) }
+        follow_events(desk)
+        std.tasks.Task.join_ok(move watching)
+    }
+}
+
+priv fn cancel_after(bell: std.sync.Channel<bool>, token: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    let _ = bell.recv() catch { std.sync.ChannelClosed {} => true }
+    token.cancel()
+}
+
+/// Keeps one event stream open until its scope is cancelled. An event is a hint: the regular claims
+/// and heartbeats cover one that gets lost.
+priv fn follow_events(desk: Desk) needs { Client, std.Log } {
+    let path = events_path(desk.queues)
+    let failures: u64 = 0
+    loop {
+        let opened_at = Client.now()
+        let ended = try follow_stream(desk, path)
+        if std.tasks.scope_cancelled() { return }
+        if ended is .Err(error) && failures == 0 { std.Log.error(error.text()) } // Once per outage.
+        // A server that accepts and then hangs up must not reset the wait.
+        let lasted = Client.now().saturating_sub(opened_at) > 5_000 * MS
+        if lasted { failures = 0 }
+        if !Client.pause(backoff(failures, 250, 15_000, Client.random())) { return }
+        failures += 1
+    }
+}
+
+priv fn follow_stream(desk: Desk, path: str) needs { Client } fails { Error } {
+    let stream = Client.open_events(path)?
+    defer Client.close_events(move stream)
+    look(desk) // Events may have passed while there was no stream.
+    while Client.next_event(mut stream)? is .Some(event) { on_event(desk, event) }
+}
+
+priv fn on_event(desk: Desk, event: http.SseEvent) {
+    match event.event {
+        "refresh" => look(desk),
+        "ready" => {
+            let ready = try std.json.decode<ReadyEvent>(event.data)
+            if ready is .Ok(r) && desk.queues.contains(r.queue) { look(desk) }
+        },
+        "cancelled" => {
+            let cancelled = try std.json.decode<CancelledEvent>(event.data)
+            if cancelled is .Ok(c) {
+                desk.board.with_mutex { mut b => beat_soon(mut b, c.id) }
+                ring(desk.timer_bell)
+            }
+        },
+        _ => (),
+    }
+}
+
+/// There may be work.
+priv fn look(desk: Desk) {
+    desk.board.with_mutex { mut b => b.may_have_work = true }
+    ring(desk.claim_bell)
+}
+
+/// The server splits the list at commas after it has decoded it, so it can't take a name with one, and
+/// it takes about 8 KB. Without a list it sends the events of every queue.
+priv fn events_path(queues: Vec<str>) -> str {
+    let list: Vec<str> = []
+    for queue in queues {
+        if queue.contains(",") { return "/v1/events" }
+        list.push(percent_encode(queue))
+    }
+    let joined = std.text.join(list, ",")
+    if joined.len() > 7_000 { "/v1/events" } else { "/v1/events?queues=$joined" }
+}
+
+// ── Stopping ───────────────────────────────────────────────────────────────────────────────
+
+priv fn stop_claiming(desk: Desk) {
+    desk.board.with_mutex { mut b => b.stopping = true }
+    ring(desk.claim_bell)
+}
+
+/// Waits until every job is done or given back. Once the scope is cancelled no result gets through, so
+/// the handlers are told at once.
+priv fn finish_jobs(desk: Desk, worker: Worker) needs { Client } {
+    let until = Client.now().saturating_add(ms_to_ns(worker.shutdown_timeout_ms))
+    while !std.tasks.scope_cancelled() && Client.now() < until {
+        // Nothing wakes this wait when the scope is cancelled.
+        if all_done_within(desk, at_most(until.saturating_sub(Client.now()), TICK) / MS + 1) { return }
+    }
+    let now = Client.now()
+    desk.board.with_mutex { mut b => interrupt_all(mut b, now) }
+    ring(desk.timer_bell)
+    // Time to stop, to be cut off, and to tell the server.
+    if all_done_within(desk, worker.stop_grace_ms + 2_000) { return }
+    loop {
+        // Only a handler that doesn't return, or a server that doesn't answer, gets here.
+        let later = Client.now()
+        desk.board.with_mutex { mut b => give_up(mut b, later) }
+        if all_done_within(desk, 1_000) { return }
+    }
+}
+
+priv fn all_done_within(desk: Desk, ms: u64) -> bool needs { Client } {
+    let until = Client.now().saturating_add(ms_to_ns(ms))
+    loop {
+        let done = desk.board.with_mutex { mut b => b.entries.is_empty() }
+        if done { return true }
+        let now = Client.now()
+        if now >= until { return false }
+        let _ = desk.over_bell.recv_timeout(until - now)
+    }
+}

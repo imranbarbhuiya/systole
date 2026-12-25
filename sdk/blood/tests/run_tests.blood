@@ -1,0 +1,80 @@
+/// `Worker.run`, with a signal that the test raises.
+namespace systole_tests
+
+/// SIGTERM arrives once somebody notes `raise`.
+layer Raised: std.sys.Signals needs { std.sys.Signals, std.sys.Clock, World } {
+    fn wait(_w: std.sys.SignalWatcher, _timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        if count_notes("raise") > 0 { return .Some(.Term) }
+        std.sys.Clock.sleep(std.time.millis(10))
+        .None
+    }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        World.note("signals are let through")
+        std.sys.Signals.close(move w)?
+    }
+    ..
+}
+
+/// Notes how `run` ended.
+fn run_it(worker: systole.Worker) needs { Parts, std.sys.Signals } {
+    let ended = try run_or_say(worker)
+    World.note(if ended is .Err(error) { "run failed: ${error.what}" } else { "run ended" })
+}
+
+fn run_or_say(worker: systole.Worker) needs { Parts, std.sys.Signals } fails { Wrong } {
+    worker.run() catch {
+        systole.Error.Invalid { reason } => fail Wrong { what: reason },
+        _ => fail Wrong { what: "for another reason" },
+    }
+}
+
+fn refuses_a_bad_setting() needs { Parts, std.sys.Signals } fails { Wrong } {
+    run_it(systole.Worker { queues: ["q"], concurrency: 0 })
+    check(has_note("run failed", "the concurrency must be at least 1"), "a bad setting was taken: ${World.notes()}")?
+}
+
+fn returns_without_a_signal() needs { Parts, std.sys.Signals } fails { Wrong } {
+    scope {
+        let token = std.tasks.scope_token()
+        let watching = fork { cancel_when_noted("sent /v1/next", 1, token) }
+        run_it(systole.Worker { queues: ["q"] })
+        let _ = std.tasks.Task.join_ok(move watching)
+    }
+    check(count_notes("run ended") == 1, "it did not end with its scope: ${World.notes()}")?
+}
+
+/// The first signal stops the worker, which still has a job then. Nobody may hold back a second one.
+fn lets_the_second_signal_through() needs { Parts, std.sys.Signals } fails { Wrong } {
+    let id = add(Work.Job.listen("q"))?
+    scope {
+        let raising = fork { raise_when_it_runs(id) }
+        run_it(systole.Worker { queues: ["q"], shutdown_timeout_ms: 1_000 })
+        std.tasks.Task.join_ok(move raising)
+    }
+    let order: Vec<str> = []
+    for note in World.notes() { if note.starts_with("signals") || note.starts_with("told") || note.starts_with("run") { order.push(note.clone()) } }
+    check(order == ["signals are let through", "told $id the worker is shutting down", "run ended"], "in the wrong order: $order")?
+}
+
+fn raise_when_it_runs(id: str) needs { Parts } {
+    let started = try noted("start listen $id", 1)
+    World.note(if started is .Err(error) { "raise after ${error.what}" } else { "raise" })
+}
+
+fn runs() needs { Parts, std.sys.Signals } fails { Wrong } {
+    refuses_a_bad_setting()?
+    World.reset()
+    returns_without_a_signal()?
+    World.reset()
+    lets_the_second_signal_through()?
+}
+
+test "run ends on a bad setting, on a signal and with its scope" {
+    provide { std.sys.Host } {
+        let server = start(server_program())?
+        defer stop_server(move server)
+        provide { Rig, http.Client.Reactor(systole.http_config()), systole.Client.Live(config_of(server)), Faulty } {
+            provide { std.sys.Signals.Test } { provide { Raised } { explained(try runs())? } }
+        }
+    }
+}

@@ -1,0 +1,8 @@
+/// The client and worker for Systole, a background job server.
+Package {
+    name: "systole"
+    version: "0.4.0"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,20 @@
+namespace systole_tests
+
+/// `example` compiles, so whatever is copied from there does too.
+test "the examples of the README are the ones in example" {
+    provide { std.sys.Host } {
+        let readme = std.sys.Fs.read_text("sdk/blood/README.md")?
+        let main = std.sys.Fs.read_text("sdk/blood/example/main.blood")?
+        let more = std.sys.Fs.read_text("sdk/blood/example/more.blood")?
+        let apart = std.sys.Fs.read_text("sdk/blood/example/apart/main.blood")?.replace("mail.Mail.", "Mail.")
+        let compared: u64 = 0
+        for part in readme.split("```blood\n") {
+            let text = part.split("```").get(0) ?? ""
+            // What comes before the first example, and the package file.
+            if text.starts_with("#") || text.starts_with("Package") { continue }
+            assert main == text || more.contains(text) || apart.contains(text)
+            compared += 1
+        }
+        assert compared == 5
+    }
+}

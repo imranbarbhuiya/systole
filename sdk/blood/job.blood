@@ -1,0 +1,561 @@
+/// The job that a handler gets, and what the worker tells the server about it.
+namespace systole
+
+/// What a job is and where it came from.
+@derive(Eq)
+pub struct JobInfo {
+    /// It stays the same when the job runs again, so use it to make a repeat harmless.
+    pub id: str
+    pub queue: str
+    pub name: str
+    pub group: Option<str>
+    /// 1 on the first try. Waking from a sleep or a wait does not count.
+    pub attempt: u32
+    pub max_attempts: u32
+    /// The jobs it waited for, with how each ended.
+    pub after: Vec<AwaitedJob>
+    /// `.None` before server 0.3.
+    pub on_lost: Option<OnLost>
+    pub traceparent: Option<str>
+}
+
+/// A job that a handler works on.
+///
+/// The functions fail with [[Error.Stopped]] once the job has to stop. Pass that on with `?`: the
+/// worker knows what to do.
+pub linear struct Job {
+    pub info: JobInfo
+    priv payload: str
+    priv lease: str
+    priv lease_ms: u64
+    /// When the server gave us the job, by its own clock.
+    priv claimed_at: i64
+    priv received_at: u64
+    /// The results of the steps that earlier runs of this job saved, and this one.
+    priv steps: std.SecureMap<str, str>
+    /// Results that the server doesn't have yet. A step that is called again sends them instead of
+    /// doing its work twice.
+    priv unsaved: std.SecureMap<str, str>
+    priv signals: std.SecureMap<str, str>
+    priv used: std.SecureMap<str, bool>
+    priv serial: u64
+    priv board: std.sync.Shared<std.sync.Mutex<Board>>
+}
+
+priv fn open_job(move claimed: Claimed, lease_ms: u64, received_at: u64, serial: u64, board: std.sync.Shared<std.sync.Mutex<Board>>) -> Job
+    needs { Client }
+{
+    let Claimed { id, lease, queue, name, payload, group, attempt, max_attempts, lease_until, steps, signals, after, on_lost, traceparent } = move claimed
+    let sip = map_key()
+    let saved = std.SecureMap.with_key<str, str>(sip)
+    for step in steps { saved.insert(step.key.clone(), step.result.clone()) }
+    let arrived = std.SecureMap.with_key<str, str>(sip)
+    for signal in signals { arrived.insert(signal.name.clone(), signal.payload.clone()) }
+    Job {
+        info: JobInfo { id, queue, name, group, attempt, max_attempts, after: after ?? [], on_lost, traceparent },
+        payload, lease, lease_ms, claimed_at: lease_until.saturating_sub(signed(lease_ms)), received_at,
+        steps: saved, unsaved: std.SecureMap.with_key<str, str>(sip), signals: arrived, used: std.SecureMap.with_key<str, bool>(sip),
+        serial, board: board.share(),
+    }
+}
+
+priv fn map_key() -> std.crypto.SipKey needs { Client } {
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = (Client.random() & 255).to_u8() }
+    std.crypto.SipKey.from_bytes(key)
+}
+
+priv fn drop_job(move job: Job) {
+    let Job { board, .. } = move job
+    std.sync.Shared.release_mutex(move board)
+}
+
+// ── For the handler ────────────────────────────────────────────────────────────────────────
+
+/// Why the handler should stop, or `.None` to go on. Ask between two parts of a long work.
+///
+/// After a stop reason shows up, the handler has a few seconds before its waits and requests are
+/// cancelled too. A handler that fails after it heard of a shutdown gives its job back, without using
+/// up the attempt.
+pub fn Job.stop_reason(job: Job) -> Option<StopReason> {
+    let serial = job.serial
+    job.board.with_mutex { mut b =>
+        let .Some(i) = find_job(b, serial) else { return .Some(.LeaseLost) }
+        let reason = b.entries[i].stop
+        if reason is .Some(.Shutdown) { b.entries[i].told = true }
+        reason
+    }
+}
+
+/// Saves how far the job is, in percent. It also renews the lease.
+pub fn Job.progress(job: Job, percent: u8) needs { Client } fails { Error } {
+    if percent > 100 { fail Error.Invalid { reason: "the progress must be 0 to 100, not $percent" } }
+    job.go_on()?
+    let beat = job.next_beat()
+    let sent = try heartbeat(job.board, beat, .Some(percent))
+    if sent is .Err(error) {
+        if lease_gone(error) { fail job.lost() }
+        if is_permanent(error) { fail error.clone() }
+    }
+    job.go_on()?
+}
+
+/// Does `work` once and saves what it returns. When the job runs again, it gets the saved result
+/// instead.
+///
+/// If the worker dies between the work and the save, the work is done again. The key names the step
+/// within the job, so in a loop, add the index to it.
+pub fn Job.step<T: std.Json>(mut job: Job, key: str, work: () -> T fails E) -> T needs { Client } fails { Error, E } {
+    check_key("step key", key)?
+    job.confirm_lease()?
+    if job.stop_reason() is .Some(reason) { fail Error.Stopped(reason) }
+    job.take_key(key, "step key")?
+    if job.steps.get_cloned_str(key) is .Some(saved) { return read_json<T>("the saved result of step \"$key\"", saved)? }
+    // Until it is saved, the handler may try the step again.
+    let _ = job.used.remove(key)
+    if !job.unsaved.contains_str(key) {
+        let value = work()?
+        job.unsaved.insert(key.clone(), encoded("the result of step \"$key\"", value)?)
+    }
+    let saved = job.save(key, job.unsaved.get_cloned_str(key) ?? "null") catch { error => {
+        // Other work may have a result that fits.
+        if is_permanent(error) { let _ = job.unsaved.remove(key) }
+        fail error.clone()
+    } }
+    job.take_key(key, "step key")?
+    read_json<T>("the result of step \"$key\"", saved)?
+}
+
+/// Lets the job sleep. If the time isn't over yet, the job leaves the worker, and later starts again
+/// from the top: work before the sleep belongs in a [[Job.step]].
+pub fn Job.sleep(mut job: Job, key: str, duration: std.time.Duration) needs { Client } fails { Error } {
+    check_key("sleep key", key)?
+    job.go_on()?
+    let saved_as = "$$sleep:$key"
+    job.take_key(saved_as, "sleep key")?
+    let deadline = job.deadline(saved_as, duration)?
+    if deadline > job.server_now() { fail job.park("", deadline) }
+}
+
+/// The payload of a signal, or `.None` if it didn't come within `timeout`. Like [[Job.sleep]], it
+/// starts the job again from the top if it has to wait.
+pub fn Job.wait_for_signal<T: std.Json>(mut job: Job, name: str, timeout: std.time.Duration) -> Option<T> needs { Client } fails { Error } {
+    check_key("signal name", name)?
+    job.go_on()?
+    let timed_out = "$$timeout:$name"
+    // Before the signal: once a run went on without it, every later run must do the same.
+    if job.steps.contains_str(timed_out) { return .None }
+    if job.signals.get_cloned_str(name) is .Some(payload) {
+        return .Some(read_json<T>("the payload of signal \"$name\"", payload)?)
+    }
+    let deadline = job.deadline("$$wait:$name", timeout)?
+    // Only the claim knows which signals are in, so only its time can say that this one is late.
+    if job.claimed_at >= deadline {
+        let _ = job.save(timed_out, "true")?
+        return .None
+    }
+    fail job.park(name, deadline)
+}
+
+priv fn Job.take_key(mut job: Job, key: str, kind: str) fails { Error } {
+    if !job.used.contains_str(key) {
+        job.used.insert(key.clone(), true)
+        return
+    }
+    let shown = key.strip_prefix("$$sleep:") ?? key
+    fail Error.Invalid { reason: "the $kind \"$shown\" is used twice. In a loop, add the index to it" }
+}
+
+/// Fails once the job is no longer ours, or its last request is out.
+priv fn Job.go_on(job: Job) fails { Error } {
+    if job.gone() is .Some(reason) { fail Error.Stopped(reason) }
+}
+
+priv fn Job.gone(job: Job) -> Option<StopReason> {
+    let serial = job.serial
+    job.board.with_mutex { mut b =>
+        let .Some(i) = find_job(b, serial) else { return .Some(.LeaseLost) }
+        b.entries[i].gone
+    }
+}
+
+/// Returns at once while the lease holds. If it may have ended, a job that must not run twice waits
+/// for a heartbeat to say so, or for a reason to stop.
+priv fn Job.confirm_lease(job: Job) needs { Client } fails { Error } {
+    let serial = job.serial
+    loop {
+        let now = Client.now()
+        let (stop, holds) = job.board.with_mutex { mut b =>
+            let .Some(i) = find_job(b, serial) else { return (Option<StopReason>.Some(.LeaseLost), false) }
+            check_lease(mut b.entries[i], now, b.grace)
+            (b.entries[i].stop, now < b.entries[i].lease_ends)
+        }
+        if stop is .Some(reason) {
+            if reason is .Shutdown { let _ = job.stop_reason() }
+            fail Error.Stopped(reason)
+        }
+        if holds { return }
+        if !Client.pause(20) { fail job.cut_off() }
+    }
+}
+
+priv fn Job.server_now(job: Job) -> i64 needs { Client } {
+    job.claimed_at.saturating_add(signed(Client.now().saturating_sub(job.received_at) / MS))
+}
+
+/// When a sleep or a wait ends, by the server's clock. The first run saves it.
+priv fn Job.deadline(mut job: Job, key: str, duration: std.time.Duration) -> i64 needs { Client } fails { Error } {
+    let what = "the time in step \"$key\""
+    if job.steps.get_cloned_str(key) is .Some(saved) { return read_json<i64>(what, saved)? }
+    let ms = whole_ms(duration)
+    let deadline = job.server_now().saturating_add(signed(ms))
+    if ms > MAX_DELAY_MS || deadline > MAX_TIME_MS {
+        fail Error.Invalid { reason: "a wait must be at most ten years and end before 2200, not $ms ms" }
+    }
+    read_json<i64>(what, job.save(key, "$deadline")?)?
+}
+
+@derive(std.Json)
+priv struct SaveStep { lease: str, @std.Json(raw: true) result: str }
+@derive(std.Json)
+priv struct SavedStep { @std.Json(raw: true) result: str }
+@derive(std.Json)
+priv struct Park { lease: str, @std.Json(omit_empty: true) signal: str = "", timeout_ms: u64 }
+@derive(std.Json)
+priv struct FailAttempt {
+    lease: str
+    error: str
+    @std.Json(omit_empty: true) retry: Option<bool> = .None
+    @std.Json(omit_empty: true) retry_in_ms: Option<u64> = .None
+    @std.Json(omit_empty: true) hold: Option<bool> = .None
+}
+@derive(std.Json)
+priv struct HeartbeatBody { lease: str, lease_ms: u64, @std.Json(omit_empty: true) progress: Option<u8> = .None }
+@derive(Copy, std.Json)
+priv struct Heard { cancelled: bool }
+
+/// Saves a step and returns what the server has for it, which is the first result it got.
+priv fn Job.save(mut job: Job, key: str, result: str) -> str needs { Client } fails { Error } {
+    let path = "/v1/jobs/${segment("job id", job.info.id)?}/steps/${percent_encode(key)}"
+    let body = std.json.encode(SaveStep { lease: job.lease.clone(), result: result.clone() })
+    let req = Request { method: .Put, path, body: .Some(body), repeatable: true }
+    let (answer, _) = job.insist(req, 0, false)
+    let bytes = match move answer {
+        .Ok(bytes) => bytes,
+        .Err(error) => { fail if lease_gone(error) { job.lost() } else { error } },
+    }
+    let saved = read_answer<SavedStep>(req, bytes)?.result
+    let _ = job.unsaved.remove(key)
+    job.steps.insert(key.clone(), saved.clone())
+    saved
+}
+
+/// Gives the job back until the signal or the deadline. Returns why the handler has to stop.
+priv fn Job.park(mut job: Job, signal: str, deadline: i64) -> Error needs { Client } {
+    let left = deadline.saturating_sub(job.server_now())
+    job.last_request(true)
+    let parked = try job.wait(signal, if left < 1 { 1 } else { left.to_u64() })
+    match move parked {
+        .Ok(_) => {
+            job.end(.Parked)
+            Error.Stopped(.Parked)
+        },
+        .Err(error) => {
+            job.last_request(false)
+            error
+        },
+    }
+}
+
+// ── For the worker ─────────────────────────────────────────────────────────────────────────
+
+priv fn Job.last_request(job: Job, out: bool) {
+    let serial = job.serial
+    job.board.with_mutex { mut b => if find_job(b, serial) is .Some(i) { b.entries[i].last_request = out } }
+}
+
+priv fn Job.end(job: Job, reason: StopReason) needs { Client } {
+    let (serial, now) = (job.serial, Client.now())
+    job.board.with_mutex { mut b => if find_job(b, serial) is .Some(i) { end_job(mut b.entries[i], reason, now, b.grace) } }
+}
+
+/// The lease ended on our side, but the server never said so. It may have kept the job for us.
+priv fn Job.may_still_count(job: Job) -> bool {
+    let serial = job.serial
+    job.board.with_mutex { mut b =>
+        let .Some(i) = find_job(b, serial) else { return false }
+        b.entries[i].gone is .Some(.LeaseLost) && b.entries[i].refused.is_none()
+    }
+}
+
+/// The handler was told of the shutdown before it failed.
+priv fn Job.was_told(job: Job) -> bool {
+    let serial = job.serial
+    job.board.with_mutex { mut b => if find_job(b, serial) is .Some(i) { b.entries[i].told } else { false } }
+}
+
+priv fn Job.next_beat(job: Job) -> Beat needs { Client } {
+    let (serial, now) = (job.serial, Client.now())
+    job.board.with_mutex { mut b =>
+        if find_job(b, serial) is .Some(i) { return beat_of(b.entries[i], now) }
+        Beat { serial, id: "", lease: "", lease_ns: 0, timeout_ms: 1 }
+    }
+}
+
+/// The server no longer knows the lease. A job that was cancelled says so to one more heartbeat.
+priv fn Job.lost(job: Job) -> Error needs { Client } {
+    if job.gone().is_none() {
+        let heard = try heartbeat(job.board, job.next_beat(), .None)
+        let serial = job.serial
+        let refused: Option<StopReason> = job.board.with_mutex { mut b => if find_job(b, serial) is .Some(i) { b.entries[i].refused } else { Option<StopReason>.None } }
+        job.end(if heard is .Ok(.Some(reason)) { reason } else { refused ?? .LeaseLost })
+    }
+    Error.Stopped(job.gone() ?? .LeaseLost)
+}
+
+/// The scope that this runs in was cancelled.
+priv fn Job.cut_off(job: Job) -> Error { Error.Stopped(job.stop_reason() ?? .Shutdown) }
+
+/// Sends `req` until the server answers or the job is gone. Fencing by the lease makes that safe.
+/// Also returns whether an earlier try may have worked.
+priv fn Job.insist(job: Job, req: Request, tries: u64, move unsure: bool) -> (Result<Vec<u8>, Error>, bool) needs { Client } {
+    let failures = tries
+    loop {
+        if failures > 0 && !Client.pause(backoff(failures - 1, 200, 5_000, Client.random())) { return (.Err(job.cut_off()), unsure) }
+        if job.gone() is .Some(reason) { return (.Err(Error.Stopped(reason)), unsure) }
+        let answer = try once(req)
+        match move answer {
+            .Ok(body) => { return (.Ok(body), unsure) },
+            .Err(error) => {
+                if was_cut(error) { return (.Err(job.cut_off()), true) }
+                if !worth_repeating(error, true) {
+                    let certain = lease_gone(error) || is_permanent(error) || !unsure
+                    return (.Err(if certain { error } else { after_unknown(error) }), unsure)
+                }
+                unsure = unsure || error.outcome_unknown()
+            },
+        }
+        failures += 1
+    }
+}
+
+/// A call that ends the lease: `wait` or `fail`.
+priv fn Job.last_call(job: Job, action: str, move body: str) needs { Client } fails { Error } {
+    let req = Request { method: .Post, path: "/v1/jobs/${segment("job id", job.info.id)?}/$action", body: .Some(body), repeatable: true }
+    let (tries, unsure): (u64, bool) = (0, false)
+    // A failure is told at least once, also when we think that the lease has ended: the server may
+    // have kept the job for us.
+    if action == "fail" && job.may_still_count() {
+        let first = try once(Request { timeout_ms: at_most(job.lease_ms / 2, 10_000), ..req.clone() })
+        match move first {
+            .Ok(bytes) => { return job.left(req, bytes)? },
+            .Err(error) => {
+                if lease_gone(error) { fail job.lost() }
+                if !worth_repeating(error, true) { fail error }
+                tries = 1
+                unsure = error.outcome_unknown()
+            },
+        }
+    }
+    let (answer, may_have_worked) = job.insist(req, tries, unsure)
+    match move answer {
+        .Ok(bytes) => job.left(req, bytes)?,
+        .Err(error) => {
+            // After a lost answer, a refusal within the lease means that the first request got through.
+            if may_have_worked && error is .Refused { code: .LeaseLost, .. } { return }
+            fail if lease_gone(error) { job.lost() } else { error }
+        },
+    }
+}
+
+priv fn Job.left(_job: Job, req: Request, bytes: Vec<u8>) fails { Error } {
+    if read_answer<State>(req, bytes)?.state is .Active {
+        fail Error.BadAnswer { status: 200, reason: "the job is still active", call: call_name(req) }
+    }
+}
+
+priv fn Job.wait(job: Job, signal: str, timeout_ms: u64) needs { Client } fails { Error } {
+    job.last_call("wait", std.json.encode(Park { lease: job.lease.clone(), signal: signal.clone(), timeout_ms }))?
+}
+
+/// Gives the job back without using up the attempt.
+priv fn Job.put_back(job: Job) needs { Client } fails { Error } {
+    job.last_request(true)
+    job.wait("", 1)?
+}
+
+priv fn Job.fail_attempt(job: Job, error: str, retry: Option<bool>, retry_in_ms: Option<u64>) needs { Client } fails { Error } {
+    job.last_call("fail", std.json.encode(FailAttempt { lease: job.lease.clone(), error: clip(error, MAX_ERROR_CHARS), retry, retry_in_ms }))?
+}
+
+/// Holds the job until a person decides.
+priv fn Job.hold(job: Job, error: str) needs { Client } fails { Error } {
+    job.be_quiet()
+    let body = FailAttempt { lease: job.lease.clone(), error: clip(error, MAX_ERROR_CHARS), hold: .Some(true) }
+    job.last_call("fail", std.json.encode(body)) catch {
+        Error.Refused { code: .Invalid, .. } => {
+            let note = "\n(Failed for good, because this server can't hold jobs)"
+            job.fail_attempt("${clip(error, MAX_ERROR_CHARS - note.len())}$note", .Some(false), .None)?
+        },
+        _ => ?,
+    }
+}
+
+/// Stops the heartbeats and waits for one that is out. A held job needs none, and one that arrives
+/// late would be refused.
+priv fn Job.be_quiet(job: Job) needs { Client } {
+    let serial = job.serial
+    loop {
+        let beating = job.board.with_mutex { mut b =>
+            let .Some(i) = find_job(b, serial) else { return false }
+            b.entries[i].quiet = true
+            b.entries[i].beating
+        }
+        if !beating || !Client.pause(10) { return }
+    }
+}
+
+/// Sends one heartbeat, and tells the board what the server said. Returns why the job has to stop.
+priv fn heartbeat(board: std.sync.Shared<std.sync.Mutex<Board>>, beat: Beat, progress: Option<u8>) -> Option<StopReason> needs { Client } fails { Error } {
+    let asked_at = Client.now()
+    let body = std.json.encode(HeartbeatBody { lease: beat.lease.clone(), lease_ms: beat.lease_ns / MS, progress })
+    let req = Request { method: .Post, path: "/v1/jobs/${segment("job id", beat.id)?}/heartbeat", body: .Some(body), timeout_ms: beat.timeout_ms }
+    let outcome = try hear(req)
+    let (serial, now) = (beat.serial, Client.now())
+    match move outcome {
+        .Ok(cancelled) => {
+            board.with_mutex { mut b => beat_confirmed(mut b, serial, asked_at, now, cancelled) }
+            if cancelled { .Some(.Cancelled) } else { .None }
+        },
+        .Err(error) => {
+            if lease_gone(error) { board.with_mutex { mut b => beat_refused(mut b, serial, .LeaseLost, now) } }
+            fail error
+        },
+    }
+}
+
+priv fn hear(req: Request) -> bool needs { Client } fails { Error } { read_answer<Heard>(req, once(req)?)?.cancelled }
+
+priv fn signed(value: u64) -> i64 { at_most(value, i64.MAX.to_u64()).to_i64() }
+
+priv fn at_most(value: u64, max: u64) -> u64 { if value < max { value } else { max } }
+
+// ── One attempt, from start to end ─────────────────────────────────────────────────────────
+
+/// A job on its way from a claim to a lane.
+priv struct Delivery {
+    serial: u64
+    claimed: Claimed
+    received_at: u64
+    /// Why the job can't run, or nothing.
+    problem: str = ""
+}
+
+/// The server's limit for one result.
+const MAX_RESULT_BYTES: u64 = 1_048_576
+
+/// Runs one job in this lane and tells the server how it went.
+priv fn look_after(desk: Desk, lane: u64, move delivery: Delivery) needs { Client, Handlers, std.Log, std.tasks.Tasks } {
+    let Delivery { serial, claimed, received_at, problem } = move delivery
+    let job = open_job(move claimed, desk.lease_ms, received_at, serial, desk.board)
+    defer drop_job(move job)
+    let ended = try run_attempt(desk, lane, mut job, problem)
+    let error = match ended {
+        .Ok(_) => return,
+        .Err(error) => error.clone(),
+    }
+    match error {
+        .Stopped(.LeaseLost) => job.report("the lease ended before the job did"),
+        .Stopped(_) => (),
+        _ => job.report(error.text()),
+    }
+}
+
+priv fn run_attempt(desk: Desk, lane: u64, mut job: Job, problem: str) needs { Client, Handlers, std.Log, std.tasks.Tasks } fails { Error } {
+    // The answer to the claim may have taken longer than the lease.
+    let ours = (try job.confirm_lease()).is_ok()
+    if !ours || !enter(desk, job.serial, lane) {
+        leave(desk, job.serial)
+        // The first reason to stop decides. After a shutdown the job is still ours.
+        job.go_on()?
+        return job.put_back()?
+    }
+    let outcome = if problem == "" { run_handler(desk.cuts[lane], mut job) } else { Result<str, JobError>.Err(JobError { message: problem.clone() }) }
+    leave(desk, job.serial)
+    let unsure = outcome is .Err(error) && error.retry is .Hold
+    if job.gone() is .Some(reason) {
+        // The work is done, or may be, so the server decides whether it still counts.
+        if !((outcome.is_ok() || unsure) && job.may_still_count()) {
+            // The one thing worth hearing about a job that is gone. Other errors mostly repeat why it is.
+            if unsure && outcome is .Err(error) { job.report(error.message) }
+            fail Error.Stopped(reason)
+        }
+    }
+    match move outcome {
+        .Ok(result) => {
+            if job.finish(desk, lane, move result)? is .Some(error) { job.conclude(error)? }
+        },
+        .Err(error) => job.conclude(error)?,
+    }
+}
+
+/// Runs the handler in a scope of its own, which the timer can have cancelled.
+priv fn run_handler(cuts: std.sync.Channel<Watch>, mut job: Job) -> Result<str, JobError> needs { Handlers, std.tasks.Tasks } {
+    let serial = job.serial
+    scope {
+        let token = std.tasks.scope_token()
+        let watching = fork { watch(cuts, serial, token) }
+        let outcome = try Handlers.handle(mut job)
+        let _ = cuts.send(Watch { serial, cut: false })
+        std.tasks.Task.join_ok(move watching)
+        outcome
+    }
+}
+
+/// Saves the result. `.Some` is a failure to report instead.
+priv fn Job.finish(job: Job, desk: Desk, lane: u64, move result: str) -> Option<JobError> needs { Client } fails { Error } {
+    if (try check_json("it", result)).is_err() { return .Some(JobError.fatal("the result can't be saved: it is not JSON")) }
+    if result.len() > MAX_RESULT_BYTES { return .Some(JobError.fatal("the result can't be saved: it is larger than 1 MiB")) }
+    let saved = complete(desk, lane, Item { lane, serial: job.serial, id: job.info.id.clone(), lease: job.lease.clone(), result })
+    match move saved {
+        .Ok(_) => .None,
+        .Err(error) => {
+            if lease_gone(error) { fail job.lost() }
+            // The work is done, so running it again would only repeat it.
+            if is_permanent(error) { return .Some(JobError.fatal("the result can't be saved: ${error.text()}")) }
+            fail error
+        },
+    }
+}
+
+/// Tells the server about a failed attempt, or gives the job back if the shutdown was the reason.
+priv fn Job.conclude(job: Job, error: JobError) needs { Client, std.Log } fails { Error } {
+    let stops = error.retry is .Stop(_)
+    if job.was_told() && !(error.retry is .Never | .Hold) {
+        if !(job.info.on_lost is .Some(.Hold)) { return job.put_back()? }
+        // Cut off in the middle. For a job that must not silently run twice, that is as good as lost.
+        let note = "the worker shut down before the handler was done"
+        let message: str = if stops { note } else { "$note: ${error.message}" }
+        job.report(message)
+        return job.hold(message)?
+    }
+    job.report(error.message)
+    match error.retry {
+        .Hold => job.hold(error.message)?,
+        .Never => job.fail_attempt(error.message, .Some(false), .None)?,
+        .In { ms } => {
+            // The server would refuse the whole call, and with it the reason.
+            if ms > MAX_DELAY_MS {
+                let note = " (not tried again: a retry delay must be at most ten years, not $ms ms)"
+                return job.fail_attempt("${clip(error.message, MAX_ERROR_CHARS - note.len())}$note", .Some(false), .None)?
+            }
+            job.fail_attempt(error.message, .None, .Some(ms))?
+        },
+        .Backoff | .Stop(_) => job.fail_attempt(error.message, .None, .None)?,
+    }
+}
+
+priv fn Job.report(job: Job, message: str) needs { std.Log } {
+    let i = job.info
+    std.Log.error("job ${i.id} (\"${printable(i.name)}\" in \"${printable(i.queue)}\", attempt ${i.attempt}): $message")
+}

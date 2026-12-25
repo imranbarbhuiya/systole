@@ -1,0 +1,378 @@
+namespace systole_tests
+
+fn runs_jobs() needs { Parts } fails { Wrong } {
+    let ids: Vec<str> = []
+    for n in 0..30 { ids.push(add(Work.Job.echo("q", n))?) }
+    let odd = add(systole.NewJob.new("q", "echo", "seven"))?
+    let unknown = add(systole.NewJob { queue: "q", name: "nobody", max_attempts: .Some(1) })?
+    during(systole.Worker { queues: ["q"], concurrency: 3 }) { try results_arrive(ids, odd, unknown) }?
+    for id in ids { check(count_notes("start echo $id") >= 1, "job $id did not run")? }
+    check(count_notes("start echo") == 30, "a job ran twice")?
+    check(has_note("sent /v1/complete", "\"claim\":{"), "no completion asked for more jobs")?
+}
+
+fn results_arrive(ids: Vec<str>, odd: str, unknown: str) needs { Parts } fails { Wrong } {
+    for n in 0..30 {
+        let found = reaches(ids[n], .Completed)?
+        check(found.result == "$n" && found.job.attempt == 1, "job $n has the result ${found.result}")?
+    }
+    let failed = reaches(odd, .Failed)?
+    check(failed.attempts.len() == 1 && failed.attempts[0].error.contains("the payload does not fit"), "a payload that does not fit must fail for good")?
+    check(reaches(unknown, .Failed)?.attempts[0].error == "this worker has no handler for \"nobody\"", "an unknown name")?
+}
+
+
+fn holds_what_is_unsure() needs { Parts } fails { Wrong } {
+    let id = add(Work.Job.unsure("q"))?
+    during(systole.Worker { queues: ["q"] }) { try is_held(id, "maybe paid") }?
+    check(has_note("report job $id", "maybe paid"), "nobody was told")?
+}
+
+fn is_held(id: str, why: str) needs { Parts } fails { Wrong } {
+    let held = reaches(id, .Held)?
+    check((held.job.error ?? "").contains(why), "job $id is held for another reason: ${held.job.error ?? ""}")?
+}
+
+fn heartbeats_keep_a_long_job() needs { Parts } fails { Wrong } {
+    let id = add(Work.Job.busy("q", 2_600))?
+    during(systole.Worker { queues: ["q"], lease_ms: 1_000 }) { try completes_at_once(id) }?
+    check(count_notes("start busy") == 1, "it ran twice")?
+}
+
+fn completes_at_once(id: str) needs { Parts } fails { Wrong } {
+    check(reaches(id, .Completed)?.job.attempt == 1, "job $id needed more than one attempt")?
+}
+
+/// More jobs than the server answers in time if their heartbeats wait for each other.
+fn slow_heartbeats_keep_many_jobs() needs { Parts } fails { Wrong } {
+    let ids: Vec<str> = []
+    for _ in 0..24 { ids.push(add(Work.Job.heed("q", 4_500))?) }
+    World.add_fault(Fault { path: "/heartbeat", times: 1_000, kind: .Slow { ms: 800 } })
+    during(systole.Worker { queues: ["q"], concurrency: 24, lease_ms: 3_000 }) { try all_complete(ids) }?
+    check(count_notes("sent /v1/jobs/") >= 48, "there were too few heartbeats to tell")?
+    check(count_notes("told") == 0, "${count_notes("told")} jobs lost their lease")?
+    check(count_notes("report") == 0 && count_notes("start heed") == 24, "a job ran twice: ${World.notes()}")?
+}
+
+/// The next heartbeat is minutes away, so only the event can tell the worker.
+fn hears_of_a_cancelled_job() needs { Parts } fails { Wrong } {
+    let id = add(Work.Job.listen("q"))?
+    during(systole.Worker { queues: ["q"], lease_ms: 600_000 }) { try cancel_while_it_runs(id) }?
+    check(job_of(id)?.job.state is .Cancelled, "the job is not cancelled")?
+    check(count_notes("report") == 0, "a cancelled job is nothing to report")?
+}
+
+fn cancel_while_it_runs(id: str) needs { Parts } fails { Wrong } {
+    noted("start listen $id", 1)?
+    let _ = systole.Client.cancel(id) catch { error => fail wrong(error) }
+    noted("told $id the job was cancelled", 1)?
+}
+
+/// No heartbeat gets an answer, and the handler hears of the end all the same. The tests of the board
+/// say when exactly.
+fn tells_of_a_lost_lease_on_time() needs { Parts } fails { Wrong } {
+    let id = add(systole.NewJob { max_attempts: .Some(1), ..Work.Job.listen("q") })?
+    during(systole.Worker { queues: ["q"], lease_ms: 2_000 }) { try lose_the_lease(id) }?
+    check(has_note("report job $id", "the lease ended"), "nobody was told")?
+    check(count_notes("sent /v1/jobs/$id/fail") == 0, "a job that is gone can't fail")?
+}
+
+fn lose_the_lease(id: str) needs { Parts } fails { Wrong } {
+    noted("start listen $id", 1)?
+    World.add_fault(Fault { path: "/heartbeat", times: 100, kind: .Silent })
+    noted("told $id the lease ended", 1)?
+}
+
+/// The claim takes 4 of the 6 seconds of the lease, so 2 are left when the job starts.
+fn counts_the_lease_from_the_question() needs { Parts } fails { Wrong } {
+    let id = add(systole.NewJob { max_attempts: .Some(1), ..Work.Job.listen("q") })?
+    World.add_fault(Fault { path: "/v1/claim", times: 1, kind: .Slow { ms: 4_000 } })
+    World.add_fault(Fault { path: "/heartbeat", times: 100, kind: .Silent })
+    during(systole.Worker { queues: ["q"], lease_ms: 6_000 }) { try lease_ends_early(id) }?
+}
+
+fn lease_ends_early(id: str) needs { Parts } fails { Wrong } {
+    noted("start listen $id", 1)?
+    let started = systole.Client.now()
+    noted("told $id the lease ended", 1)?
+    let took = (systole.Client.now() - started) / 1_000_000
+    check(took < 4_000, "the handler had $took ms, but only 2,000 were left")?
+}
+
+fn stops_in_the_middle_of_work() needs { Parts } fails { Wrong } {
+    let quick = add(Work.Job.busy("q", 250))?
+    let naps = [add(Work.Job.nap("q", 60_000))?, add(Work.Job.nap("q", 60_000))?]
+    let listener = add(Work.Job.listen("q"))?
+    let paid_once = add(systole.NewJob { on_lost: .Some(.Hold), ..Work.Job.nap("q", 60_000) })?
+    let worker = systole.Worker { queues: ["q"], concurrency: 5, shutdown_timeout_ms: 3_000, stop_grace_ms: 300 }
+    let begun = systole.Client.now()
+    during(worker) { try noted("start", 5) }?
+    // Less than the naps would take.
+    check(systole.Client.now() - begun < 30_000_000_000, "stopping took too long")?
+    check(job_of(quick)?.job.state is .Completed, "a job that had time to finish did not")?
+    is_held(paid_once, "the worker shut down")?
+    check(active() == 0, "${active()} jobs are still active")?
+    for id in [naps[0].clone(), naps[1].clone(), listener.clone()] {
+        let left = job_of(id)?
+        check(left.attempts.is_empty() && count_notes("start") == 5, "job $id lost an attempt or ran twice")?
+        let _ = systole.Client.cancel(id) catch { error => fail wrong(error) }
+    }
+    check(count_notes("worker stopped") == 1, "the worker did not stop")?
+}
+
+fn active() -> u64 needs { systole.Client } {
+    let queue = try systole.Client.queue("q")
+    if queue is .Ok(found) { found.counts.active } else { 999 }
+}
+
+/// The answer to a claim arrives after the worker was told to stop.
+fn gives_back_what_a_late_claim_brings() needs { Parts } fails { Wrong } {
+    let id = add(Work.Job.echo("q", 1))?
+    World.add_fault(Fault { path: "/v1/claim", times: 1, kind: .Slow { ms: 700 } })
+    during(systole.Worker { queues: ["q"] }) { try noted("sent /v1/claim", 1) }?
+    check(count_notes("start") == 0, "a job started after the stop")?
+    check(count_notes("sent /v1/jobs/$id/wait") == 1 && active() == 0, "the job was not given back")?
+    during(systole.Worker { queues: ["q"] }) { try completes_at_once(id) }?
+}
+
+fn repeats_a_result_after_a_lost_answer() needs { Parts } fails { Wrong } {
+    // The lost answer brings the second one, which then waits for its lease to end.
+    let ids = [add(Work.Job.echo("q", 1))?, add(Work.Job.echo("q", 2))?]
+    World.add_fault(Fault { path: "/v1/complete", times: 1, kind: .Unanswered })
+    during(systole.Worker { queues: ["q"], concurrency: 1 }) { try repeated(ids[0]) }?
+    check(count_notes("start echo ${ids[0]}") == 1, "a job ran twice")?
+    check(count_notes("report") == 0, "a lost answer that was made good is nothing to report: ${World.notes()}")?
+    let sent: Vec<str> = []
+    for note in World.notes() { if note.starts_with("sent /v1/complete") { sent.push(note.clone()) } }
+    check(sent.len() >= 2 && sent[0].contains("\"claim\"") && !sent[1].contains("\"claim\""), "the repeat must not ask for more jobs: $sent")?
+}
+
+/// The job is complete before the worker knows it, and a worker that stops never asks for jobs.
+fn repeated(id: str) needs { Parts } fails { Wrong } {
+    noted("sent /v1/complete", 2)?
+    completes_at_once(id)?
+}
+
+fn a_result_that_is_refused_fails_for_good() needs { Parts } fails { Wrong } {
+    let id = add(Work.Job.echo("q", 1))?
+    let no = "{\"error\":{\"code\":\"too_large\",\"message\":\"no\"}}"
+    World.add_fault(Fault { path: "/v1/complete", times: 1, kind: .Instead { status: 413, body: no.clone() } })
+    // With and without the claim.
+    World.add_fault(Fault { path: "/v1/complete", times: 1, kind: .Instead { status: 413, body: no } })
+    during(systole.Worker { queues: ["q"] }) { try fails_with(id, "the result can't be saved") }?
+}
+
+fn fails_with(id: str, why: str) needs { Parts } fails { Wrong } {
+    let failed = reaches(id, .Failed)?
+    check(failed.attempts.len() == 1 && failed.attempts[0].error.contains(why), "job $id failed with ${failed.job.error ?? ""}")?
+}
+
+/// The first result is under way while the other three arrive, so those go together. They are refused as
+/// a whole, and still each of them counts.
+fn a_refused_batch_loses_no_result() needs { Parts } fails { Wrong } {
+    let ids: Vec<str> = [add(Work.Job.echo("q", 1))?, add(Work.Job.follow("q"))?, add(Work.Job.follow("q"))?, add(Work.Job.follow("q"))?]
+    World.add_fault(Fault { path: "/v1/complete", times: 1, kind: .Slow { ms: 2_000 } })
+    let no = "{\"error\":{\"code\":\"too_large\",\"message\":\"no\"}}"
+    World.add_fault(Fault { path: "/v1/complete", times: 1, kind: .Instead { status: 413, body: no } })
+    during(systole.Worker { queues: ["q"], concurrency: 4 }) { try all_complete(ids) }?
+    check(count_notes("sent /v1/complete") == 5, "the batch was not taken apart: ${World.notes()}")?
+    check(count_notes("start") == 4, "a job ran twice")?
+}
+
+fn all_complete(ids: Vec<str>) needs { Parts } fails { Wrong } { for id in ids { completes_at_once(id)? } }
+
+fn an_unreadable_job_leaves_the_others_alone() needs { Parts } fails { Wrong } {
+    let odd = add(systole.NewJob { queue: "q", name: "garbled", max_attempts: .Some(1) })?
+    let good = add(Work.Job.echo("q", 1))?
+    World.add_fault(Fault { path: "/v1/claim", times: 1, kind: .Garbled { from: "\"garbled\"", to: "5" } })
+    during(systole.Worker { queues: ["q"] }) { try one_fails_one_completes(odd, good) }?
+}
+
+fn one_fails_one_completes(odd: str, good: str) needs { Parts } fails { Wrong } {
+    completes_at_once(good)?
+    fails_with(odd, "the job that the server sent")?
+}
+
+/// Neither of these waits for the next poll.
+fn an_idle_worker_gets_a_job_at_once() needs { Parts } fails { Wrong } {
+    during(systole.Worker { queues: ["q"], poll_ms: 60_000 }) { try picked_up_at_once("sent /v1/next") }?
+}
+
+fn without_waits_it_follows_the_events() needs { Parts } fails { Wrong } {
+    let missing = "{\"error\":{\"code\":\"not_found\",\"message\":\"no\"}}"
+    World.add_fault(Fault { path: "/v1/next", times: 9, kind: .Instead { status: 404, body: missing } })
+    during(systole.Worker { queues: ["q"], poll_ms: 60_000 }) { try picked_up_at_once("sent /v1/next") }?
+    check(count_notes("sent /v1/next") == 1, "a server that can't wait must not be asked again")?
+    check(count_notes("report") == 0, "that is nothing to report")?
+}
+
+fn picked_up_at_once(idle: str) needs { Parts } fails { Wrong } {
+    noted(idle, 1)?
+    let _ = systole.Client.pause(300)
+    let id = add(Work.Job.echo("q", 1))?
+    let asked = systole.Client.now()
+    completes_at_once(id)?
+    check(systole.Client.now() - asked < 2_000_000_000, "an idle worker took too long")?
+}
+
+fn a_wait_times_out_once() needs { Parts } fails { Wrong } {
+    let id = add(Work.Job.awaits("q", 300))?
+    during(systole.Worker { queues: ["q"] }) { try completes_at_once(id) }?
+    let done = job_of(id)?
+    check(done.result == "\"timed out\"" && done.steps.len() == 2 && done.steps[1].key == "$$timeout:never", "it does not remember that it timed out: ${done.result}")?
+}
+
+/// The signal comes after the handler went on without it. Its next run must do the same.
+fn a_late_signal_changes_nothing() needs { Parts } fails { Wrong } {
+    let id = add(Work.Job.too_late("q"))?
+    during(systole.Worker { queues: ["q"] }) { try signal_too_late(id) }?
+    check(count_notes("went on with nothing") == 2, "the second run went another way: ${World.notes()}")?
+}
+
+fn signal_too_late(id: str) needs { Parts } fails { Wrong } {
+    noted("went on with", 1)?
+    has_step(id, "$$sleep:nap")?
+    let _ = systole.Client.signal(id, "late", "hello") catch { error => fail wrong(error) }
+    check(result_of(id)? == "\"nothing\"" && job_of(id)?.signals.len() == 1, "a wait that timed out got its signal")?
+}
+
+fn whole_jobs() needs { Parts } fails { Wrong } {
+    World.reset()
+    runs_jobs()?
+    World.reset()
+    holds_what_is_unsure()?
+    World.reset()
+    a_result_that_is_refused_fails_for_good()?
+    World.reset()
+    a_refused_batch_loses_no_result()?
+    World.reset()
+    an_unreadable_job_leaves_the_others_alone()?
+    World.reset()
+    a_wait_times_out_once()?
+    World.reset()
+    a_late_signal_changes_nothing()?
+}
+
+test "a worker runs jobs and tells the server how they went" {
+    provide { std.sys.Host } {
+        let server = start(server_program())?
+        defer stop_server(move server)
+        provide { Rig, http.Client.Reactor(systole.http_config()), systole.Client.Live(config_of(server)), Faulty } { explained(try whole_jobs())? }
+    }
+}
+
+fn leases() needs { Parts } fails { Wrong } {
+    World.reset()
+    heartbeats_keep_a_long_job()?
+    World.reset()
+    slow_heartbeats_keep_many_jobs()?
+    World.reset()
+    counts_the_lease_from_the_question()?
+    World.reset()
+    hears_of_a_cancelled_job()?
+    World.reset()
+    tells_of_a_lost_lease_on_time()?
+}
+
+test "a worker keeps its leases, and its handlers hear when it can't" {
+    provide { std.sys.Host } {
+        let server = start(server_program())?
+        defer stop_server(move server)
+        provide { Rig, http.Client.Reactor(systole.http_config()), systole.Client.Live(config_of(server)), Faulty } { explained(try leases())? }
+    }
+}
+
+fn stops() needs { Parts } fails { Wrong } {
+    World.reset()
+    stops_in_the_middle_of_work()?
+    World.reset()
+    gives_back_what_a_late_claim_brings()?
+    World.reset()
+    a_cancelled_scope_sends_nothing_more()?
+    for stop_first in [false, true] {
+        World.reset()
+        a_cancelled_scope_tells_the_handlers(stop_first)?
+    }
+}
+
+/// Nothing gets through once the scope is cancelled, so a worker that tries again would do it without
+/// a pause.
+fn a_cancelled_scope_sends_nothing_more() needs { Parts } fails { Wrong } {
+    let id = add(Work.Job.echo("q", 1))?
+    World.add_fault(Fault { path: "/v1/complete", times: 1_000_000_000, kind: .Lost })
+    let worker = systole.Worker { queues: ["q"], shutdown_timeout_ms: 500, stop_grace_ms: 100 }
+    let before = cancelled_after("sent /v1/complete", 2) { work_until_cancelled(worker) }?
+    let sent = count_notes("sent /v1/complete") - before
+    check(sent <= 3, "$sent more requests after the scope was cancelled")?
+    check(count_notes("worker stopped") == 1 && has_note("report job $id", "the scope was cancelled"), "nobody was told: ${World.notes()}")?
+}
+
+/// The handler has a minute to finish, but nobody would get its result. That holds too if the worker was
+/// already stopping.
+fn a_cancelled_scope_tells_the_handlers(stop_first: bool) needs { Parts } fails { Wrong } {
+    let id = add(Work.Job.heed("q", 15_000))?
+    let worker = systole.Worker { queues: ["q"], shutdown_timeout_ms: 60_000, stop_grace_ms: 5_000 }
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    let started = scope {
+        let token = std.tasks.scope_token()
+        let cancelling = fork { cancel_when_it_runs(id, stop, stop_first, token) }
+        work_until(worker, stop)
+        std.tasks.Task.join_ok(move cancelling)
+    }
+    if started is .Err(error) { fail error.clone() }
+    check(count_notes("told $id the worker is shutting down") == 1, "the handler worked on for nobody: ${World.notes()}")?
+}
+
+fn cancel_when_it_runs(id: str, stop: std.sync.WaitFlag, stop_first: bool, token: std.tasks.CancelToken) -> Result<(), Wrong> needs { Parts } {
+    let started = try noted("start heed $id", 1)
+    if stop_first {
+        stop.notify_all()
+        // By then the worker waits for the handler.
+        let _ = systole.Client.pause(1_000)
+    }
+    token.cancel()
+    started
+}
+
+fn work_until_cancelled(worker: systole.Worker) needs { Parts } {
+    let never = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move never)
+    work_until(worker, never)
+}
+
+test "a stop strands no job and runs none twice" {
+    provide { std.sys.Host } {
+        let server = start(server_program())?
+        defer stop_server(move server)
+        provide { Rig, http.Client.Reactor(systole.http_config()), systole.Client.Live(config_of(server)), Faulty } { explained(try stops())? }
+    }
+}
+
+fn lost_answers() needs { Parts } fails { Wrong } {
+    World.reset()
+    repeats_a_result_after_a_lost_answer()?
+}
+
+test "a result is sent again after a lost answer, without asking for jobs" {
+    provide { std.sys.Host } {
+        let server = start(server_program())?
+        defer stop_server(move server)
+        provide { Rig, http.Client.Reactor(systole.http_config()), systole.Client.Live(config_of(server)), Faulty } { explained(try lost_answers())? }
+    }
+}
+
+fn idle() needs { Parts } fails { Wrong } {
+    World.reset()
+    an_idle_worker_gets_a_job_at_once()?
+    World.reset()
+    without_waits_it_follows_the_events()?
+}
+
+test "an idle worker gets a job at once, also from a server that can't wait" {
+    provide { std.sys.Host } {
+        let server = start(server_program())?
+        defer stop_server(move server)
+        provide { Rig, http.Client.Reactor(systole.http_config()), systole.Client.Live(config_of(server)), Faulty } { explained(try idle())? }
+    }
+}

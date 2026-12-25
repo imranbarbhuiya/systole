@@ -224,3 +224,49 @@ test "a close during commit returns the attempt before expiry and cannot undo a 
         assert systole.core.find_job(1)? is .Some(active) && active.job.state is .Active && active.job.claim_no != old.claim_no
     }
 }
+
+priv layer Backwards(turns: std.sync.Atomic<u64>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { if turns.load(.Acquire) == 0 { 0 } else { 1_000_000_000 } }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: if turns.load(.Acquire) == 0 { 10_000_000_000 } else { 5_000_000_000 } }
+    }
+    ..
+}
+
+priv layer CountTurns(turns: std.sync.Atomic<u64>): Hints {
+    fn offer(move _changes: systole.core.Changes) { let _ = turns.fetch_add(1,.AcqRel) }
+}
+
+priv fn clock_rollback(turns: std.sync.Atomic<u64>, counts: std.sync.Mutex<Stats>, wake: std.sync.Channel<bool>,
+                       ring: std.sync.Channel<bool>, ch: std.sync.Channel<Request>, door: Door)
+    needs { sql.Db, systole.core.Zones, std.sys.Clock } fails { sql.Error }
+{
+    provide { Backwards(turns), CountTurns(turns) } {
+        write_loop(counts,wake,ring,ch,door,.{})?
+    }
+}
+
+test "a monotonic second makes a tick due even if the wall clock went back" {
+    provide { std.sys.Host, sql.sqlite.Memory, SystemZones } {
+        durable()?
+        systole.core.migrate()?
+        let door = open_door("main")?
+        defer close_door(move door)
+        let counts = std.sync.Mutex.new(stats()?)
+        defer { let _ = counts.into_inner() }
+        let wake = std.sync.Channel.new<bool>(1)
+        defer wake.release()
+        let ring = std.sync.Channel.new<bool>(1)
+        defer ring.release()
+        let ch = std.sync.Channel.new<Request>(1)
+        defer { ch.close_drain { move x => reject(move x) } }
+        let reply = std.sync.Channel.new<systole.core.Reply>(1)
+        defer reply.release()
+        add_pending(ch, pending(1,reply))
+        ch.close()
+        let turns = std.sync.Atomic.new<u64>(0)
+        clock_rollback(turns, counts, wake, ring, ch, door)?
+        // Initial tick, the queued request, then another tick before shutdown.
+        assert turns.load(.Acquire) == 3
+    }
+}

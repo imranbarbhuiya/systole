@@ -230,26 +230,27 @@ priv fn write_loop(stats: std.sync.Mutex<Stats>, hints: std.sync.Channel<bool>, 
     let waits = Waiting { line: Vec.new_linear<WaitingClaim>() }
     defer stop_waits(move waits)
     let deadline = now_ms()
+    // Short waits for disconnected clients must not restart this second.
+    let tick_by = 0u64
     let sweep = systole.core.Sweep.new()
     // A close rejects new submissions. Drain operations admitted before it.
     while true {
         let now = now_ms()
-        if now >= deadline || !waits.missed.is_empty() {
+        let start = std.sys.Clock.now()
+        if now >= deadline || start >= tick_by || !waits.missed.is_empty() {
+            tick_by = start.saturating_add(1_000_000_000)
             deadline = tick(stats, hints, ring, now, keep, mut sweep, door, mut waits)?
             if !waits.missed.is_empty() { continue }
         }
         let delay = std.num.clamp(deadline.checked_sub(now_ms()) ?? 0, 0, 1000)
-        let tick_ns = delay.to_u64() * 1_000_000
+        let tick_ns = std.num.min(delay.to_u64() * 1_000_000,tick_by.saturating_sub(std.sys.Clock.now()))
         let ns = if waits.line.is_empty_linear() { tick_ns } else { std.num.min(tick_ns,expire_claims(door,mut waits.line)) }
         match move ch.recv_timeout(ns) {
             .Ok(first) => {
                 let next = commit_group(stats, hints, ring, ch, door, move first, now_ms(), mut waits, deadline)?
                 deadline = std.num.min(deadline, next ?? deadline)
             },
-            .Err(.Timeout) => {
-                // Even if the wall clock went back, tick at least once a second.
-                if ns == tick_ns { deadline = now_ms() }
-            },
+            .Err(.Timeout) => (),
             .Err(.Closed) => break,
         }
     }

@@ -174,7 +174,7 @@ Core checks stored states, limits and times when it reads them. A value it can't
 
 A tick looks up all timers. Between ticks a write can bring the next wake forward. Claims report the earliest new lease and the writer also considers the rate limit of each queue it touched. A job entering a scheduled or waiting state, or an operation other than enqueue, claim or completion, makes the writer look up all timers again. Ending or extending a lease may leave an earlier wake in place until the next tick.
 
-The writer also wakes for the nearest of: next due job, next expiring lease, next schedule, and 1 s. A tick, in its own transaction, handles at most 512 rows of each kind:
+The writer wakes for the next due job, expiring lease or schedule, and at least once per monotonic second even when the wall clock moves back or a claim is waiting. A tick, in its own transaction, handles at most 512 rows of each kind:
 
 1. Jobs that waited for others and are left over from earlier transactions become `ready`, or `failed`.
 2. Expired leases become a retry, `failed` or `held`.

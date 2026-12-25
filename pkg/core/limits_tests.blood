@@ -13,6 +13,41 @@ priv fn turns_down(now: i64, move op: Op) -> bool needs { sql.Db, Zones } fails 
 
 priv fn text_of(n: u64) -> str { std.text.join(["x" for _i in 0..n], "") }
 
+test "ready runs and exceptional jobs keep their ids, fields, events and counters in input order" {
+    provide { TestDb } {
+        migrate()?
+        let batch: Vec<NewJob> = [NewJob { queue: "later", start: .After { delay_ms: 1 } }]
+        for i in 0..(INSERT_ROWS * 2 + 1) {
+            if i == INSERT_ROWS { batch.push(NewJob { queue: "grouped", group: .Some("g") }) }
+            batch.push(NewJob {
+                queue: if i % 2 == 0 { "a" } else { "b" }, name: "job-$i", payload: "$i",
+                priority: i.to_i64(), start: .At { unix_ms: L - i.to_i64() }, max_attempts: 7,
+                backoff: Backoff { kind: .Fixed, base_ms: 300, max_ms: 900 },
+                on_lost: .Hold, traceparent: .Some(TRACE),
+            })
+        }
+        let (reply, changes) = run_noting(L, .Enqueue { jobs: batch.clone() })?
+        let .Enqueued { jobs } = reply else { fail sql.Error.Usage }
+        assert jobs.len() == batch.len() && changes.jobs.len() == batch.len()
+        for i in 0..batch.len() {
+            let id = i.to_i64() + 1
+            let j = job(id)?
+            let want = batch[i]
+            assert jobs[i] == Enqueued { id, duplicate: false }
+            assert changes.jobs[i] == Event { id, queue: want.queue.clone(), state: j.state }
+            assert j.queue == want.queue && j.group == want.group && j.name == want.name && j.payload == want.payload
+            assert j.priority == want.priority && j.max_attempts == want.max_attempts && j.backoff == want.backoff
+            assert j.on_lost == want.on_lost && j.traceparent == want.traceparent && j.created_at == L
+            if want.start is .At(at) { assert j.run_at == at && j.state is .Ready }
+        }
+        assert find_queue("a")? is .Some(q) && q.counts.ready == INSERT_ROWS.to_i64() + 1
+        assert find_queue("b")? is .Some(q) && q.counts.ready == INSERT_ROWS.to_i64()
+        assert next_wake()? == .Some(L + 1)
+        let highest = INSERT_ROWS * 2
+        assert take(L, "a")?.payload == "$highest"
+    }
+}
+
 test "one bad job turns the whole batch down" {
     provide { TestDb } {
         migrate()?

@@ -109,12 +109,78 @@ priv fn ran(mut g: Group, lane: u64, started_at: Option<i64>) {
     time_took(mut g.work[lane].run, elapsed(g.now_ms, started_at ?? g.now_ms))
 }
 
+// A single SQL shape keeps the statement cache bounded. The remainder and
+// jobs with side effects still go through insert_job, in input order.
+priv const INSERT_ROWS: u64 = 16
+
 priv fn enqueue(mut g: Group, jobs: Vec<NewJob>) -> Vec<Enqueued> needs { sql.Db } fails { sql.Error, Refusal } {
     let starts = check_batch(mut g, jobs)?
     check_after(g, jobs, .None)?
     let done: Vec<Enqueued> = Vec.with_capacity(jobs.len())
-    for i in 0..jobs.len() { done.push(insert_job(mut g, jobs[i], starts[i], .None)?) }
+    let i: u64 = 0
+    while i < jobs.len() {
+        let end = i
+        if jobs.len() - i >= INSERT_ROWS {
+            while end < i + INSERT_ROWS {
+                let j = jobs[end]
+                if j.group.is_some() || j.after.is_some() || j.unique.is_some() || starts[end] > g.now_ms { break }
+                end += 1
+            }
+            if end - i == INSERT_ROWS {
+                insert_ready(mut g, jobs, starts, i, mut done)?
+                i = end
+                continue
+            }
+        } else { end = jobs.len() - 1 }
+        // Include the first job that did not fit, then start a fresh run.
+        while i <= end {
+            done.push(insert_job(mut g, jobs[i], starts[i], .None)?)
+            i += 1
+        }
+    }
     done
+}
+
+/// A full run of checked jobs that need only a jobs row and queue counters.
+/// All values come through bindings. Only the fixed placeholders repeat.
+priv fn insert_ready(mut g: Group, jobs: Vec<NewJob>, starts: Vec<i64>, first: u64, mut done: Vec<Enqueued>) needs { sql.Db } fails { sql.Error } {
+    let row = "(?, ?, 0, ?, ?, ?, 0, ?, 0, '', ?, ?, ?, 0, 0, ?, 0, ?, 0, 0, ?, ?)"
+    let values = std.text.repeat("$row,", INSERT_ROWS - 1)
+    let statement = "INSERT INTO jobs(queue, name, state, rank, priority, run_at, attempt, max_attempts, claim_no, worker, backoff, backoff_base_ms, backoff_max_ms, parts, part_bytes, created_at, progress, on_lost, after_count, awaited, traceparent, payload) VALUES $values$row RETURNING id"
+    let args: Vec<sql.Val> = Vec.with_capacity(INSERT_ROWS * 13)
+    for i in first..(first + INSERT_ROWS) {
+        let j = jobs[i]
+        args.push(sql.text(j.queue))
+        args.push(sql.text(j.name))
+        args.push(sql.int(rank_of(j.priority, starts[i])))
+        args.push(sql.int(j.priority))
+        args.push(sql.int(starts[i]))
+        args.push(sql.int(j.max_attempts))
+        args.push(sql.int(if j.backoff.kind is .Fixed { 0 } else { 1 }))
+        args.push(sql.int(j.backoff.base_ms))
+        args.push(sql.int(j.backoff.max_ms))
+        args.push(sql.int(g.now_ms))
+        args.push(sql.int(on_lost_code(j.on_lost)))
+        args.push(sql.ToVal.to_val(j.traceparent)?)
+        args.push(sql.text(j.payload))
+    }
+    let prepared = sql.frag(statement).prepare()?
+    let rows = prepared.returning_all<IdRow>(args)?
+    // bsqlite inserts VALUES in order. Fail the transaction rather than
+    // associate a job with the wrong id if RETURNING ever reorders them.
+    sane(rows.len() == INSERT_ROWS)?
+    let previous: i64 = 0
+    for i in 0..rows.len() {
+        let id = rows[i].id
+        sane(id > previous)?
+        previous = id
+        let queue = jobs[first + i].queue
+        let lane = open_lane(mut g, queue)?
+        count_move(mut g, lane, .None, .Some(READY))
+        g.work[lane].added += 1
+        note(mut g, id, queue, .Ready)
+        done.push(Enqueued { id, duplicate: false })
+    }
 }
 
 /// Checks each job by itself, and says when it may first run.

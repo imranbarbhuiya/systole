@@ -105,6 +105,8 @@ A transaction settles at most 512 of these waits. An ending is written down befo
 
 ## Schema
 
+After validating an ordinary enqueue batch, the writer inserts runs of 16 ready jobs in one SQL statement when none has a group, unique key or dependency. It checks that the database returned one increasing id per input, updates the usual counters and emits the same events in order. Short runs, scheduled jobs, jobs requiring related rows and batches with `then` use individual inserts in the same transaction.
+
 Times are Unix milliseconds. Payloads, results and errors are text. No partial or expression indexes: `bsqlite` refuses them. The tables are in `pkg/core/schema.blood`; this is what their less obvious columns mean.
 
 `bsqlite` stops early on an index only when a query has one `ORDER BY` column, right after the columns it compares for equality, and a `LIMIT` of at most 256. Anything else reads every match first, so a claim would slow down as the table grows. The schema is built around that:

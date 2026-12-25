@@ -112,6 +112,7 @@ priv fn private_steps() -> Vec<Step> {
             .Redact { id: 1 }, .Enqueue([NewJob { queue: "p" }]),
             .Refill { items: [Completion { lease: Lease { id: 3, claim_no: 1 } }], queues: ["p"], limit: 1, worker: "w", lease_ms: 1_000 },
             .Cancel { id: 5 },
+            .Enqueue { jobs: [NewJob { queue: "ready", payload: "$i" } for i in 0..INSERT_ROWS] },
         ] },
         Step { at: CUT + 3, ops: [.PatchQueue { name: "p", patch: QueuePatch { redact_after_ms: .Set(.Some(500)), keep_failed_ms: .Set(.Some(1_000)) } }] },
         // Redacts two jobs, then deletes one.

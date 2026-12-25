@@ -197,7 +197,7 @@ Only `/v1/jobs/batch` and `/v1/complete` accept batches. The HTTP library can re
 | `POST /v1/jobs/cancel`, `/v1/jobs/run` | `{"queue","unique_key"}`. The same for the job that has the key, `not_found` if none has |
 | `POST /v1/claim` | `{"queues":["mail"],"limit":10,"worker":"host-1","lease_ms":30000}`. Never waits |
 | `POST /v1/jobs/{id}/complete` | `{"lease","result"?}` |
-| `POST /v1/complete` | `{"jobs":[{"id","lease","result"?}]}`, up to 1,000, one result per job |
+| `POST /v1/complete` | `{"jobs":[{"id","lease","result"?}]}`, up to 1,000, one result per job. Optional `claim` takes the body of a claim |
 | `POST /v1/jobs/{id}/fail` | `{"lease","error","retry"?: bool,"retry_in_ms"?,"hold"?: bool}`. `hold` with one of the others is `invalid` |
 | `POST /v1/jobs/{id}/heartbeat` | `{"lease","lease_ms"?,"progress"?}`, answers `{"cancelled": bool}` |
 | `PUT /v1/jobs/{id}/steps/{key}` | `{"lease","result"}`. Saves a step once; a repeat returns the saved result |
@@ -272,6 +272,10 @@ Times are Unix ms. Unset fields are `null`, never missing. `payload`, step resul
 `oldest_ready_at` says since when the oldest job that could run has been able to: the later of its `run_at` and `created_at`. It is `null` without such a job, and ignores pauses and limits, so a job held back by a full group counts.
 
 `state` is `scheduled`, `ready`, `active`, `waiting`, `completed`, `failed`, `cancelled`, `held` or `blocked`. Filtering by `ready` includes scheduled jobs, `scheduled` gives only those.
+
+**Completing and claiming together.** With `claim` in a batch completion, the server checks the requested queues, worker, limit and lease before writing any results. If every completion succeeds it claims in the same transaction, after releasing slots and waking dependent jobs. The answer has both `results` and `jobs`, possibly empty. If a completion fails, the others still count and the answer has only `results`. Both parts wait for the same flush. After a lost answer, repeat only the completions. Any jobs in the lost claim keep their leases as usual.
+
+The TypeScript worker asks for replacements when all its slots finish together and there may be more work. It never delays a result to fill a batch. It counts leases from before the request and returns late claims on shutdown. A server that rejects the extra field gets separate requests from then on.
 
 **Idle workers don't poll.** A worker opens one event stream and claims on `ready` or `refresh`, plus once every 15 s in case an event was lost. Cancellation hints trigger a lease check. The database is the truth.
 

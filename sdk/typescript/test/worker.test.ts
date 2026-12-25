@@ -429,3 +429,21 @@ test("stop puts back jobs that arrive in a late claim", async () => {
   const job = await client.jobs.get(id);
   assert.deepEqual([ran, job?.attempt], [false, 0]);
 });
+
+test("a server that rejects claim in a completion is asked the old way from then on", async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const jobs = await client.enqueueMany(Array.from({ length: 5 }, () => ({ queue, name: "job" })));
+  let refused = 0;
+  network.fault = ({ path, body }) => {
+    if (path === "/v1/complete" && JSON.parse(body).claim) {
+      refused++;
+      return Response.json({ error: { code: "invalid", message: "Expected known fields only" } }, { status: 400 });
+    }
+  };
+  const { errors } = work(t, client, { queues: [queue], concurrency: 1, handlers: { job: () => "done" } });
+  for (const { id } of jobs) assert.equal((await finished(client, id)).result, "done");
+  assert.equal(refused, 1);
+  assert.deepEqual(errors, []);
+});

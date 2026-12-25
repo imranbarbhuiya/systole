@@ -788,3 +788,56 @@ test("works with older servers", { skip: older.length === 0 ? "needs SYSTOLE_TES
     await assert.rejects(client.enqueueManyThen([{ queue }], { queue }), code("invalid"));
   }
 });
+
+test("a full worker replaces its jobs without a separate claim and returns a late batch on stop", real, async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const jobs = await client.enqueueMany(Array.from({ length: 6 }, (_, payload) => ({ queue, name: "run", payload })));
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let batches = 0;
+  network.fault = ({ path, body }) => {
+    if (path === "/v1/complete" && JSON.parse(body).claim && ++batches === 2) return gate;
+  };
+  const seen: unknown[] = [];
+  const { worker, errors } = work(t, client, { queues: [queue], concurrency: 2, handlers: { run: (value) => void seen.push(value) } });
+  try {
+    await inState(client, jobs[5]!.id, "active");
+    assert.equal(network.count("/v1/claim"), 1);
+  } finally {
+    const stopped = worker.stop();
+    release();
+    await stopped;
+  }
+  assert.deepEqual(seen, [0, 1, 2, 3]);
+  assert.deepEqual(errors, []);
+  assert.equal(worker.running, 0);
+  for (const { id } of jobs.slice(4)) {
+    await inState(client, id, "ready");
+    assert.equal((await client.jobs.get(id))?.attempt, 0);
+  }
+});
+
+test("a lost answer to a completion with a claim repeats only the completion", real, async (t) => {
+  const network = new Network();
+  const client = connect(network);
+  const queue = newQueue();
+  const jobs = await client.enqueueMany([{ queue, name: "run" }, { queue, name: "run" }]);
+  let lost = false;
+  network.fault = ({ path }) => {
+    if (path === "/v1/complete" && !lost) {
+      lost = true;
+      return "unanswered";
+    }
+  };
+  const { worker, errors } = work(t, client, { queues: [queue], concurrency: 1, handlers: { run: () => 1 } });
+  await until("the result was sent again", () => network.count("/v1/complete") >= 2);
+  await worker.stop();
+  const requests = network.sent.filter((r) => r.path === "/v1/complete").map((r) => JSON.parse(r.body));
+  assert.ok(requests[0].claim);
+  assert.deepEqual(requests[1], { jobs: requests[0].jobs });
+  assert.equal((await client.jobs.get(jobs[0]!.id))?.result, 1);
+  assert.equal((await client.jobs.get(jobs[1]!.id))?.state, "active");
+  assert.deepEqual(errors, []);
+});

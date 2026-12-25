@@ -82,8 +82,18 @@ priv fn apply_op(mut g: Group, move op: Op) -> Reply needs { sql.Db, Zones } fai
     match op {
         .Enqueue { jobs } => .Enqueued { jobs: enqueue(mut g, jobs)? },
         .EnqueueThen { jobs, then, when } => enqueue_then(mut g, jobs, then, when)?,
-        .Claim { queues, limit, worker, lease_ms } => claim(mut g, queues, limit, worker, lease_ms)?,
+        .Claim { queues, limit, worker, lease_ms } => {
+            check_claim(g, queues, limit, worker, lease_ms)?
+            .Claimed(claim(mut g, queues, limit, worker, lease_ms)?)
+        },
         .Complete { items } => complete(mut g, items)?,
+        .Refill { items, queues, limit, worker, lease_ms } => {
+            check_claim(g, queues, limit, worker, lease_ms)?
+            let result = complete(mut g, items)?
+            let .Completed(refusals) = result else { fail sql.Error.Internal }
+            for why in refusals { if why.is_some() { return result } }
+            .Refilled { count: items.len(), jobs: claim(mut g, queues, limit, worker, lease_ms)? }
+        },
         .Fail { lease, error, retry } => fail_job(mut g, lease, error, retry)?,
         .Heartbeat { lease, lease_ms, progress } => heartbeat(mut g, lease, lease_ms, progress)?,
         .SaveStep { lease, key, result } => save_step(mut g, lease, key, result)?,

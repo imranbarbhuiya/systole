@@ -179,7 +179,7 @@ priv fn completion(c: std.json.Cursor, id: i64) -> systole.core.Completion fails
 }
 
 priv fn batch(c: std.json.Cursor, complete: bool) -> systole.core.Op fails { std.json.Bad } {
-    if complete { fields(c, ["jobs"])? } else { fields(c, ["jobs","then"])? }
+    if complete { fields(c, ["jobs","claim"])? } else { fields(c, ["jobs","then"])? }
     let items: Vec<systole.core.Completion> = []
     let jobs: Vec<systole.core.NewJob> = []
     let list = c.field("jobs")?
@@ -191,7 +191,13 @@ priv fn batch(c: std.json.Cursor, complete: bool) -> systole.core.Op fails { std
         } else { jobs.push(new_job(v)?) }
     }
     if jobs.is_empty() && items.is_empty() { fail bad("non-empty jobs") }
-    if complete { return .Complete(move items) }
+    if complete {
+        if c.get_field("claim")? is .Some(next) {
+            let .Claim { queues, limit, worker, lease_ms } = claim(next)? else { fail bad("claim") }
+            return .Refill { items, queues, limit, worker, lease_ms }
+        }
+        return .Complete(move items)
+    }
     if c.get_field("then")? is .Some(t) {
         fields(t, ["job","when"])?
         return .EnqueueThen { jobs, then: new_job(t.field("job")?)?, when: when(t)? }

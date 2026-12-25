@@ -27,6 +27,30 @@ const claim = async (queue, more = {}) => (await post("claim", { queues: [queue]
 const state = async id => (await get("jobs/" + id)).state;
 const counts = async queue => (await get("queues/" + queue)).counts;
 
+async function refill() {
+  const queue = "refill";
+  await put("queues/refill", { max_active: 1 });
+  const first = await add(queue);
+  const second = await add(queue, { priority: 1, after: { jobs: [first.id] } });
+  const third = await add(queue);
+  const [{ id, lease }] = await claim(queue);
+  const jobs = [{ id, lease, result: 42 }];
+  const next = { queues: [queue], worker: "next", limit: 1, lease_ms: 30_000 };
+  await post("complete", { jobs, claim: { ...next, limit: 0 } }, 400, "invalid");
+  assert.equal(await state(id), "active");
+  const answer = await post("complete", { jobs, claim: next });
+  assert.deepEqual(answer.results, [{ ok: true }]);
+  assert.deepEqual(answer.jobs.map(j => j.id), [second.id]);
+  assert.equal((await get("jobs/" + id)).result, 42);
+  const done = { id: second.id, lease: answer.jobs[0].lease };
+  const partial = await post("complete", { jobs: [done, ...jobs], claim: next });
+  assert.deepEqual(partial.results[0], { ok: true });
+  assert.equal(partial.results[1].error.code, "lease_lost");
+  assert.equal(partial.jobs, undefined);
+  assert.equal(await state(second.id), "completed");
+  assert.equal(await state(third.id), "ready");
+}
+
 async function hold() {
   for (const on_lost of ["no", null, true]) await post("jobs", { queue: "hold", on_lost }, 400, "invalid");
   assert.equal((await get("jobs/" + (await add("plain")).id)).on_lost, "retry");
@@ -183,7 +207,7 @@ async function pushes() {
 
 try {
   s = await start(dir);
-  for (const test of [hold, keys, after, schedules, crash, pushes]) {
+  for (const test of [refill, hold, keys, after, schedules, crash, pushes]) {
     await test();
     console.log("ok", test.name);
   }

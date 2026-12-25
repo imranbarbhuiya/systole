@@ -263,12 +263,16 @@ priv struct ReadyRow {
 /// What a claim reads.
 priv const READY_ROW: str = "id, name, group_name, attempt, max_attempts, claim_no, run_at, created_at, parts, part_bytes, on_lost, after_count, traceparent, payload"
 
-priv fn claim(mut g: Group, queues: Vec<str>, limit: i64, worker: str, lease_ms: i64) -> Reply needs { sql.Db } fails { sql.Error, Refusal } {
+priv fn check_claim(g: Group, queues: Vec<str>, limit: i64, worker: str, lease_ms: i64) fails { Refusal } {
     if queues.is_empty() || queues.len() > MAX_CLAIM_QUEUES { fail invalid("a claim must name 1 to 100 queues") }
     for q in queues { check_name("queue", q)? }
     check_range("limit", limit, 1, MAX_BATCH.to_i64())?
     check_optional_name("worker", worker)?
     check_lease(lease_ms, g.now_ms)?
+}
+
+/// Everything that can refuse the claim was checked before the first write.
+priv fn claim(mut g: Group, queues: Vec<str>, limit: i64, worker: str, lease_ms: i64) -> Vec<Claimed> needs { sql.Db } fails { sql.Error } {
     if !g.promoted { let _ = promote(mut g)? }
     let jobs: Vec<Claimed> = []
     let bytes: i64 = 0
@@ -311,7 +315,7 @@ priv fn claim(mut g: Group, queues: Vec<str>, limit: i64, worker: str, lease_ms:
         // has something to claim. Every such claim moved a job, so this ends.
         if full || early >= CHUNK || jobs.len().to_i64() == limit { g.lanes[lane].nudged = true }
     }
-    .Claimed { jobs }
+    jobs
 }
 
 /// Makes a ready job scheduled again.

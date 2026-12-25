@@ -283,6 +283,8 @@ pub enum Op {
     EnqueueThen { jobs: Vec<NewJob>, then: NewJob, when: When },
     Claim { queues: Vec<str>, limit: i64, worker: str, lease_ms: i64 },
     Complete { items: Vec<Completion> },
+    /// Claim only if every completion succeeded. Never repeat a claim after a lost reply.
+    Refill { items: Vec<Completion>, queues: Vec<str>, limit: i64, worker: str, lease_ms: i64 },
     Fail { lease: Lease, error: str, retry: Retry },
     Heartbeat { lease: Lease, lease_ms: i64, progress: Option<i64> },
     SaveStep { lease: Lease, key: str, result: str },
@@ -360,6 +362,8 @@ pub enum Reply {
     Claimed { jobs: Vec<Claimed> },
     /// One entry per item, in order. `.None` is success.
     Completed { refusals: Vec<Option<Refusal>> },
+    /// All results were accepted and the slots filled again where possible.
+    Refilled { count: u64, jobs: Vec<Claimed> },
     /// The state the job is in now.
     Moved { state: State },
     /// `cancelled` tells the worker to stop.

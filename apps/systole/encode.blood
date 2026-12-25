@@ -62,8 +62,17 @@ priv fn awaited(jobs: Option<Vec<systole.core.Awaited>>) -> str {
     out
 }
 
-priv fn claimed(jobs: Vec<systole.core.Claimed>) -> str {
-    let out = "{\"jobs\":["
+priv fn claimed(jobs: Vec<systole.core.Claimed>, completed: u64 = 0) -> str {
+    let out = "{"
+    if completed > 0 {
+        out.push("\"results\":[")
+        for i in 0..completed {
+            separator(mut out,i)
+            out.push(Answer {}.body)
+        }
+        out.push("],")
+    }
+    out.push("\"jobs\":[")
     for i in 0..jobs.len() {
         separator(mut out,i)
         let j = jobs[i]
@@ -106,6 +115,7 @@ priv fn answer(reply: systole.core.Reply, route: u32) -> Answer {
         },
         .EnqueuedThen { jobs, then } => Answer { body: "${enqueued_all(jobs)},\"then\":${enqueued(then)}}" },
         .Claimed(jobs) => Answer { body: claimed(jobs) },
+        .Refilled { count, jobs } => Answer { body: claimed(jobs,count) },
         .Completed(items) => {
             if route == COMPLETE {
                 let item = items.get_view(0) ?? return overloaded()

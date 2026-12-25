@@ -127,6 +127,7 @@ priv fn ops_in(queue: str) -> Vec<(Op, Right)> {
         (.EnqueueThen { jobs: [own.clone()], then: j.clone(), when: .Completed }, .Enqueue),
         (.EnqueueThen { jobs: [j.clone()], then: own.clone(), when: .Completed }, .Enqueue),
         (.Claim { queues: ["a", queue.clone()], limit: 1, worker: "w", lease_ms: 5_000 }, .Work),
+        (.Refill { items: [Completion { lease: Lease { id: 1, claim_no: 1 } }], queues: ["a", queue.clone()], limit: 1, worker: "w", lease_ms: 5_000 }, .Work),
         (.CancelKey { queue: queue.clone(), key: "k" }, .Manage),
         (.RunKey { queue: queue.clone(), key: "k" }, .Manage),
         (.PatchQueue { name: queue.clone(), patch: QueuePatch { paused: .Set(true) } }, .Manage),

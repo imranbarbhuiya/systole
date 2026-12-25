@@ -1,6 +1,6 @@
 import type { Transport } from "./http.ts";
 import { encode, segment, type Json } from "./json.ts";
-import { hasCode, SystoleError, type ApiErrorCode } from "./errors.ts";
+import { hasCode, SystoleError } from "./errors.ts";
 import { Fields, readClaimed, readCompletion, type Claimed } from "./wire.ts";
 
 export interface Completion {
@@ -11,8 +11,8 @@ export interface Completion {
 }
 
 /**
- * The calls only a worker makes. All but `claim` are safe to repeat, because the server refuses a
- * lease that is no longer current. They repeat until `signal` says that the lease has ended.
+ * A request that claims work must never be repeated blindly. A completion alone is safe
+ * to repeat because the server refuses a lease that is no longer current.
  */
 export class LeaseApi {
   readonly #transport: Transport;
@@ -36,18 +36,25 @@ export class LeaseApi {
     return new Fields(answer).list("jobs", readClaimed);
   }
 
-  /** One answer per item, in order. `null` is success. The caller repeats it. */
-  async complete(items: readonly Completion[], timeoutMs: number): Promise<({ code: ApiErrorCode; message: string } | null)[]> {
+  /** One answer per item, in order. A claim runs only if every result was accepted. */
+  async complete(items: readonly Completion[], timeoutMs: number, claim?: { queues: readonly string[]; worker: string }) {
     const jobs = items.map(({ id, lease, result }) => `{"id":${encode(id)},"lease":${encode(lease)}${result === undefined ? "" : `,"result":${result}`}}`);
+    const next = claim ? `,"claim":${encode({ ...claim, limit: items.length, lease_ms: this.#leaseMs })}` : "";
     const answer = await this.#transport.call({
       method: "POST",
       path: "/v1/complete",
-      body: `{"jobs":[${jobs.join(",")}]}`,
-      repeatable: true,
+      body: `{"jobs":[${jobs.join(",")}]${next}}`,
+      repeatable: !claim,
       retries: 0,
       timeoutMs,
     });
-    return new Fields(answer).list("results", readCompletion);
+    const fields = new Fields(answer);
+    const results = fields.list("results", readCompletion);
+    const refill = claim && fields.json("jobs") !== null ? fields.list("jobs", readClaimed) : undefined;
+    if (refill && (refill.length > items.length || results.length !== items.length || results.some((r) => r !== null))) {
+      throw new SystoleError("unexpected_response", "The claim does not match the completed jobs");
+    }
+    return { results, refill };
   }
 
   async fail(lease: string, id: string, failure: { error: string; retry?: boolean; retryInMs?: number | undefined }, signal: AbortSignal): Promise<void> {

@@ -115,6 +115,8 @@ It keeps one event stream open, claims when the server reports work, and never c
 
 `throw new JobError("no such user", { retry: false })` fails a job for good. `{ retryInMs: 60_000 }` picks the delay.
 
+An idle worker lets its open claim finish on stop and returns any jobs it gets without using an attempt. This can add up to a quarter of a lease, at most 3 seconds, even with `timeoutMs: 0`.
+
 `stop({ timeoutMs })` lets running jobs finish, for 25 s by default. Then it aborts their signals. A handler that throws the signal's reason, as `fetch` does, puts its job back without using an attempt.
 
 A job with `onLost: "hold"` was cut off in the middle then. So any error from its handler makes it `held`, unless that is a `JobError` with `retry: false`, and a person has to decide. Give `stop` enough time for such jobs to finish.

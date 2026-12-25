@@ -75,7 +75,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   /** Whether a claim may find something. */
   #mayHaveWork = true;
   #lastClaim = 0;
-  #waitSupported = true;
+  #waiting = false;
   #pending: { jobs: Claimed[]; askedAt: number } | undefined;
   #wake: () => void = () => {};
 
@@ -120,6 +120,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
    * Stops claiming, and resolves when the running jobs are done. After `timeoutMs` (default 25 s) it
    * aborts their `ctx.signal`, gives them one more second and lets go of the rest, which run again
    * elsewhere once their lease ends, or are `held` with `onLost: "hold"`.
+   * An idle claim can take up to another quarter of a lease, at most three seconds.
    */
   stop(options: { timeoutMs?: number } = {}): Promise<void> {
     this.#stopped ??= this.#stop(options.timeoutMs ?? 25_000);
@@ -129,6 +130,8 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   async #stop(timeoutMs: number): Promise<void> {
     this.#stopping.abort(new WorkerStoppedError("The worker is stopping"));
     this.#wake();
+    // An open wait can already own a lease. Let it return, even for a zero timeout.
+    if (this.#waiting) await this.#claiming;
     const idle = this.#idle();
     if (await within(idle, timeoutMs)) return;
     for (const run of this.#runs.keys()) run.interrupt();
@@ -183,13 +186,17 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   async #claimLoop(): Promise<void> {
     const stopping = this.#stopping.signal;
     let failures = 0;
+    let waitFailures = 0;
+    let reportedWait = false;
+    let retryWaitAt = 0;
+    const retryWait = () => monotonic() + 55_000 + Math.random() * 10_000;
     while (!stopping.aborted) {
       const free = this.#concurrency - this.#runs.size;
-      // Leave one cancellable claim with the writer while idle. Shorter custom
-      // poll intervals still use the event stream and the configured timer.
-      const wait = !this.#mayHaveWork && !this.#runs.size && this.#waitSupported && this.#pollMs >= Math.min(3_000, this.#leaseMs / 4);
+      // Shorter custom poll intervals still use the event stream and the configured timer.
+      const idle = !this.#mayHaveWork && !this.#runs.size && this.#pollMs >= Math.min(3_000, this.#leaseMs / 4);
+      const wait = idle && monotonic() >= retryWaitAt;
       if (free <= 0 || this.#pending || (!this.#mayHaveWork && !wait)) {
-        await this.#sleepUntilWoken(free > 0);
+        await this.#sleepUntilWoken(free > 0, idle ? retryWaitAt : Infinity);
         continue;
       }
       // Before the request, so that an event during it leads to another claim.
@@ -198,29 +205,43 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       const askedAt = monotonic();
       this.#lastClaim = askedAt;
       try {
-        const jobs = await this.#api.claim(this.#options.queues, limit, this.name, wait ? stopping : undefined);
+        this.#waiting = wait;
+        const jobs = await this.#api.claim(this.#options.queues, limit, this.name, wait);
         failures = 0;
+        if (wait) {
+          waitFailures = 0;
+          reportedWait = false;
+        } else if (waitFailures === 2) {
+          // A proxy may cut long requests while ordinary claims keep succeeding.
+          retryWaitAt = retryWait();
+          waitFailures = 0;
+        }
         for (const job of jobs) this.#begin(job, askedAt);
         if (jobs.length >= limit) this.#mayHaveWork = true;
       } catch (error) {
         if (wait && stopping.aborted) return;
         if (wait && error instanceof SystoleError && (error.status === 404 || hasCode(error, "overloaded"))) {
-          this.#waitSupported = false;
+          retryWaitAt = error.status === 404 ? Infinity : retryWait();
+          waitFailures = 0;
           continue;
         }
-        if (failures === 0) this.#report(error); // Once per outage.
+        if (failures === 0 && !(wait && reportedWait)) this.#report(error); // Once per outage.
+        if (wait) reportedWait = true;
+        waitFailures = wait ? waitFailures + 1 : 0;
         this.#mayHaveWork = true;
         await delay(backoff(failures++, 250, 15_000), stopping);
+      } finally {
+        this.#waiting = false;
       }
     }
   }
 
   /** Until there may be work, a slot is free or it is time to claim anyway. */
-  async #sleepUntilWoken(poll: boolean): Promise<void> {
+  async #sleepUntilWoken(poll: boolean, retryWaitAt: number): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     await new Promise<void>((resolve) => {
       this.#wake = resolve;
-      if (poll) timer = setTimeout(() => this.#look(), Math.max(0, this.#lastClaim + this.#pollMs - monotonic()));
+      if (poll) timer = setTimeout(() => this.#look(), Math.max(0, Math.min(this.#lastClaim + this.#pollMs, retryWaitAt) - monotonic()));
     });
     clearTimeout(timer);
   }

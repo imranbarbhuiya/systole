@@ -59,8 +59,13 @@ export class Transport {
     return this.#options.timeoutMs;
   }
 
-  async call(call: Call): Promise<Json> {
+  call(call: Call): Promise<Json> {
     const retries = call.retries ?? this.#options.retries;
+    if (retries === 0 && !call.insist) return this.#once(call);
+    return this.#callWithRetries(call, retries);
+  }
+
+  async #callWithRetries(call: Call, retries: number): Promise<Json> {
     let answerLost = false;
     for (let failures = 0; ; failures++) {
       try {
@@ -103,16 +108,24 @@ export class Transport {
     return response.body;
   }
 
-  async #once(call: Call): Promise<Json> {
-    call.signal?.throwIfAborted();
+  #once(call: Call): Promise<Json> {
+    if (call.signal?.aborted) return Promise.reject(call.signal.reason);
     const timeoutMs = call.timeoutMs ?? this.#options.timeoutMs;
     if (this.#pool && globalThis.fetch === initialFetch) {
-      const { status, text } = await this.#pool.request(call.method, call.path, call.body, timeoutMs, call.signal).catch((cause: unknown) => {
-        call.signal?.throwIfAborted();
-        throw noAnswer(call.method, call.path, cause);
-      });
-      return this.#read(call, status, text);
+      return this.#pool.requestMapped(
+        call.method,
+        call.path,
+        call.body,
+        timeoutMs,
+        call.signal,
+        (status, text) => this.#read(call, status, text),
+        (cause) => (call.signal?.aborted ? call.signal.reason : noAnswer(call.method, call.path, cause)),
+      );
     }
+    return this.#onceFetch(call, timeoutMs);
+  }
+
+  async #onceFetch(call: Call, timeoutMs: number): Promise<Json> {
     const controller = new AbortController();
     const giveUp = () => controller.abort(call.signal?.reason);
     call.signal?.addEventListener("abort", giveUp);

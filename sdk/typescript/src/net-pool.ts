@@ -5,7 +5,15 @@ import { monotonic } from "./time.ts";
 const IDLE_MS = 30_000;
 /** Cap idle pooled sockets so bursts don't hold descriptors forever. */
 const MAX_IDLE = 64;
+/** Cap cached static header prefixes so dynamic paths (e.g. /v1/jobs/{id}) stay bounded. */
+const MAX_HEAD_CACHE = 32;
 const CRLF2 = Buffer.from("\r\n\r\n");
+
+/** Module-level scratch fields populated by `parseHead` (JS is single-threaded, zero allocation). */
+let pStatus = 0;
+let pContentLength = -1;
+let pChunked = false;
+let pCloseAfter = false;
 
 export interface RawResponse {
   status: number;
@@ -13,8 +21,10 @@ export interface RawResponse {
 }
 
 interface ActiveReq {
-  resolve: (response: RawResponse) => void;
+  resolve: (value: any) => void;
   reject: (error: unknown) => void;
+  onResponse: ((status: number, text: string) => unknown) | undefined;
+  onError: ((cause: unknown) => unknown) | undefined;
   deadline: number;
   signal: AbortSignal | undefined;
   onAbort: (() => void) | undefined;
@@ -51,6 +61,8 @@ export class NetPool {
   readonly #headAscii: boolean;
   readonly #free: Conn[] = [];
   readonly #active = new Set<Conn>();
+  readonly #postCache = new Map<string, string>();
+  readonly #noBodyCache = new Map<string, string>();
   #timer: ReturnType<typeof setTimeout> | undefined;
   #timerAt = Infinity;
 
@@ -69,15 +81,31 @@ export class NetPool {
   }
 
   request(method: string, path: string, body: string | undefined, timeoutMs: number, signal?: AbortSignal): Promise<RawResponse> {
+    return this.requestMapped(method, path, body, timeoutMs, signal, undefined, undefined);
+  }
+
+  /**
+   * Sends an HTTP/1.1 request and transforms the response (or transport error) directly before
+   * settling the returned Promise, avoiding intermediate `{ status, text }` objects and async hops.
+   */
+  requestMapped<T>(
+    method: string,
+    path: string,
+    body: string | undefined,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+    onResponse: ((status: number, text: string) => T) | undefined,
+    onError: ((cause: unknown) => unknown) | undefined,
+  ): Promise<T> {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) return reject(signal.reason ?? new Error("aborted"));
       const conn = this.#acquire();
       const deadline = monotonic() + timeoutMs;
-      const active: ActiveReq = { resolve, reject, deadline, signal, onAbort: undefined, aborted: false };
+      const active: ActiveReq = { resolve, reject, onResponse, onError, deadline, signal, onAbort: undefined, aborted: false };
       if (signal) {
         const onAbort = () => {
           active.aborted = true;
-          this.#fail(conn, new Error("aborted"));
+          this.#fail(conn, signal.reason ?? new Error("aborted"));
         };
         active.onAbort = onAbort;
         signal.addEventListener("abort", onAbort, { once: true });
@@ -87,15 +115,34 @@ export class NetPool {
       this.#armTimer(deadline);
 
       if (body === undefined) {
-        const head = `${method} ${this.#prefix}${path}${method === "GET" || method === "DELETE" ? this.#noBodyHead : this.#emptyPostHead}`;
+        let head: string | undefined;
+        if (method === "GET") {
+          head = this.#noBodyCache.get(path);
+          if (head === undefined) {
+            head = `GET ${this.#prefix}${path}${this.#noBodyHead}`;
+            if (this.#noBodyCache.size < MAX_HEAD_CACHE && path.length <= 40) this.#noBodyCache.set(path, head);
+          }
+        } else {
+          head = `${method} ${this.#prefix}${path}${method === "DELETE" ? this.#noBodyHead : this.#emptyPostHead}`;
+        }
         conn.socket.write(head, this.#headAscii && Buffer.byteLength(path) === path.length ? "latin1" : "utf8");
       } else {
         const bytes = Buffer.byteLength(body, "utf8");
-        const head = `${method} ${this.#prefix}${path}${this.#postHead}${bytes}\r\n\r\n`;
-        if (this.#headAscii && bytes === body.length && Buffer.byteLength(path) === path.length) {
-          conn.socket.write(head + body, "latin1");
+        let headPrefix: string | undefined;
+        if (method === "POST") {
+          headPrefix = this.#postCache.get(path);
+          if (headPrefix === undefined) {
+            headPrefix = `POST ${this.#prefix}${path}${this.#postHead}`;
+            if (this.#postCache.size < MAX_HEAD_CACHE && path.length <= 40) this.#postCache.set(path, headPrefix);
+          }
         } else {
-          conn.socket.write(head + body, "utf8");
+          headPrefix = `${method} ${this.#prefix}${path}${this.#postHead}`;
+        }
+        const msg = `${headPrefix}${bytes}\r\n\r\n${body}`;
+        if (this.#headAscii && bytes === body.length && Buffer.byteLength(path) === path.length) {
+          conn.socket.write(msg, "latin1");
+        } else {
+          conn.socket.write(msg, "utf8");
         }
       }
     });
@@ -233,21 +280,23 @@ export class NetPool {
         headBuf = headBuf === null ? chunk : Buffer.concat([headBuf, chunk]);
         const sep = headBuf.indexOf(CRLF2);
         if (sep === -1) return;
-        const parsed = parseHead(headBuf, sep);
-        if (!parsed) {
+        if (!parseHead(headBuf, sep)) {
           failBeforeOpen(new Error("malformed HTTP response"));
           return;
         }
-        if (parsed.status >= 300 && parsed.status < 400) {
+        const status = pStatus;
+        const contentLength = pContentLength;
+        const isChunked = pChunked;
+        if (status >= 300 && status < 400) {
           failBeforeOpen(new Error("unexpected redirect"));
           return;
         }
         const rest = headBuf.subarray(sep + 4);
         headBuf = null;
-        chunked = parsed.chunked;
-        if (parsed.status < 200 || parsed.status > 299) {
-          errorStatus = parsed.status;
-          errorContentLength = parsed.contentLength;
+        chunked = isChunked;
+        if (status < 200 || status > 299) {
+          errorStatus = status;
+          errorContentLength = contentLength;
           errorChunks = rest.length > 0 ? [rest] : [];
           if (errorContentLength >= 0 && rest.length >= errorContentLength) {
             settled = true;
@@ -258,7 +307,7 @@ export class NetPool {
           return;
         }
         settled = true;
-        resolve({ status: parsed.status, body: iterable });
+        resolve({ status, body: iterable });
         if (rest.length > 0) feedBody(rest);
       });
 
@@ -345,7 +394,17 @@ export class NetPool {
       this.#free.push(conn);
       this.#armTimer(conn.idleAt + IDLE_MS);
     }
-    if (!active.aborted) active.resolve({ status, text });
+    if (!active.aborted) {
+      if (active.onResponse) {
+        try {
+          active.resolve(active.onResponse(status, text));
+        } catch (err) {
+          active.reject(err);
+        }
+      } else {
+        active.resolve({ status, text });
+      }
+    }
   }
 
   #fail(conn: Conn, error: unknown): void {
@@ -356,7 +415,8 @@ export class NetPool {
       this.#active.delete(conn);
       if (active.onAbort && active.signal) active.signal.removeEventListener("abort", active.onAbort);
       conn.socket.destroy();
-      active.reject(error);
+      if (active.onError && !active.aborted) active.reject(active.onError(error));
+      else active.reject(error);
     } else {
       this.#removeFree(conn);
       conn.socket.destroy();
@@ -379,7 +439,7 @@ export class NetPool {
     // EOF-delimited response (Connection: close without Content-Length or Transfer-Encoding).
     if (conn.headEnd !== -1 && !conn.chunked && conn.contentLength === -1) {
       const buf = conn.chunks ? (conn.chunks.length === 1 ? conn.chunks[0]! : Buffer.concat(conn.chunks, conn.chunksBytes)) : Buffer.alloc(0);
-      this.#finish(conn, conn.status, buf.toString("utf8", conn.headEnd + 4), true);
+      this.#finish(conn, conn.status, buf.toString("utf8"), true);
       return;
     }
     this.#fail(conn, new Error("socket hang up"));
@@ -403,54 +463,58 @@ export class NetPool {
     if (conn.chunks === null && conn.headEnd === -1) {
       const sep = chunk.indexOf(CRLF2);
       if (sep !== -1) {
-        const parsed = parseHead(chunk, sep);
-        if (!parsed) {
+        if (!parseHead(chunk, sep)) {
           this.#fail(conn, new Error("malformed HTTP response"));
           return;
         }
-        if (parsed.status >= 100 && parsed.status < 200) {
+        const status = pStatus;
+        const contentLength = pContentLength;
+        const chunked = pChunked;
+        const closeAfter = pCloseAfter;
+        if (status >= 100 && status < 200) {
           const rest = chunk.subarray(sep + 4);
           if (rest.length > 0) this.#onData(conn, rest);
           return;
         }
-        if (parsed.status >= 300 && parsed.status < 400) {
+        if (status >= 300 && status < 400) {
           this.#fail(conn, new Error("unexpected redirect"));
           return;
         }
-        if (parsed.status === 204 || parsed.status === 304) {
-          this.#finish(conn, parsed.status, "", parsed.closeAfter || chunk.length > sep + 4);
+        if (status === 204 || status === 304) {
+          this.#finish(conn, status, "", closeAfter || chunk.length > sep + 4);
           return;
         }
         const bodyStart = sep + 4;
-        if (!parsed.chunked && parsed.contentLength >= 0) {
-          const bodyEnd = bodyStart + parsed.contentLength;
+        if (!chunked && contentLength >= 0) {
+          const bodyEnd = bodyStart + contentLength;
           if (chunk.length === bodyEnd) {
-            this.#finish(conn, parsed.status, chunk.toString("utf8", bodyStart, bodyEnd), parsed.closeAfter);
+            this.#finish(conn, status, chunk.toString("utf8", bodyStart, bodyEnd), closeAfter);
             return;
           }
           if (chunk.length > bodyEnd) {
-            this.#finish(conn, parsed.status, chunk.toString("utf8", bodyStart, bodyEnd), true);
+            this.#finish(conn, status, chunk.toString("utf8", bodyStart, bodyEnd), true);
             return;
           }
         }
-        if (parsed.chunked) {
+        if (chunked) {
           const decoded = decodeChunked(chunk, bodyStart);
           if (decoded === "invalid") {
             this.#fail(conn, new Error("malformed chunked response"));
             return;
           }
           if (decoded !== undefined) {
-            this.#finish(conn, parsed.status, decoded.body.toString("utf8"), parsed.closeAfter || decoded.end !== chunk.length);
+            this.#finish(conn, status, decoded.body.toString("utf8"), closeAfter || decoded.end !== chunk.length);
             return;
           }
         }
-        conn.headEnd = sep;
-        conn.status = parsed.status;
-        conn.contentLength = parsed.contentLength;
-        conn.chunked = parsed.chunked;
-        conn.closeAfter = parsed.closeAfter;
-        conn.chunks = [chunk];
-        conn.chunksBytes = chunk.length;
+        const bodyPart = chunk.subarray(bodyStart);
+        conn.headEnd = 0;
+        conn.status = status;
+        conn.contentLength = contentLength;
+        conn.chunked = chunked;
+        conn.closeAfter = closeAfter;
+        conn.chunks = bodyPart.length > 0 ? [bodyPart] : [];
+        conn.chunksBytes = bodyPart.length;
         return;
       }
       conn.chunks = [chunk];
@@ -464,49 +528,55 @@ export class NetPool {
 
     if (conn.headEnd === -1) {
       const buf = Buffer.concat(conn.chunks!, conn.chunksBytes);
-      conn.chunks = [buf];
       const sep = buf.indexOf(CRLF2);
-      if (sep === -1) return;
-      const parsed = parseHead(buf, sep);
-      if (!parsed) {
+      if (sep === -1) {
+        conn.chunks = [buf];
+        return;
+      }
+      if (!parseHead(buf, sep)) {
         this.#fail(conn, new Error("malformed HTTP response"));
         return;
       }
-      if (parsed.status >= 100 && parsed.status < 200) {
+      const status = pStatus;
+      const contentLength = pContentLength;
+      const chunked = pChunked;
+      const closeAfter = pCloseAfter;
+      if (status >= 100 && status < 200) {
         conn.chunks = null;
         conn.chunksBytes = 0;
         const rest = buf.subarray(sep + 4);
         if (rest.length > 0) this.#onData(conn, rest);
         return;
       }
-      if (parsed.status >= 300 && parsed.status < 400) {
+      if (status >= 300 && status < 400) {
         this.#fail(conn, new Error("unexpected redirect"));
         return;
       }
-      if (parsed.status === 204 || parsed.status === 304) {
-        this.#finish(conn, parsed.status, "", parsed.closeAfter || buf.length > sep + 4);
+      if (status === 204 || status === 304) {
+        this.#finish(conn, status, "", closeAfter || buf.length > sep + 4);
         return;
       }
-      conn.headEnd = sep;
-      conn.status = parsed.status;
-      conn.contentLength = parsed.contentLength;
-      conn.chunked = parsed.chunked;
-      conn.closeAfter = parsed.closeAfter;
+      const bodyPart = buf.subarray(sep + 4);
+      conn.headEnd = 0;
+      conn.status = status;
+      conn.contentLength = contentLength;
+      conn.chunked = chunked;
+      conn.closeAfter = closeAfter;
+      conn.chunks = bodyPart.length > 0 ? [bodyPart] : [];
+      conn.chunksBytes = bodyPart.length;
     }
 
-    const bodyStart = conn.headEnd + 4;
     if (!conn.chunked && conn.contentLength >= 0) {
-      const needed = bodyStart + conn.contentLength;
-      if (conn.chunksBytes >= needed) {
+      if (conn.chunksBytes >= conn.contentLength) {
         const buf = conn.chunks!.length === 1 ? conn.chunks![0]! : Buffer.concat(conn.chunks!, conn.chunksBytes);
-        this.#finish(conn, conn.status, buf.toString("utf8", bodyStart, needed), conn.closeAfter || conn.chunksBytes > needed);
+        this.#finish(conn, conn.status, buf.toString("utf8", 0, conn.contentLength), conn.closeAfter || conn.chunksBytes > conn.contentLength);
       }
       return;
     }
     if (conn.chunked) {
       const buf = conn.chunks!.length === 1 ? conn.chunks![0]! : Buffer.concat(conn.chunks!, conn.chunksBytes);
       conn.chunks = [buf];
-      const decoded = decodeChunked(buf, bodyStart);
+      const decoded = decodeChunked(buf, 0);
       if (decoded === "invalid") {
         this.#fail(conn, new Error("malformed chunked response"));
         return;
@@ -555,22 +625,15 @@ export class NetPool {
   }
 }
 
-interface ParsedHead {
-  status: number;
-  contentLength: number;
-  chunked: boolean;
-  closeAfter: boolean;
-}
-
-/** Zero-allocation HTTP/1.x status line and header scanner. */
-function parseHead(buf: Buffer, sep: number): ParsedHead | undefined {
-  if (sep < 12) return undefined;
+/** Zero-allocation HTTP/1.x status line and header scanner. Populates module-level scratch vars. */
+function parseHead(buf: Buffer, sep: number): boolean {
+  if (sep < 12) return false;
   // "HTTP/1.x NNN"
-  if (buf[0] !== 72 || buf[1] !== 84 || buf[2] !== 84 || buf[3] !== 80 || buf[4] !== 47 || buf[8] !== 32) return undefined;
+  if (buf[0] !== 72 || buf[1] !== 84 || buf[2] !== 84 || buf[3] !== 80 || buf[4] !== 47 || buf[8] !== 32) return false;
   const d0 = buf[9]! - 48;
   const d1 = buf[10]! - 48;
   const d2 = buf[11]! - 48;
-  if (d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9) return undefined;
+  if (d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9) return false;
   const status = d0 * 100 + d1 * 10 + d2;
   const http10 = buf[5] === 49 && buf[6] === 46 && buf[7] === 48;
 
@@ -579,7 +642,13 @@ function parseHead(buf: Buffer, sep: number): ParsedHead | undefined {
   let closeAfter = http10;
 
   let pos = buf.indexOf(10, 12); // '\n' after status line
-  if (pos === -1 || pos > sep) return { status, contentLength, chunked, closeAfter };
+  if (pos === -1 || pos > sep) {
+    pStatus = status;
+    pContentLength = contentLength;
+    pChunked = chunked;
+    pCloseAfter = closeAfter;
+    return true;
+  }
   pos++;
 
   while (pos < sep) {
@@ -615,7 +684,11 @@ function parseHead(buf: Buffer, sep: number): ParsedHead | undefined {
     pos = lineEnd + 1;
   }
 
-  return { status, contentLength, chunked, closeAfter };
+  pStatus = status;
+  pContentLength = contentLength;
+  pChunked = chunked;
+  pCloseAfter = closeAfter;
+  return true;
 }
 
 function matchAsciiLower(buf: Buffer, offset: number, lower: string): boolean {

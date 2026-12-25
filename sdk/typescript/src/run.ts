@@ -68,54 +68,32 @@ const MAX_KEY = 190;
 /** Shared abort reason when disposing a run whose signal was accessed. Avoids capturing a stack trace per job. */
 const RELEASED_REASON = new LeaseLostError("The worker let go of this job");
 
-/** Lightweight prototype-backed context so normal jobs allocate no closures or AbortControllers. */
-class RunContext implements JobContext {
-  readonly #run: Run;
-  readonly #claimed: Claimed;
-
-  constructor(run: Run, claimed: Claimed) {
-    this.#run = run;
-    this.#claimed = claimed;
-  }
-
-  get id(): string { return this.#claimed.id; }
-  get queue(): string { return this.#claimed.queue; }
-  get group(): string | null { return this.#claimed.group; }
-  get name(): string { return this.#claimed.name; }
-  get attempt(): number { return this.#claimed.attempt; }
-  get maxAttempts(): number { return this.#claimed.maxAttempts; }
-  get after(): readonly AwaitedJob[] | null { return this.#claimed.after; }
-  get onLost(): OnLost | "unknown" | null { return this.#claimed.onLost; }
-  get traceparent(): string | null { return this.#claimed.traceparent; }
-  get signal(): AbortSignal { return this.#run.handlerSignal; }
-  get progress(): (value: number) => Promise<void> { return (value) => this.#run.progress(value); }
-  get step(): <T>(key: string, fn: () => T | Promise<T>) => Promise<Jsonify<T>> { return (key, fn) => this.#run.step(key, fn); }
-  get sleep(): (key: string, ms: number) => Promise<void> { return (key, ms) => this.#run.sleep(key, ms); }
-  get waitForSignal(): JobContext["waitForSignal"] {
-    return (<T>(name: string, options: { timeoutMs: number; schema?: StandardSchema<unknown, T> }) =>
-      this.#run.waitForSignal(name, options.timeoutMs, options.schema)) as JobContext["waitForSignal"];
-  }
-}
-
-/** One claim of one job: its lease, its heartbeats and what its handler may do. */
-export class Run implements JobInfo {
+/**
+ * One claim of one job: its lease, its heartbeats and what its handler may do.
+ * Implements `JobContext` directly so handlers receive the Run itself with zero wrapper allocation,
+ * while all internal worker/completer state stays in `#private` fields inaccessible to user code.
+ */
+export class Run implements JobContext {
   readonly id: string;
   readonly queue: string;
   readonly group: string | null;
   readonly name: string;
   readonly attempt: number;
   readonly maxAttempts: number;
-  readonly lease: string;
-  /** What the handler gets. Its functions work when taken out of the object. */
-  readonly context: JobContext;
-  /** Only with `tracing`, and once the handler has started. */
-  span: AttemptSpan | undefined;
-  /** How the attempt ended, once the server knows it or the job is parked. */
-  outcome: AttemptOutcome | undefined;
-  /** Why it failed. */
-  failure: unknown;
-  /** Next monotonic timestamp when the worker's shared timer must inspect this run. */
-  nextTickAt: number;
+  readonly after: readonly AwaitedJob[] | null;
+  readonly onLost: OnLost | "unknown" | null;
+  readonly traceparent: string | null;
+
+  readonly #leaseToken: string;
+  #span: AttemptSpan | undefined;
+  #outcome: AttemptOutcome | undefined;
+  #failure: unknown;
+  #nextTickAt: number;
+  /** Completion batch scratch fields owned by Completer (avoids per-job Item/closure allocations). */
+  #resultJson: string | undefined;
+  #resultBytes = 0;
+  #unsure = false;
+  #onComplete: ((error?: unknown) => void) | undefined;
 
   readonly #api: LeaseApi;
   readonly #leaseMs: number;
@@ -160,7 +138,10 @@ export class Run implements JobInfo {
     this.name = claimed.name;
     this.attempt = claimed.attempt;
     this.maxAttempts = claimed.maxAttempts;
-    this.lease = claimed.lease;
+    this.after = claimed.after;
+    this.onLost = claimed.onLost;
+    this.traceparent = claimed.traceparent;
+    this.#leaseToken = claimed.lease;
     this.#api = api;
     this.#leaseMs = leaseMs;
     this.#onSchedule = onSchedule;
@@ -177,12 +158,13 @@ export class Run implements JobInfo {
     }
     // Counted from before the request, so that we never think we hold a lease that has ended.
     this.#leaseEnds = askedAt + leaseMs;
-    this.context = new RunContext(this, claimed);
     // Counted from the same moment, so that a slow answer to the claim leads to a heartbeat at once.
-    this.nextTickAt = askedAt + leaseMs / 3;
+    this.#nextTickAt = askedAt + leaseMs / 3;
   }
 
-  get handlerSignal(): AbortSignal {
+  // Public JobContext getters (bound on access so destructuring `const { step } = ctx` works).
+
+  get signal(): AbortSignal {
     if (!this.#handler) {
       this.#handler = new AbortController();
       if (this.#handlerAborted) this.#handler.abort(this.#handlerReason);
@@ -190,16 +172,71 @@ export class Run implements JobInfo {
     return this.#handler.signal;
   }
 
-  get handlerAborted(): boolean {
-    return this.#handlerAborted;
+  get progress(): (value: number) => Promise<void> {
+    return (value) => this.#progress(value);
   }
 
-  get handlerReason(): unknown {
-    return this.#handlerReason;
+  get step(): <T>(key: string, fn: () => T | Promise<T>) => Promise<Jsonify<T>> {
+    return (key, fn) => this.#step(key, fn);
   }
 
-  /** Aborts when the lease is gone. Its reason says why. */
-  get leaseSignal(): AbortSignal {
+  get sleep(): (key: string, ms: number) => Promise<void> {
+    return (key, ms) => this.#track(this.#sleep(key, ms));
+  }
+
+  get waitForSignal(): JobContext["waitForSignal"] {
+    return (<T>(name: string, options: { timeoutMs: number; schema?: StandardSchema<unknown, T> }) =>
+      this.#track(this.#waitForSignal(name, options.timeoutMs, options.schema))) as JobContext["waitForSignal"];
+  }
+
+  // Internal static accessors for Worker and Completer (keeps JobContext surface clean).
+
+  static lease(run: Run): string { return run.#leaseToken; }
+  static span(run: Run): AttemptSpan | undefined { return run.#span; }
+  static setSpan(run: Run, span: AttemptSpan | undefined): void { run.#span = span; }
+  static outcome(run: Run): AttemptOutcome | undefined { return run.#outcome; }
+  static setOutcome(run: Run, outcome: AttemptOutcome): void { run.#outcome = outcome; }
+  static failure(run: Run): unknown { return run.#failure; }
+  static setFailure(run: Run, failure: unknown): void { run.#failure = failure; }
+  static nextTickAt(run: Run): number { return run.#nextTickAt; }
+  static handlerAborted(run: Run): boolean { return run.#handlerAborted; }
+  static handlerReason(run: Run): unknown { return run.#handlerReason; }
+  static leaseSignal(run: Run): AbortSignal { return run.#leaseSignal(); }
+  static leaseAborted(run: Run): boolean { return run.#leaseAborted; }
+  static leaseReason(run: Run): unknown { return run.#leaseReason; }
+  static holdsWhenLost(run: Run): boolean { return run.#outlivesLease; }
+  static mayStillCount(run: Run): boolean { return run.#expired && run.#gone === undefined; }
+  static isReadyFast(run: Run, now: number): boolean {
+    return !run.#leaseAborted && !run.#handlerAborted && !run.#parking && now < run.#leaseEnds;
+  }
+  static hasWaiting(run: Run): boolean { return run.#waiting !== undefined && run.#waiting.size > 0; }
+  static markSettling(run: Run): void { run.#settling = true; }
+  static ready(run: Run): Promise<void> { return run.#ready(); }
+  static settle(run: Run): Promise<void> { return run.#settle(); }
+  static quiet(run: Run): Promise<void> { return run.#quietNow(); }
+  static interrupt(run: Run): void { run.#interrupt(); }
+  static dispose(run: Run): void { run.#dispose(); }
+  static close(run: Run): void { run.#close(); }
+  static onTimer(run: Run, now: number): void { run.#onTimer(now); }
+  static check(run: Run): Promise<void> { return run.#check(); }
+
+  static prepareComplete(run: Run, resultJson: string | undefined, resultBytes: number, onComplete: ((error?: unknown) => void) | undefined): void {
+    run.#resultJson = resultJson;
+    run.#resultBytes = resultBytes;
+    run.#unsure = false;
+    run.#onComplete = onComplete;
+  }
+  static resultJson(run: Run): string | undefined { return run.#resultJson; }
+  static resultBytes(run: Run): number { return run.#resultBytes; }
+  static unsure(run: Run): boolean { return run.#unsure; }
+  static markUnsure(run: Run): void { run.#unsure = true; }
+  static takeOnComplete(run: Run): ((error?: unknown) => void) | undefined {
+    const fn = run.#onComplete;
+    run.#onComplete = undefined;
+    return fn;
+  }
+
+  #leaseSignal(): AbortSignal {
     if (!this.#lease) {
       this.#lease = new AbortController();
       if (this.#leaseAborted) this.#lease.abort(this.#leaseReason);
@@ -207,60 +244,29 @@ export class Run implements JobInfo {
     return this.#lease.signal;
   }
 
-  get leaseAborted(): boolean {
-    return this.#leaseAborted;
-  }
-
-  get leaseReason(): unknown {
-    return this.#leaseReason;
-  }
-
-  /** Whether a lost worker means a held job. */
-  get holdsWhenLost(): boolean {
-    return this.#outlivesLease;
-  }
-
-  /** Whether the server may still hold the lease for us, although it is over by our own clock. */
-  get mayStillCount(): boolean {
-    return this.#expired && this.#gone === undefined;
-  }
-
-  /** Fast synchronous check for the common case where the lease is fresh and nothing is parked. */
-  isReadyFast(now: number): boolean {
-    return !this.#leaseAborted && !this.#handlerAborted && !this.#parking && now < this.#leaseEnds;
-  }
-
-  hasWaiting(): boolean {
-    return this.#waiting !== undefined && this.#waiting.size > 0;
-  }
-
-  markSettling(): void {
-    this.#settling = true;
-  }
-
   // For the handler
 
-  async progress(value: number): Promise<void> {
+  async #progress(value: number): Promise<void> {
     if (!Number.isInteger(value) || value < 0 || value > 100) throw new TypeError(`Progress must be a whole number from 0 to 100, not ${value}`);
     this.#throwIfLeaseAborted();
     try {
-      await this.#leased(() => this.#api.heartbeat(this.lease, this.id, { signal: this.leaseSignal, progress: value }));
+      await this.#leased(() => this.#api.heartbeat(this.#leaseToken, this.id, { signal: this.#leaseSignal(), progress: value }));
     } catch (error) {
       // Nobody's work should fail over a progress bar.
       if (!(error instanceof SystoleError && (error.outcomeUnknown || error.code === "overloaded"))) throw error;
     }
   }
 
-  async step<T>(key: string, fn: () => T | Promise<T>): Promise<Jsonify<T>> {
+  async #step<T>(key: string, fn: () => T | Promise<T>): Promise<Jsonify<T>> {
     checkKey("step key", key);
-    await this.ready();
+    await this.#ready();
     this.#use(key, "step key");
     const saved = this.#steps?.get(key);
     // The type is what `fn` returns. A step saved by an older version of the handler may differ.
     if (saved !== undefined) return saved as Jsonify<T>;
     (this.#running ??= new Set()).add(key);
     try {
-      const value = await (this.span ? this.span.step(key, async () => fn(), (error) => this.#handlerAborted && causedBy(error, this.#handlerReason)) : fn());
+      const value = await (this.#span ? this.#span.step(key, async () => fn(), (error) => this.#handlerAborted && causedBy(error, this.#handlerReason)) : fn());
       return (await this.#save(key, encode(value))) as Jsonify<T>;
     } catch (error) {
       this.#used?.delete(key); // It saved nothing, so the handler may try it again.
@@ -268,14 +274,6 @@ export class Run implements JobInfo {
     } finally {
       this.#running?.delete(key);
     }
-  }
-
-  sleep(key: string, ms: number): Promise<void> {
-    return this.#track(this.#sleep(key, ms));
-  }
-
-  waitForSignal<T>(name: string, timeoutMs: number, schema: StandardSchema<unknown, T> | undefined): Promise<SignalResult<T>> {
-    return this.#track(this.#waitForSignal(name, timeoutMs, schema)) as Promise<SignalResult<T>>;
   }
 
   /**
@@ -339,8 +337,8 @@ export class Run implements JobInfo {
    */
   async #confirmLease(): Promise<void> {
     while (monotonic() >= this.#leaseEnds) {
-      await this.check();
-      if (monotonic() >= this.#leaseEnds) await delay(this.#leaseMs / 10, this.handlerSignal);
+      await this.#check();
+      if (monotonic() >= this.#leaseEnds) await delay(this.#leaseMs / 10, this.signal);
       this.#throwIfHandlerAborted();
     }
   }
@@ -382,7 +380,7 @@ export class Run implements JobInfo {
   /** Saves a step and returns what the server holds, which is the older result if there was one. */
   async #save(key: string, text: string): Promise<Json> {
     await this.#mayGoOn();
-    const result = await this.#leased(() => this.#api.saveStep(this.lease, this.id, key, text, this.leaseSignal));
+    const result = await this.#leased(() => this.#api.saveStep(this.#leaseToken, this.id, key, text, this.#leaseSignal()));
     (this.#steps ??= new Map()).set(key, result);
     return result;
   }
@@ -390,8 +388,8 @@ export class Run implements JobInfo {
   async #park(signal: string | undefined, ms: number): Promise<never> {
     await this.#mayGoOn();
     const timeoutMs = Math.max(1, Math.ceil(ms));
-    this.#parking = this.#leased(() => this.#api.wait(this.lease, this.id, signal, timeoutMs, this.leaseSignal), true).then(() => {
-      this.outcome = signal === undefined ? "sleeping" : "waiting";
+    this.#parking = this.#leased(() => this.#api.wait(this.#leaseToken, this.id, signal, timeoutMs, this.#leaseSignal()), true).then(() => {
+      this.#outcome = signal === undefined ? "sleeping" : "waiting";
       this.#detach(new ParkSignal());
     });
     try {
@@ -406,7 +404,7 @@ export class Run implements JobInfo {
   // For the worker
 
   /** Resolves when something new may start: a step, or the handler itself. Rejects if the job has to stop. */
-  async ready(): Promise<void> {
+  async #ready(): Promise<void> {
     this.#checkLease(monotonic()); // A blocked event loop holds up the timer that would notice.
     await this.#mayGoOn();
     await this.#confirmLease();
@@ -417,7 +415,7 @@ export class Run implements JobInfo {
    * The handler has returned or thrown. From here on, losing the lease is news only to the last
    * request. A wait that nobody awaits and that gets no answer may hold up the job for one more lease.
    */
-  async settle(): Promise<void> {
+  async #settle(): Promise<void> {
     if (this.#waiting && this.#waiting.size > 0) {
       const over = new AbortController();
       const late = delay(this.#leaseMs, over.signal).then(() => {
@@ -433,7 +431,7 @@ export class Run implements JobInfo {
    * Stops the heartbeats and waits for every request that is out. Holding a job ends its lease, so
    * nothing may come after it: the result of a step, for one, would be lost.
    */
-  async quiet(): Promise<void> {
+  async #quietNow(): Promise<void> {
     this.#quiet = true;
     this.#schedule(); // Only for the end of the lease.
     const pending: Promise<unknown>[] = [];
@@ -443,7 +441,7 @@ export class Run implements JobInfo {
   }
 
   /** Aborts the handler's signal but keeps the lease. */
-  interrupt(): void {
+  #interrupt(): void {
     if (this.#handlerAborted) return;
     this.#handlerAborted = true;
     this.#handlerReason = new WorkerStoppedError("The worker is stopping");
@@ -451,8 +449,8 @@ export class Run implements JobInfo {
   }
 
   /** Normal end of a finished run: stops timers and aborts only if signals were actually materialized. */
-  dispose(): void {
-    this.nextTickAt = Infinity;
+  #dispose(): void {
+    this.#nextTickAt = Infinity;
     if (!this.#leaseAborted) {
       this.#leaseAborted = true;
       this.#leaseReason = RELEASED_REASON;
@@ -466,35 +464,35 @@ export class Run implements JobInfo {
   }
 
   /** Stops the heartbeats and every request of this run when abandoning a stuck handler. */
-  close(): void {
+  #close(): void {
     this.#detach(new LeaseLostError("The worker let go of this job"));
   }
 
-  /** Called by the worker's shared lease timer when `now >= this.nextTickAt`. */
-  onTimer(now: number): void {
+  /** Called by the worker's shared lease timer when `now >= this.#nextTickAt`. */
+  #onTimer(now: number): void {
     if (this.#leaseAborted) {
-      this.nextTickAt = Infinity;
+      this.#nextTickAt = Infinity;
       return;
     }
     if (this.#checkLease(now)) return;
     if (this.#quiet) this.#schedule(); // The timer was early, or a last heartbeat had moved the end.
-    else void this.check();
+    else void this.#check();
   }
 
   /** Asks the server now whether the job is still ours. */
-  check(): Promise<void> {
+  #check(): Promise<void> {
     if (this.#leaseAborted || this.#quiet) return Promise.resolve();
     this.#beating ??= this.#beat().finally(() => (this.#beating = undefined));
     return this.#beating;
   }
 
   async #beat(): Promise<void> {
-    this.nextTickAt = Infinity;
+    this.#nextTickAt = Infinity;
     const askedAt = monotonic();
     let next = this.#leaseMs / 3;
     try {
-      const { cancelled } = await this.#api.heartbeat(this.lease, this.id, {
-        signal: this.leaseSignal,
+      const { cancelled } = await this.#api.heartbeat(this.#leaseToken, this.id, {
+        signal: this.#leaseSignal(),
         timeoutMs: this.#leaseMs / 3,
       });
       if (cancelled) this.#gone = new JobCancelledError("The job was cancelled");
@@ -508,17 +506,17 @@ export class Run implements JobInfo {
     this.#schedule(next);
   }
 
-  /** Updates `nextTickAt` for the next heartbeat or the end of the lease, whichever comes first. */
+  /** Updates `#nextTickAt` for the next heartbeat or the end of the lease, whichever comes first. */
   #schedule(ms = Infinity): void {
     if (this.#leaseAborted) {
-      this.nextTickAt = Infinity;
+      this.#nextTickAt = Infinity;
       return;
     }
     const now = monotonic();
     const beatAt = this.#quiet || ms === Infinity ? Infinity : now + ms;
     const endAt = this.#outlivesLease ? Infinity : this.#leaseEnds;
     const at = Math.min(beatAt, endAt);
-    this.nextTickAt = at;
+    this.#nextTickAt = at;
     if (at < Infinity) this.#onSchedule(at);
   }
 
@@ -531,7 +529,7 @@ export class Run implements JobInfo {
   }
 
   #detach(reason: unknown): void {
-    this.nextTickAt = Infinity;
+    this.#nextTickAt = Infinity;
     if (!this.#leaseAborted) {
       this.#leaseAborted = true;
       this.#leaseReason = reason;
@@ -559,7 +557,7 @@ export class Run implements JobInfo {
       if (!hasCode(error, "lease_lost")) throw error;
       if (!parks && this.#parking) await this.#parking; // Parallel to a sleep that has just parked the job.
       this.#throwIfLeaseAborted();
-      await this.check(); // A cancelled job says so here.
+      await this.#check(); // A cancelled job says so here.
       this.#detach(this.#gone ?? new LeaseLostError("The lease ended before the job did", { cause: error }));
       throw this.#leaseReason;
     }

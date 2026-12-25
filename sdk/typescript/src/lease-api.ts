@@ -1,6 +1,7 @@
 import type { Transport } from "./http.ts";
 import { encode, segment, type Json } from "./json.ts";
 import { hasCode, SystoleError } from "./errors.ts";
+import { Run } from "./run.ts";
 import { Fields, readClaimedList, readCompleteResponse, type Claimed } from "./wire.ts";
 
 export interface Completion {
@@ -58,11 +59,18 @@ export class LeaseApi {
   }
 
   /** One answer per item, in order. A claim runs only if every result was accepted. */
-  async complete(items: readonly Completion[], timeoutMs: number, claim?: { queues: readonly string[]; worker: string }) {
+  async complete(
+    items: readonly Run[],
+    timeoutMs: number,
+    claim?: { queues: readonly string[]; worker: string },
+  ) {
     let body = '{"jobs":[';
     for (let i = 0; i < items.length; i++) {
       if (i > 0) body += ",";
-      const { id, lease, result } = items[i]!;
+      const run = items[i]!;
+      const id = run.id;
+      const lease = Run.lease(run);
+      const result = Run.resultJson(run);
       const idJson = isSimpleId(id) ? `"${id}"` : encode(id);
       const leaseJson = isSimpleId(lease) ? `"${lease}"` : encode(lease);
       body += result === undefined ? `{"id":${idJson},"lease":${leaseJson}}` : `{"id":${idJson},"lease":${leaseJson},"result":${result}}`;

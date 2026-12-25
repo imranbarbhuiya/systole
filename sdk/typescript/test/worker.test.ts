@@ -459,6 +459,7 @@ test("destructured context methods work and shared lease timer beats slow alongs
     leaseMs: 1_000,
     handlers: {
       slow: async (_, ctx) => {
+        assert.deepEqual(Object.keys(ctx).sort(), ["after", "attempt", "group", "id", "maxAttempts", "name", "onLost", "queue", "traceparent"]);
         const { progress, step } = ctx;
         await progress(50);
         const v = await step("s1", () => 42);

@@ -98,6 +98,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       this.#api,
       Math.min(this.#leaseMs / 2, 10_000),
       (n) => this.#refill(n),
+      (run, error) => this.#onFastComplete(run, error),
       () => this.#afterBatch(),
     );
   }
@@ -145,16 +146,16 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       this.#clearLeaseTimer();
       return;
     }
-    for (const run of this.#runs) run.interrupt();
+    for (const run of this.#runs) Run.interrupt(run);
     if (await within(idle, GRACE_MS)) {
       this.#clearLeaseTimer();
       return;
     }
     for (const run of this.#runs) {
-      const then = run.holdsWhenLost ? "is held" : "runs again";
+      const then = Run.holdsWhenLost(run) ? "is held" : "runs again";
       this.#report(new WorkerStoppedError(`The handler did not stop in time. The job ${then} when its lease ends.`), run);
-      run.close();
-      run.span?.end("lease_lost"); // The process may end before the handler does.
+      Run.close(run);
+      Run.span(run)?.end("lease_lost"); // The process may end before the handler does.
     }
     this.#clearLeaseTimer();
   }
@@ -202,8 +203,9 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     const now = monotonic();
     let next = Infinity;
     for (const run of this.#runs) {
-      if (run.nextTickAt <= now) run.onTimer(now);
-      if (run.nextTickAt < next) next = run.nextTickAt;
+      if (Run.nextTickAt(run) <= now) Run.onTimer(run, now);
+      const nextAt = Run.nextTickAt(run);
+      if (nextAt < next) next = nextAt;
     }
     if (next < Infinity) this.#armLeaseTimer(next);
   }
@@ -218,7 +220,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     if (event !== "cancelled") return;
     try {
       const id = new Fields(data).string("id");
-      for (const run of this.#runs) if (run.id === id) void run.check();
+      for (const run of this.#runs) if (run.id === id) void Run.check(run);
     } catch {
       // An event we can't read is a lost hint. The next heartbeat brings the same news.
     }
@@ -316,8 +318,8 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   }
 
   #finishRun(run: Run, notify = true): void {
-    run.span?.end(run.outcome ?? (run.leaseReason instanceof JobCancelledError ? "cancelled" : "lease_lost"), run.failure);
-    run.dispose();
+    Run.span(run)?.end(Run.outcome(run) ?? (Run.leaseReason(run) instanceof JobCancelledError ? "cancelled" : "lease_lost"), Run.failure(run));
+    Run.dispose(run);
     this.#runs.delete(run);
     if (notify) {
       this.#checkDrain();
@@ -325,10 +327,22 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     }
   }
 
+  #onFastComplete(run: Run, error?: unknown): void {
+    if (error === undefined) {
+      Run.setOutcome(run, "completed");
+      this.#finishRun(run, false);
+    } else if (isBadRequest(error)) {
+      void this.#refuseResult(run, error, Run.leaseSignal(run)).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run));
+    } else {
+      this.#report(error, run);
+      this.#finishRun(run, false);
+    }
+  }
+
   #begin(job: Claimed, askedAt: number, now: number): void {
     const run = new Run(this.#api, job, this.#leaseMs, askedAt, now, this.#scheduleLease);
     this.#runs.add(run);
-    this.#armLeaseTimer(run.nextTickAt);
+    this.#armLeaseTimer(Run.nextTickAt(run));
 
     if (this.#stopping.signal.aborted) {
       void this.#putBack(run).catch((error: unknown) => this.#report(error, run)).finally(() => this.#finishRun(run));
@@ -336,21 +350,21 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     }
 
     // Zero-promise fast path for normal jobs (fresh lease, no tracing, no schema validator, non-held).
-    if (!this.#tracing && !this.#definitions && !run.holdsWhenLost && run.isReadyFast(now)) {
+    if (!this.#tracing && !this.#definitions && !Run.holdsWhenLost(run) && Run.isReadyFast(run, now)) {
       const { handlers } = this.#options;
       const handler = Object.hasOwn(handlers, job.name) ? (handlers as Readonly<Record<string, Handler<unknown> | undefined>>)[job.name] : undefined;
       if (handler) {
         let value: unknown;
         try {
-          value = handler(job.payload, run.context);
+          value = handler(job.payload, run);
         } catch (error) {
-          void this.#afterOutcome(run, { error }, run.handlerAborted).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run));
+          void this.#afterOutcome(run, { error }, Run.handlerAborted(run)).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run));
           return;
         }
         if (value !== null && (typeof value === "object" || typeof value === "function") && typeof (value as PromiseLike<unknown>).then === "function") {
           void (value as PromiseLike<unknown>).then(
             (resolved) => this.#afterSyncOrAsyncSuccess(run, resolved),
-            (error) => void this.#afterOutcome(run, { error }, run.handlerAborted).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run)),
+            (error) => void this.#afterOutcome(run, { error }, Run.handlerAborted(run)).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run)),
           );
           return;
         }
@@ -363,11 +377,11 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   }
 
   #afterSyncOrAsyncSuccess(run: Run, value: unknown): void {
-    if (run.hasWaiting() || run.leaseAborted) {
-      void this.#afterOutcome(run, { value }, run.handlerAborted).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run));
+    if (Run.hasWaiting(run) || Run.leaseAborted(run)) {
+      void this.#afterOutcome(run, { value }, Run.handlerAborted(run)).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run));
       return;
     }
-    run.markSettling();
+    Run.markSettling(run);
     let result: string | undefined;
     try {
       result = value === undefined ? undefined : encode(value);
@@ -375,59 +389,51 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
         throw new JobError("The result is larger than 1 MiB");
       }
     } catch (error) {
-      void this.#refuseResult(run, error, run.leaseSignal).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run));
+      void this.#refuseResult(run, error, Run.leaseSignal(run)).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run));
       return;
     }
-    this.#completer.complete(run, result, (error) => {
-      if (error === undefined) {
-        run.outcome = "completed";
-        this.#finishRun(run, false);
-      } else if (isBadRequest(error)) {
-        void this.#refuseResult(run, error, run.leaseSignal).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run));
-      } else {
-        this.#report(error, run);
-        this.#finishRun(run, false);
-      }
-    });
+    this.#completer.complete(run, result);
   }
 
   /** Gives a job back without using up its attempt, which only a wait does. */
   #putBack(run: Run): Promise<void> {
-    return this.#api.wait(run.lease, run.id, undefined, 1, run.leaseSignal);
+    return this.#api.wait(Run.lease(run), run.id, undefined, 1, Run.leaseSignal(run));
   }
 
   /** Full async path for traced, validated, held, or slow-claim jobs. */
   async #run(run: Run, job: Claimed): Promise<void> {
     try {
-      await run.ready(); // The answer to the claim may have taken longer than the lease.
+      await Run.ready(run); // The answer to the claim may have taken longer than the lease.
     } catch {
-      return run.leaseAborted ? this.#reportLost(run) : this.#putBack(run); // The handler never started.
+      return Run.leaseAborted(run) ? this.#reportLost(run) : this.#putBack(run); // The handler never started.
     }
     if (this.#tracing) {
       const { id, queue, name, attempt, traceparent } = job;
-      run.span = this.#tracing.attempt({ id, queue, name, attempt, traceparent, worker: this.name }, this.#transport.server);
+      Run.setSpan(run, this.#tracing.attempt({ id, queue, name, attempt, traceparent, worker: this.name }, this.#transport.server));
     }
+    const span = Run.span(run);
     let outcome: { value: unknown } | { error: unknown };
     try {
-      outcome = { value: await (run.span ? run.span.run(() => this.#handle(run, job)) : this.#handle(run, job)) };
+      outcome = { value: await (span ? span.run(() => this.#handle(run, job)) : this.#handle(run, job)) };
     } catch (error) {
       outcome = { error };
     }
-    const toldToStop = run.handlerAborted; // Not later: an abort from here on didn't cause the error.
+    const toldToStop = Run.handlerAborted(run); // Not later: an abort from here on didn't cause the error.
     await this.#afterOutcome(run, outcome, toldToStop);
   }
 
   async #afterOutcome(run: Run, outcome: { value: unknown } | { error: unknown }, toldToStop: boolean): Promise<void> {
-    if (run.hasWaiting()) await run.settle();
-    else run.markSettling();
+    if (Run.hasWaiting(run)) await Run.settle(run);
+    else Run.markSettling(run);
 
     const hold = "error" in outcome && asksToHold(outcome.error);
     // Work that is done, or may be, is still sent when only our own clock ended the lease: the server
     // decides. Any other error may come from the abort itself, so it says nothing about the work.
-    if (run.leaseAborted && (("error" in outcome && !hold) || !run.mayStillCount)) {
+    if (Run.leaseAborted(run) && (("error" in outcome && !hold) || !Run.mayStillCount(run))) {
       // Whatever the handler made of it, the job is no longer ours to complete or fail.
-      if (run.leaseReason instanceof ParkSignal) {
-        if (!("error" in outcome) || !causedBy(outcome.error, run.leaseReason)) {
+      const leaseReason = Run.leaseReason(run);
+      if (leaseReason instanceof ParkSignal) {
+        if (!("error" in outcome) || !causedBy(outcome.error, leaseReason)) {
           this.#report(
             new SwallowedParkError(
               "The handler went on after its job was parked, so its outcome is ignored. Rethrow the error in your catch block when isParkSignal(error) is true.",
@@ -447,16 +453,16 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       const { error } = outcome;
       const { retry, retryInMs, note = "" } = retryOf(error);
       // Cut off in the middle. For a job that must not silently run twice, that is as good as lost.
-      if (hold || (toldToStop && retry && run.holdsWhenLost)) return this.#hold(run, error, run.leaseSignal);
-      if (toldToStop && causedBy(error, run.handlerReason)) {
+      if (hold || (toldToStop && retry && Run.holdsWhenLost(run))) return this.#hold(run, error, Run.leaseSignal(run));
+      if (toldToStop && causedBy(error, Run.handlerReason(run))) {
         await this.#putBack(run);
-        run.outcome = "released";
+        Run.setOutcome(run, "released");
         return;
       }
       this.#report(error, run);
-      await this.#api.fail(run.lease, run.id, { error: describe(error) + note, ...(retry ? {} : { retry }), retryInMs }, run.leaseSignal);
-      run.outcome = "failed";
-      run.failure = error;
+      await this.#api.fail(Run.lease(run), run.id, { error: describe(error) + note, ...(retry ? {} : { retry }), retryInMs }, Run.leaseSignal(run));
+      Run.setOutcome(run, "failed");
+      Run.setFailure(run, error);
       return;
     }
 
@@ -467,13 +473,13 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
         throw new JobError("The result is larger than 1 MiB");
       }
     } catch (error) {
-      return this.#refuseResult(run, error, run.leaseSignal);
+      return this.#refuseResult(run, error, Run.leaseSignal(run));
     }
-    const completion = { id: run.id, lease: run.lease, result };
+    const completion = { id: run.id, lease: Run.lease(run), result };
     try {
       // The result of a job that waits for us is sent until the server answers, and must not hold up others.
-      if (run.holdsWhenLost) {
-        await this.#api.completeAlone(completion, run.leaseSignal);
+      if (Run.holdsWhenLost(run)) {
+        await this.#api.completeAlone(completion, Run.leaseSignal(run));
       } else {
         await new Promise<void>((resolve, reject) => {
           this.#completer.complete(run, result, (err) => (err === undefined ? resolve() : reject(err)));
@@ -481,30 +487,30 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       }
     } catch (error) {
       if (!isBadRequest(error)) throw error;
-      return this.#refuseResult(run, error, run.leaseSignal);
+      return this.#refuseResult(run, error, Run.leaseSignal(run));
     }
-    run.outcome = "completed";
+    Run.setOutcome(run, "completed");
   }
 
   #reportLost(run: Run): void {
-    const reason = run.leaseReason;
+    const reason = Run.leaseReason(run);
     if (!(reason instanceof JobCancelledError)) this.#report(reason, run);
   }
 
   /** Nobody knows whether the work is done, so a person has to decide. */
   async #hold(run: Run, error: unknown, lease: AbortSignal): Promise<void> {
     this.#report(error, run);
-    await run.quiet();
-    run.outcome = (await this.#api.hold(run.lease, run.id, describe(error), lease)) ? "held" : "failed";
-    run.failure = error;
+    await Run.quiet(run);
+    Run.setOutcome(run, (await this.#api.hold(Run.lease(run), run.id, describe(error), lease)) ? "held" : "failed");
+    Run.setFailure(run, error);
   }
 
   /** The work is done, so running it again would only repeat it. */
   async #refuseResult(run: Run, error: unknown, lease: AbortSignal): Promise<void> {
     this.#report(error, run);
-    await this.#api.fail(run.lease, run.id, { error: `The result can't be saved: ${describe(error)}`, retry: false }, lease);
-    run.outcome = "failed";
-    run.failure = error;
+    await this.#api.fail(Run.lease(run), run.id, { error: `The result can't be saved: ${describe(error)}`, retry: false }, lease);
+    Run.setOutcome(run, "failed");
+    Run.setFailure(run, error);
   }
 
   async #handle(run: Run, job: Claimed): Promise<unknown> {
@@ -516,7 +522,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     const definitions = this.#definitions;
     const definition = definitions && Object.hasOwn(definitions, job.name) ? definitions[job.name] : undefined;
     const payload = definition ? await validate(`The payload of "${job.name}"`, definition, job.payload) : job.payload;
-    return handler(payload, run.context);
+    return handler(payload, run);
   }
 
   #report(error: unknown, job?: JobInfo): void {

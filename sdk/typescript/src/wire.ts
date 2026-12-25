@@ -328,17 +328,20 @@ export function readEnqueuedRaw(value: unknown, what = "object"): Enqueued {
   const duplicate = rec["duplicate"];
   if (typeof duplicate !== "boolean") throw bad("duplicate");
   const replaced = rec["replaced"];
-  if (replaced !== undefined && replaced !== null && typeof replaced !== "boolean") throw bad("replaced");
-  return { id, duplicate, replaced: replaced === true };
+  if (replaced === undefined || replaced === null) {
+    rec["replaced"] = false;
+  } else if (typeof replaced !== "boolean") {
+    throw bad("replaced");
+  }
+  return rec as unknown as Enqueued;
 }
 
 export function readEnqueuedList(answer: Json): Enqueued[] {
   const rec = asRecord(answer, "object");
   const list = rec["jobs"];
   if (!Array.isArray(list)) throw bad("jobs");
-  const out = new Array<Enqueued>(list.length);
-  for (let i = 0; i < list.length; i++) out[i] = readEnqueuedRaw(list[i], "jobs");
-  return out;
+  for (let i = 0; i < list.length; i++) readEnqueuedRaw(list[i], "jobs");
+  return list as unknown as Enqueued[];
 }
 
 export function readClaimedRaw(value: unknown, what = "jobs"): Claimed {

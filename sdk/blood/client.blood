@@ -338,7 +338,7 @@ priv fn post_json<T: std.Json>(move path: str, body: T) -> Request {
     Request { method: .Post, path, body: .Some(std.json.encode(body)) }
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct State { state: JobState }
 @derive(std.Json)
 priv struct Batch {

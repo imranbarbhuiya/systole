@@ -1,0 +1,37 @@
+namespace systole_tests
+
+/// Servers before 0.3 can't hold a job, and before 0.4 they have no `/v1/next`.
+fn works_with_an_older_server() needs { Parts } fails { Wrong } {
+    let ids: Vec<str> = []
+    for n in 0..12 { ids.push(add(Work.Job.echo("q", n))?) }
+    let unsure = add(systole.NewJob { backoff: .Some(systole.Backoff.fixed(std.time.millis(1))), ..Work.Job.unsure("q") })?
+    let order = add(Work.Job.awaits("q", 300))?
+    during(systole.Worker { queues: ["q"], concurrency: 2, poll_ms: 60_000 }) { try older_results(ids, unsure, order) }?
+    check(count_notes("start echo") == 13, "a job ran twice")?
+    check(count_notes("start unsure") == 1, "a job whose outcome is unknown ran again")?
+    check(count_notes("sent /v1/next") == 1, "a server that can't wait must be asked once")?
+    check(active() == 0, "${active()} jobs are still active")?
+}
+
+fn older_results(ids: Vec<str>, unsure: str, order: str) needs { Parts } fails { Wrong } {
+    for id in ids { completes_at_once(id)? }
+    let failed = reaches(unsure, .Failed)?
+    let why = failed.job.error ?? ""
+    check(why.starts_with("maybe paid") && why.contains("can't hold jobs"), "the job failed with $why")?
+    check(result_of(order)? == "\"timed out\"", "the wait went wrong")?
+    picked_up_at_once("sent /v1/next")?
+}
+
+test "a worker works with older servers" {
+    provide { std.sys.Host } {
+        let programs = std.sys.Env.var("SYSTOLE_OLD_BINS") ?? ""
+        if programs.is_empty() { return }
+        for program in programs.split(",") {
+            let server = start(program)?
+            defer stop_server(move server)
+            provide { Rig, http.Client.Reactor(systole.http_config()), systole.Client.Live(config_of(server)), Faulty } {
+                explained(try works_with_an_older_server())?
+            }
+        }
+    }
+}

@@ -2,7 +2,7 @@ namespace systole
 
 @derive(Eq, std.Json)
 priv struct Welcome { to: str }
-@derive(Eq, std.Json)
+@derive(Copy, Eq, std.Json)
 priv struct Receipt { id: u64 }
 
 @derive(Show)
@@ -11,7 +11,7 @@ priv enum MailError {
     Refused { code: u64 }
     Said(str)
 }
-@derive(Show)
+@derive(Copy, Show)
 priv struct Full { bytes: u64 }
 
 @derive(Jobs)

@@ -176,6 +176,7 @@ priv struct Desk {
 }
 
 /// What the watcher of a handler hears.
+@derive(Copy)
 priv struct Watch { serial: u64, cut: bool }
 
 /// A result on its way to the server.
@@ -216,7 +217,7 @@ const HEX_LOWER: str = "0123456789abcdef"
 
 priv fn run_lane(desk: Desk, lane: u64) needs { Client, Handlers, std.Log, std.tasks.Tasks } {
     loop {
-        let delivery = desk.todo.recv() catch { _ => return }
+        let delivery = desk.todo.recv() catch { std.sync.ChannelClosed {} => return }
         let serial = delivery.serial
         look_after(desk, lane, move delivery)
         let over = desk.board.with_mutex { mut b =>
@@ -235,7 +236,7 @@ priv fn leave(desk: Desk, serial: u64) { desk.board.with_mutex { mut b => handle
 /// Cancels the handler's scope if the timer says so before the handler is over.
 priv fn watch(cuts: std.sync.Channel<Watch>, serial: u64, token: std.tasks.CancelToken) needs { std.tasks.Tasks } {
     loop {
-        let heard = cuts.recv() catch { _ => return }
+        let heard = cuts.recv() catch { std.sync.ChannelClosed {} => return }
         // Something may be left over from an earlier job.
         if heard.serial != serial { continue }
         if !heard.cut { return }
@@ -264,7 +265,7 @@ priv fn run_timer(desk: Desk) needs { Client, std.Log } {
 
 priv fn send_beats(desk: Desk) needs { Client } {
     loop {
-        let beat = desk.beats.recv() catch { _ => return }
+        let beat = desk.beats.recv() catch { std.sync.ChannelClosed {} => return }
         let sent = try heartbeat(desk.board, beat, .None)
         let now = Client.now()
         desk.board.with_mutex { mut b => beat_over(mut b, beat.serial, now, sent.is_ok()) }
@@ -321,7 +322,7 @@ priv fn claim_body(desk: Desk, limit: u64) -> ClaimBody {
     ClaimBody { queues: desk.queues.clone(), limit, worker: desk.name.clone(), lease_ms: desk.lease_ms }
 }
 
-priv fn claimed_by(req: Request) -> Vec<Arrived> needs { Client, std.Log } fails { Error } {
+priv fn claimed_by(req: Request) -> Vec<Arrived> needs { Client } fails { Error } {
     let answer = read_answer<ClaimAnswer>(req, once(req)?)?
     read_jobs(answer.jobs) catch { bad => fail unreadable(call_name(req), bad) }
 }
@@ -374,9 +375,9 @@ priv fn deliver(desk: Desk, jobs: Vec<Arrived>, asked_at: u64, refill: Option<bo
         }
     }
     desk.board.with_mutex { mut b =>
-        for i in 0..ready.len() {
-            let keeps = ready[i].claimed.on_lost is .Some(.Hold)
-            ready[i].serial = take_job(mut b, ready[i].claimed.id, ready[i].claimed.lease, lease_ns, keeps, asked_at)
+        for one in mut ready {
+            let keeps = one.claimed.on_lost is .Some(.Hold)
+            one.serial = take_job(mut b, one.claimed.id, one.claimed.lease, lease_ns, keeps, asked_at)
         }
         if refill is .Some(more) { end_refill(mut b, more) }
     }
@@ -416,7 +417,7 @@ priv fn send_results(desk: Desk) needs { Client, std.Log } {
     let waiting: Vec<Item> = []
     let failures: u64 = 0
     loop {
-        if waiting.is_empty() { waiting.push(desk.results.recv() catch { _ => return }) }
+        if waiting.is_empty() { waiting.push(desk.results.recv() catch { std.sync.ChannelClosed {} => return }) }
         let _ = desk.results.drain(mut waiting)
         let batch = take_batch(mut waiting)
         let unsure = for item in batch { if item.unsure { break true } } else { false }

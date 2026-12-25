@@ -132,23 +132,24 @@ priv fn check_lease(mut e: Entry, now: u64, grace: u64) {
 /// What the timer does now. It never waits for the server, so a lease that ends is told on time.
 priv fn tick(mut b: Board, now: u64) -> Due {
     let due = Due { beats: [], cuts: [], stuck: [], at: .None }
-    for i in 0..b.entries.len() {
-        check_lease(mut b.entries[i], now, b.grace)
-        if beats_at(b.entries[i]) is .Some(at) && now >= at {
-            b.entries[i].beating = true
-            due.beats.push(beat_of(b.entries[i], now))
+    let grace = b.grace
+    for e in mut b.entries {
+        check_lease(mut e, now, grace)
+        if beats_at(e) is .Some(at) && now >= at {
+            e.beating = true
+            due.beats.push(beat_of(e, now))
         }
-        if b.entries[i].cut_at is .Some(at) && now >= at && b.entries[i].lane is .Some(lane) && !b.entries[i].cut {
-            due.cuts.push(Cut { lane, serial: b.entries[i].serial })
-            b.entries[i].cut = true
-            b.entries[i].told = b.entries[i].told || b.entries[i].gone.is_none()
-            b.entries[i].stuck_at = .Some(now.saturating_add(STUCK_AFTER))
+        if e.cut_at is .Some(at) && now >= at && e.lane is .Some(lane) && !e.cut {
+            due.cuts.push(Cut { lane, serial: e.serial })
+            e.cut = true
+            e.told = e.told || e.gone.is_none()
+            e.stuck_at = .Some(now.saturating_add(STUCK_AFTER))
         }
-        if b.entries[i].stuck_at is .Some(at) && now >= at {
-            due.stuck.push(b.entries[i].id.clone())
-            b.entries[i].stuck_at = .None
+        if e.stuck_at is .Some(at) && now >= at {
+            due.stuck.push(e.id.clone())
+            e.stuck_at = .None
         }
-        due.at = earlier(due.at, wakes_at(b.entries[i]))
+        due.at = earlier(due.at, wakes_at(e))
     }
     due
 }
@@ -204,23 +205,23 @@ priv fn beat_over(mut b: Board, serial: u64, now: u64, answered: bool) {
 
 /// Sends the next heartbeat of this job at once, to hear whether it was cancelled.
 priv fn beat_soon(mut b: Board, id: str) {
-    for i in 0..b.entries.len() {
-        if b.entries[i].id == id { b.entries[i].next_beat = 0 }
-    }
+    for e in mut b.entries { if e.id == id { e.next_beat = 0 } }
 }
 
 /// Tells every handler that the worker is shutting down.
 priv fn interrupt_all(mut b: Board, now: u64) {
-    for i in 0..b.entries.len() {
-        if b.entries[i].stop.is_none() { b.entries[i].stop = .Some(.Shutdown) }
-        cut_soon(mut b.entries[i], now, b.grace)
+    let grace = b.grace
+    for e in mut b.entries {
+        if e.stop.is_none() { e.stop = .Some(.Shutdown) }
+        cut_soon(mut e, now, grace)
     }
 }
 
 /// Stops waiting for a server that doesn't answer. Jobs whose handler still runs are not affected.
 priv fn give_up(mut b: Board, now: u64) {
-    for i in 0..b.entries.len() {
-        if b.entries[i].last_request { end_job(mut b.entries[i], .LeaseLost, now, b.grace) }
+    let grace = b.grace
+    for e in mut b.entries {
+        if e.last_request { end_job(mut e, .LeaseLost, now, grace) }
     }
 }
 
@@ -240,6 +241,7 @@ priv fn end_refill(mut b: Board, may_have_work: bool) {
 }
 
 /// When to claim, and how.
+@derive(Copy)
 priv struct Claims {
     poll: u64
     /// Whether an idle worker may wait at the server for its next job.

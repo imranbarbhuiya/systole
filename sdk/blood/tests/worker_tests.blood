@@ -98,8 +98,8 @@ fn stops_in_the_middle_of_work() needs { Parts } fails { Wrong } {
 }
 
 fn active() -> u64 needs { systole.Client } {
-    let queue = systole.Client.queue("q") catch { _ => return 999 }
-    queue.counts.active
+    let queue = try systole.Client.queue("q")
+    if queue is .Ok(found) { found.counts.active } else { 999 }
 }
 
 /// The answer to a claim arrives after the worker was told to stop.

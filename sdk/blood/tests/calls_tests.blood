@@ -1,0 +1,158 @@
+namespace systole_tests
+
+/// Turns a call's error into the one the tests use, so that `?` works.
+fn ok<T>(move outcome: Result<T, systole.Error>, what: str) -> T fails { Wrong } {
+    match move outcome {
+        .Ok(value) => value,
+        .Err(error) => fail Wrong { what: "$what: $error" },
+    }
+}
+
+fn refused<T>(outcome: Result<T, systole.Error>, code: systole.Code, what: str) fails { Wrong } {
+    if outcome is .Err(error) {
+        check((error.code() ?? .Other("none")) == code && !error.outcome_unknown(), "$what: $error")?
+    } else {
+        fail Wrong { what: "$what was not refused" }
+    }
+}
+
+fn a_job_keeps_what_it_was_added_with() needs { Parts } fails { Wrong } {
+    let job = systole.NewJob {
+        priority: .Some(7), delay_ms: .Some(60_000), max_attempts: .Some(3), on_lost: .Some(.Hold), group: .Some("g"),
+        backoff: .Some(systole.Backoff.exponential(std.time.seconds(1), std.time.seconds(9))), ..systole.NewJob.new("keep", "mail", "Zoë \"q\" \\").with_unique_key("a b/c?&é")
+    }
+    let added = ok(try systole.Client.enqueue(job), "enqueue")?
+    let found = job_of(added.id)?
+    check(!added.duplicate && ok(try found.payload_as<str>(), "payload")? == "Zoë \"q\" \\", "the payload changed: ${found.payload}")?
+    let kept = found.job
+    check(kept.priority == 7 && kept.max_attempts == 3 && kept.state is .Scheduled && kept.group == Option<str>.Some("g"), "a setting changed")?
+    check(kept.backoff == systole.Backoff { kind: .Exponential, base_ms: 1_000, max_ms: .Some(9_000) } && kept.on_lost == Option<systole.OnLost>.Some(.Hold), "the backoff changed")?
+    let again = ok(try systole.Client.enqueue(systole.NewJob { on_duplicate: .Some(.Replace), ..job }), "enqueue again")?
+    check(again.duplicate && again.replaced && again.id == added.id, "the unique key did not count")?
+    let by_key = ok(try systole.Client.job_by_key("keep", "a b/c?&é"), "job_by_key")?
+    check(by_key is .Some(same) && same.id == added.id, "the key finds nothing")?
+    check(ok(try systole.Client.job_by_key("keep", "nobody"), "job_by_key")? is .None, "a key that nobody has")?
+    check(ok(try systole.Client.job("999999"), "job")? is .None, "a job that nobody has")?
+    refused(try systole.Client.job("nobody"), .Invalid, "an id that is no id")?
+    check(ok(try systole.Client.run_by_key("keep", "a b/c?&é"), "run_by_key")? is .Ready, "it is not ready")?
+    check(ok(try systole.Client.cancel_by_key("keep", "a b/c?&é"), "cancel_by_key")? is .Cancelled, "it is not cancelled")?
+}
+
+fn a_batch_is_all_or_nothing() needs { Parts } fails { Wrong } {
+    let one = systole.NewJob.new("batch", "one", systole.Null {})
+    let bad = systole.NewJob { priority: .Some(5_000), ..one.clone() }
+    refused(try systole.Client.enqueue_many([one.clone(), bad]), .Invalid, "a batch with a bad job")?
+    check(ok(try systole.Client.enqueue_many([]), "an empty batch")?.is_empty(), "an empty batch adds nothing")?
+    let filter = systole.JobFilter { queue: "batch" }
+    check(ok(try systole.Client.jobs(filter), "jobs")?.is_empty(), "half of a batch was added")?
+    let two = systole.NewJob.new("batch", "two", systole.Null {})
+    let added = ok(try systole.Client.enqueue_many_then([one, two], systole.NewJob.new("batch", "last", systole.Null {}), .Finished), "enqueue_many_then")?
+    check(added.jobs.len() == 2 && job_of(added.then.id)?.job.state is .Blocked, "the last one must wait")?
+    let first = ok(try systole.Client.jobs(systole.JobFilter { limit: .Some(1), ..filter.clone() }), "jobs")?
+    check(first.len() == 1 && first[0].id == added.then.id, "the newest comes first")?
+    let rest = ok(try systole.Client.jobs(systole.JobFilter { before: first[0].id.clone(), state: .Some(.Ready), ..filter }), "jobs")?
+    check(rest.len() == 2 && rest[0].name == "two" && rest[1].name == "one", "the next page is wrong")?
+    for job in added.jobs { let _ = ok(try systole.Client.cancel(job.id), "cancel")? }
+    check(job_of(added.then.id)?.job.state is .Ready, "the last one still waits")?
+}
+
+fn moves_jobs_and_says_why_not() needs { Parts } fails { Wrong } {
+    let id = add(systole.NewJob.new("move", "x", systole.Null {}))?
+    check(ok(try systole.Client.cancel(id), "cancel")? is .Cancelled, "it is not cancelled")?
+    refused(try systole.Client.cancel(id), .Conflict, "a second cancel")?
+    refused(try systole.Client.cancel("999999"), .NotFound, "an unknown job")?
+    refused(try systole.Client.signal(id, "s", "late"), .Conflict, "a signal to a job that has ended")?
+    check(ok(try systole.Client.retry(id), "retry")? is .Ready, "it is not ready again")?
+    check(ok(try systole.Client.signal(id, "s", "hi"), "signal")? is .Ready, "a signal does not wake a ready job")?
+    check(job_of(id)?.signals.len() == 1, "the signal is not kept")?
+    let _ = ok(try systole.Client.cancel(id), "cancel")?
+    let _ = ok(try systole.Client.redact(id), "redact")?
+    let gone = job_of(id)?
+    check(gone.job.redacted && gone.payload == "null", "the payload is still there: ${gone.payload}")?
+}
+
+fn settles_a_held_job() needs { Parts } fails { Wrong } {
+    let id = add(Work.Job.unsure("settle"))?
+    during(systole.Worker { queues: ["settle"] }) { try is_held(id, "maybe paid") }?
+    check(ok(try systole.Client.settle(id, "paid"), "settle")? is .Completed, "it is not completed")?
+    check(ok(try job_of(id)?.result_as<str>(), "result")? == "paid", "the result is not the one it was settled with")?
+}
+
+fn queues_and_schedules() needs { Parts } fails { Wrong } {
+    let limit = systole.RateLimit { limit: 5, per_ms: 1_000 }
+    ok(try systole.Client.update_queue("set", systole.QueueSettings { max_active: .Some(4), rate_limit: .Set(limit), keep_done_ms: .Set(5_000) }), "update_queue")?
+    ok(try systole.Client.update_queue("set", systole.QueueSettings { paused: .Some(true) }), "pause")?
+    let set = ok(try systole.Client.queue("set"), "queue")?
+    check(set.paused && set.max_active == 4 && set.rate_limit is .Some(same) && same == limit, "a setting that was left out changed")?
+    ok(try systole.Client.update_queue("set", systole.QueueSettings { rate_limit: .Clear }), "clear")?
+    let cleared = ok(try systole.Client.queue("set"), "queue")?
+    check(cleared.rate_limit is .None && cleared.keep_done_ms == Option<u64>.Some(5_000), "only the limit was cleared")?
+    check(ok(try systole.Client.queues(), "queues")?.len() >= 1, "no queues")?
+    let nightly = systole.NewSchedule { cron: "0 3 * * *", timezone: "Asia/Tokyo", job: systole.NewJob.new("nightly", "report", systole.Null {}) }
+    ok(try systole.Client.put_schedule("night", nightly), "put_schedule")?
+    refused(try systole.Client.put_schedule("bad", systole.NewSchedule { cron: "61 * * * *", ..nightly }), .Invalid, "a bad cron")?
+    let all = ok(try systole.Client.schedules(), "schedules")?
+    check(all.len() == 1 && all[0].name == "night" && all[0].timezone == Option<str>.Some("Asia/Tokyo"), "the schedule changed")?
+    ok(try systole.Client.run_schedule("night"), "run_schedule")?
+    check(ok(try systole.Client.jobs(systole.JobFilter { queue: "nightly" }), "jobs")?.len() == 1, "the schedule added no job")?
+    ok(try systole.Client.delete_schedule("night"), "delete_schedule")?
+    refused(try systole.Client.delete_schedule("night"), .NotFound, "a second delete")?
+}
+
+fn calls() needs { Parts } fails { Wrong } {
+    a_job_keeps_what_it_was_added_with()?
+    a_batch_is_all_or_nothing()?
+    moves_jobs_and_says_why_not()?
+    settles_a_held_job()?
+    queues_and_schedules()?
+}
+
+test "every call does what it says" {
+    provide { std.sys.Host } {
+        let server = start(server_program())?
+        defer stop_server(move server)
+        provide { Rig, http.Client.Reactor(systole.http_config()), systole.Client.Live(config_of(server)), Faulty } { explained(try calls())? }
+    }
+}
+
+/// The worker says so once and goes on asking, because a token can be put right on the server.
+fn a_wrong_token() needs { Parts } fails { Wrong } {
+    refused(try systole.Client.enqueue(Work.Job.echo("q", 1)), .Unauthorized, "a wrong token")?
+    during(systole.Worker { queues: ["q"] }) { try noted("sent /v1/claim", 3) }?
+    check(count_notes("report POST /v1/claim: ") == 1 && has_note("report POST /v1/claim", "unauthorized"), "it was not reported once: ${World.notes()}")?
+    check(count_notes("worker stopped") == 1, "the worker did not stop")?
+}
+
+test "a wrong token is refused and reported" {
+    provide { std.sys.Host } {
+        let server = start(server_program())?
+        defer stop_server(move server)
+        let config = systole.Config { token: .Some("wrong"), ..config_of(server) }
+        provide { Rig, http.Client.Reactor(systole.http_config()), systole.Client.Live(config), Faulty } { explained(try a_wrong_token())? }
+    }
+}
+
+/// A server that is gone is no reason to hang, or to say that all went well.
+fn stops_without_a_server(pid: u32) needs { Parts, std.sys.Process } fails { Wrong } {
+    let _ = add(Work.Job.busy("q", 300))?
+    let worker = systole.Worker { queues: ["q"], shutdown_timeout_ms: 1_000, stop_grace_ms: 300 }
+    let begun = systole.Client.now()
+    during(worker) { try work_then_kill(pid) }?
+    check(systole.Client.now() - begun < 15_000_000_000, "stopping took too long")?
+    check(count_notes("end busy") == 1 && count_notes("report") >= 1, "a result was lost and nobody was told")?
+}
+
+fn work_then_kill(pid: u32) needs { Parts, std.sys.Process } fails { Wrong } {
+    noted("start busy", 1)?
+    check((try std.sys.Process.kill(pid.to_u64(), 9)).is_ok(), "the server was already gone")?
+}
+
+test "a worker stops without its server" {
+    provide { std.sys.Host } {
+        let server = start(server_program())?
+        defer stop_server(move server)
+        provide { Rig, http.Client.Reactor(systole.http_config()), systole.Client.Live(config_of(server)), Faulty } {
+            explained(try stops_without_a_server(server.child.pid()))?
+        }
+    }
+}

@@ -78,6 +78,7 @@ pub fn derive_jobs(s: std.meta.Schema) -> std.meta.DerivePlan {
     }
 }
 
+@derive(Copy)
 priv struct JobUses {
     job: std.meta.Def
     error: std.meta.Def

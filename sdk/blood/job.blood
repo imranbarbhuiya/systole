@@ -231,7 +231,7 @@ priv struct FailAttempt {
 }
 @derive(std.Json)
 priv struct HeartbeatBody { lease: str, lease_ms: u64, @std.Json(omit_empty: true) progress: Option<u8> = .None }
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct Heard { cancelled: bool }
 
 /// Saves a step and returns what the server has for it, which is the first result it got.

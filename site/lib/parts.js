@@ -19,7 +19,7 @@ export function code(text, lang = "") {
 }
 
 export const command = (text, shown = text) =>
-  `<button type="button" class="cmd" data-copy="${esc(text)}" disabled><code>${esc(shown)}</code><i aria-hidden="true"></i><span class="sr">Copy</span></button>`;
+  `<div class="cmd"><code>${esc(shown)}</code><button type="button" class="copy" data-copy="${esc(text)}" disabled><i>copy</i><span class="sr"> the command</span></button></div>`;
 
 let groups = 0;
 /** Tabs that need no JavaScript: radio buttons and CSS. */

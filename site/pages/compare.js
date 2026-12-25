@@ -6,7 +6,7 @@ export default ({ bench: b }) => {
   const lost = b.add16.rows.filter((r) => r.lost).map((r) => r.name);
   const line = (m, what) => `<tr><td>${what}</td><td>${show(m.me.value, m.digits)} ${m.unit}</td><td>${m.rank} of ${m.of}</td><td>${m.safeRank === 1 ? "<b>1</b>" : m.safeRank} of ${m.safeOf}</td></tr>`;
   return `<div class="w page"><h1>How it compares</h1><p class="lead">Eight setups, the same machine, the same jobs. Systole isn't the fastest overall. It is one small program that keeps what it confirmed.</p>
-<section class="s"><h2>Where Systole stands</h2><div class="scroll stand" tabindex="0" role="group" aria-label="Table"><table><thead><tr><th scope="col">Measure</th><th scope="col">Systole</th><th scope="col">Rank</th><th scope="col">Rank, lost none</th></tr></thead><tbody>
+<section class="s"><h2>Where Systole stands</h2><div class="scroll stand" tabindex="0" role="group" aria-label="Table: where Systole stands"><table><thead><tr><th scope="col">Measure</th><th scope="col">Systole</th><th scope="col">Rank</th><th scope="col">Rank, lost none</th></tr></thead><tbody>
 ${line(b.add64, "Add, 64 clients")}${line(b.add16, "Add, 16 clients")}${line(b.add1, "Add, one client")}
 ${line(b.done16, "Finish, 16 workers")}${line(b.done1, "Finish, one worker")}
 ${line(b.pickup, "Pick up, median")}${line(b.memory, "Memory at peak")}${line(b.size, "Download")}</tbody></table></div>

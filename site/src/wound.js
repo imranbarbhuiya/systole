@@ -32,7 +32,7 @@ const streams = [[-0.32, 74, 2.7, 0.12], [-0.12, 118, 4, 0.02], [0.03, 52, 3, 0.
 const part = (s, from, long) => Math.min(1, Math.max(0, (s - from) / long)), slow = (u) => 1 - (1 - u) ** 2.4;
 
 /** Throws if the browser can't draw it. `isDown` says whether the server is dead right now. */
-export function wound({ button, strip, isDown, isNight }) {
+export function open({ button, strip, isDown, isNight }) {
   const canvas = document.createElement("canvas"), wet = liquid(canvas, shape);
   canvas.className = "spill"; canvas.setAttribute("aria-hidden", "true");
   document.body.append(canvas);
@@ -46,16 +46,18 @@ export function wound({ button, strip, isDown, isNight }) {
     wet.size(wide, high, 1.5);
   }
   function step(now) {
-    const dt = Math.min(0.04, (now - last) / 1000), dead = isDown();
+    const dt = Math.min(0.12, (now - last) / 1000), dead = isDown();
     last = now;
     if (dead) waiting = 0; else waiting -= dt;
     // It gushes, then slows. Going home it does the reverse.
     spilt = dead ? Math.min(1, spilt + dt / 1.75) : Math.max(0, spilt - dt / 0.95);
     button.classList.toggle("hurt", spilt > 0.012);
     draw(now / 1000);
-    if (spilt > 0 || waiting > 0) frame = requestAnimationFrame(step);
+    if (dead && spilt === 1) frame = 0; // nothing moves until heal()
+    else if (spilt > 0 || waiting > 0) frame = requestAnimationFrame(step);
     else { frame = 0; canvas.hidden = true; }
   }
+  const go = () => { if (!frame && !canvas.hidden) { last = performance.now(); frame = requestAnimationFrame(step); } };
   function draw(time) {
     const spots = splashes.flatMap(([right, up, r, far, at]) => {
       const fly = part(spilt, at, 0.17 + up * 0.06), x = box.x + right, y = box.strip * (1 - up);
@@ -72,14 +74,17 @@ export function wound({ button, strip, isDown, isNight }) {
     const runs = streams.flatMap(([side, far, r, at]) => { const u = part(spilt, at, 0.95); return u ? [box.x + side * box.half, box.low - 7 + (far + 7) * slow(u), r * Math.min(1, u * 6), 0] : [0, 0, 0, 0]; });
     wet.draw({ time: time % 1000, flow: spilt * 120, rush: 0.6 * (1 - spilt), night: isNight() ? 1 : 0, top: box.low - 7 }, { spots: [4, spots], runs: [4, runs] });
   }
-  addEventListener("resize", () => { if (frame) place(); });
+  addEventListener("resize", () => { if (canvas.hidden) return; place(); draw(performance.now() / 1000); });
   canvas.addEventListener("webglcontextlost", () => { cancelAnimationFrame(frame); canvas.remove(); button.classList.remove("hurt"); });
   return {
     /** The server is about to die. */
     hit() {
       canvas.hidden = false; waiting = 1.5;
       place();
-      if (!frame) { last = performance.now(); frame = requestAnimationFrame(step); }
+      go();
     },
+    /** The server is back. */
+    heal: go,
+    clear() { cancelAnimationFrame(frame); frame = spilt = waiting = 0; canvas.hidden = true; button.classList.remove("hurt"); },
   };
 }

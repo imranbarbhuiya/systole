@@ -104,6 +104,14 @@ test("Markdown links go to a page here, or to GitHub", () => {
   expect(resolve("#x", "a.md", pages)).toBe("#x");
 });
 
+test("the Markdown copies have no relative links, and every table has its own name", () => {
+  const left = [];
+  for (const f of files.filter((f) => /^docs\/.*\.md$/.test(f)))
+    for (const [, href] of read(f).replace(/^```[\s\S]*?^```/gm, "").matchAll(/\]\(([^)\s]+)/g)) if (!/^(https?:|mailto:|#)/.test(href)) left.push(`${f}: ${href}`);
+  expect(left).toEqual([]);
+  for (const f of html) expect([f, /aria-label="Table"/.test(read(f))]).toEqual([f, false]);
+});
+
 test("rustdoc's hidden lines stay hidden, attributes don't", () => {
   const { html } = render("```rust\n# fn hidden() {}\n#[derive(Clone)]\nstruct Shown;\n```", "a.md", {});
   expect(html).not.toContain("hidden");
@@ -118,6 +126,8 @@ test("the worker sends curl to the text, and everyone else to the page", async (
   await get("/", "Mozilla/5.0");
   const plain = await worker.fetch(new Request("http://x.test/?a=1", { headers: { "user-agent": "Mozilla/5.0" } }), env);
   expect([plain.status, plain.headers.get("location")]).toEqual([301, "https://x.test/?a=1"]);
+  const page = await worker.fetch(new Request("http://x.test/docs/design", { headers: { "user-agent": "curl/8.7.1" } }), env);
+  expect([page.status, page.headers.get("location")]).toEqual([301, "https://x.test/docs/design"]);
   await get("/start", "curl/8.7.1");
   expect(asked).toEqual(["/curl.txt", "/", "/start"]);
 });

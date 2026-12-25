@@ -10,6 +10,7 @@ const store = { get: (k) => { try { return localStorage.getItem(k); } catch { re
 // ---- Colours. Canvas needs plain values, so ask the browser what each token is right now.
 const probe = document.createElement("i");
 probe.hidden = true;
+probe.style.forcedColorAdjust = "none"; // a canvas keeps its own colours, also where the system chooses the others
 document.body.append(probe);
 let C = {};
 function colours() {
@@ -28,7 +29,15 @@ const tape = {
   V: 0, parts: [{ v: 0, t: FROM }],
   get t() { const p = this.parts.at(-1); return p.t + this.V - p.v; },
   step(ms) { this.V += ms; if (this.t > TO) this.cut(FROM); },
-  cut(t) { this.parts.push({ v: this.V, t }); if (this.parts.length > 6) this.parts.shift(); },
+  cut(t) {
+    // The counts go on over a jump. They never fall: that would look like lost jobs.
+    for (const c of tallies) {
+      const a = c.read(this.t), b = c.read(t);
+      c.before += Math.max(a.added - b.added, a.finished - b.finished, 0);
+    }
+    this.parts.push({ v: this.V, t });
+    while (this.parts.length > 2 && this.parts[1].v < this.V - 30000) this.parts.shift(); // off the paper
+  },
   at(v) {
     for (let i = this.parts.length - 1; i >= 0; i--) if (v >= this.parts[i].v) return this.parts[i].t + v - this.parts[i].v;
     const p = this.parts[0], t = p.t + v - p.v;
@@ -36,11 +45,16 @@ const tape = {
   },
 };
 const down = () => tape.t >= marks.kill && tape.t < marks.up;
-function counts(events) {
-  let added = 0, finished = 0;
-  for (const [at, , kind] of events) { if (at > tape.t) break; if (kind === "add") added++; else if (kind === "done") finished++; }
-  return { added, finished };
-}
+/** Counts one queue or all, plus what earlier replays have added. */
+const tally = (events) => ({
+  before: 0,
+  read(t = tape.t) {
+    let added = this.before, finished = this.before;
+    for (const [at, , kind] of events) { if (at > t) break; if (kind === "add") added++; else if (kind === "done") finished++; }
+    return { added, finished };
+  },
+});
+const tallies = [tally(mail), tally(ev)];
 const notes = [[marks.kill, "kill -9", 1], [marks.up, `back, ready in ${marks.up - marks.start} ms`, 1]];
 for (const [t, , kind, id] of mail) if (kind === "fail") {
   notes.push([t, `job ${id} fails`, 0]);
@@ -90,7 +104,9 @@ function drawStrip() {
       if (X === null || X < -W) continue;
       const y = red ? 26 : 52;
       x.fillStyle = red ? C.red : C.ink;
-      x.fillRect(X - 0.75, y, 1.5, (red ? h - 46 : base - 10) - y); x.fillRect(X, y - 12, W, 24);
+      x.fillRect(X - 0.75, y, 1.5, (red ? h - 46 : base - 10) - y);
+      if (i + 1 < tape.parts.length && (end - p.v - t + p.t) * PX < W + 60) continue; // the next jump's label needs the room
+      x.fillRect(X, y - 12, W, 24);
       x.fillStyle = red ? C.on : C.pa; x.fillText(text, X + 7, y + 1);
     }
   });
@@ -100,7 +116,7 @@ function drawStrip() {
     const text = "red ticks: jobs confirmed", W = x.measureText(text).width;
     x.fillStyle = C.pa; x.fillRect(w - W - 26, h - 27, W + 14, 22); x.fillStyle = C.mute; x.fillText(text, w - W - 19, h - 15);
   }
-  const c = counts(mail);
+  const c = tallies[0].read();
   set($("s-added"), c.added); set($("s-done"), c.finished); set($("s-wait"), c.added - c.finished); set($("s-lost"), down() ? "?" : 0);
 }
 
@@ -134,7 +150,7 @@ function drawMonitor() {
     x.font = "400 40px Anton, sans-serif"; x.textAlign = "center"; x.textBaseline = "middle";
     x.fillStyle = "#050505e0"; x.fillRect(w / 2 - 110, h / 2 - 38, 220, 76); x.fillStyle = "#f4566a"; x.fillText("KILL -9", w / 2, h / 2 + 2); x.textAlign = "left";
   }
-  const c = counts(ev);
+  const c = tallies[1].read();
   set($("m-added"), c.added); set($("m-done"), c.finished); set($("m-wait"), c.added - c.finished); set($("m-lost"), down() ? "?" : 0);
 }
 
@@ -147,7 +163,9 @@ function tick(now) {
   frame = 0;
   const dt = Math.min(60, now - last), was = tape.t;
   last = now;
+  const dead = down();
   tape.step(dt * pace.rate * (root.hasAttribute("data-rest") ? 0.5 : 1));
+  if (dead && !down()) wound?.heal();
   if (sound && !racing) {
     for (const e of mail) if (e[2] === "done" && e[0] > was && e[0] <= tape.t) sound.beep();
     sound.flat(down());
@@ -170,18 +188,20 @@ if (views.length) {
   document.fonts.ready.then(() => draw(true));
 }
 document.addEventListener("visibilitychange", () => { last = performance.now(); go(); });
-still.addEventListener("change", () => { last = performance.now(); go(); });
+still.addEventListener("change", () => { last = performance.now(); if (still.matches) wound?.clear(); go(); });
 function killServer() {
+  if (down() && !still.matches) return; // it is dead already
   tape.cut(marks.kill - 350);
   if (still.matches) { tape.step(5200); draw(true); }
 }
 // The button bleeds until the server is back.
-let bleed = null;
+let bleed = null, wound = null;
 for (const b of document.querySelectorAll(".kill")) b.addEventListener("click", async () => {
   killServer();
   if (still.matches) return;
-  bleed ??= import("./wound.js").then(({ wound }) => wound({ button: b, strip: strip.parentElement, isDown: down, isNight })).catch(() => null);
-  (await bleed)?.hit();
+  bleed ??= import("./wound.js").then(({ open }) => { wound = open({ button: b, strip: strip.parentElement, isDown: down, isNight }); }).catch(() => {});
+  await bleed;
+  wound?.hit();
 });
 
 // ---- Day and night, sound, copy
@@ -195,15 +215,14 @@ const speaker = $("sound");
 speaker.addEventListener("click", async () => {
   if (sound) { sound.stop(); sound = null; } else { sound = (await import("./sound.js")).open(); }
   speaker.textContent = sound ? "Sound on" : "Sound off";
-  speaker.setAttribute("aria-pressed", String(!!sound));
 });
 
-for (const b of document.querySelectorAll(".cmd")) {
+const tell = (text) => { const s = $("tell"); s.textContent = ""; setTimeout(() => (s.textContent = text), 60); };
+for (const b of document.querySelectorAll(".copy")) {
   b.disabled = false;
   const label = b.querySelector("i");
-  label.textContent = "copy";
   b.addEventListener("click", async () => {
-    try { await navigator.clipboard.writeText(b.dataset.copy); label.textContent = "copied"; found("ready"); } catch { label.textContent = "can't copy"; }
+    try { await navigator.clipboard.writeText(b.dataset.copy); label.textContent = "copied"; tell("Copied."); found("ready"); } catch { label.textContent = "can't copy"; tell("The browser didn't allow copying."); }
     setTimeout(() => (label.textContent = "copy"), 1600);
   });
 }
@@ -379,6 +398,7 @@ addEventListener("keydown", (e) => {
     if (!holding) { holding = true; race(); }
   } else if (e.key.length === 1) {
     typed = (typed + e.key).slice(-7);
+    if (typed.endsWith("kill ")) e.preventDefault(); // or the space would scroll the page
     if (typed !== "kill -9") return;
     typed = "";
     e.preventDefault();

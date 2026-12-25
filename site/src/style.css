@@ -37,7 +37,7 @@ nav{display:flex;flex-wrap:wrap;gap:0 22px;font-size:15px}nav a{text-decoration:
 .lead{font-size:clamp(16px,1.5vw,18.5px);max-width:36em}
 .early{margin-top:12px;color:var(--mute);font-size:14.5px}.early b{color:var(--redt);font-weight:400}
 .cmd{display:flex;gap:18px;align-items:baseline;justify-content:space-between;text-align:left;border:0;width:100%;background:var(--box);color:#fff6f3;padding:14px 16px;font-size:13px;line-height:1.7}
-.cmd code{white-space:pre-wrap;overflow-wrap:anywhere}.cmd i{font-style:normal;color:#c9bbb5;flex:none}.cmd:not(:disabled):hover i{color:#fff}
+.cmd code{white-space:pre-wrap;overflow-wrap:anywhere}.copy{flex:none;border:0;background:none;color:#c9bbb5;padding:14px 16px;margin:-14px -16px}.copy:disabled{visibility:hidden}.copy i{font-style:normal}.copy:hover{color:#fff}.copy:focus-visible{outline-offset:-4px;outline-color:#ff8d9b}
 
 /* Controls that need the script keep their place until it runs. */
 .sw,.kill,.card .btns{visibility:hidden}.js .sw,.js .kill,.js .card .btns{visibility:visible}
@@ -72,7 +72,7 @@ section.s{margin-top:clamp(72px,9vw,128px)}
 /* The monitor */
 .night{background:#0a0a0a;color:#f1eeec;margin-top:clamp(72px,9vw,128px);padding-block:clamp(48px,6vw,84px);color-scheme:dark;--redt:#f4566a;--mute:#a3978f}
 .night h2{font-size:clamp(32px,4.4vw,56px);line-height:1.12}.night .in{margin-top:16px;max-width:42em;color:#cfc6c2}
-.mon{display:none}.js .mon{display:grid;grid-template-columns:minmax(0,1fr) 210px;margin-top:32px;border:1px solid #262322;background:#050505}
+.live{display:none}.js .live{display:inline}.mon{display:none}.js .mon{display:grid;grid-template-columns:minmax(0,1fr) 210px;margin-top:32px;border:1px solid #262322;background:#050505}
 .mon canvas{width:100%;height:372px;display:block}.mon .still{padding:18px;align-self:center;color:var(--mute)}
 .v{border-left:1px solid #262322;display:grid;grid-template-rows:repeat(4,1fr)}.v div{padding:10px 16px;border-top:1px solid #262322}.v div:first-child{border-top:0}
 .v dt{font-size:13.5px;line-height:1.3;color:#cfc6c2}.v dd{font:400 48px/1.1 var(--head);font-variant-numeric:tabular-nums}
@@ -120,7 +120,7 @@ pre{margin:0;background:var(--box);color:#f7ebe7;padding:18px 20px;overflow-x:au
 .bars table{border-collapse:collapse;width:100%;margin-top:12px;display:block}.bars tbody,.bars tr,.bars th,.bars td{display:block}
 .bars tr{padding:5px 0}.bars tbody th{font-weight:400;text-align:left;font-size:14px;line-height:1.4;color:var(--soft)}.bars small{color:var(--mute);font-size:12.5px;margin-left:6px}.bars small::before{content:"× "}
 .bars td{display:flex;align-items:center;gap:8px;padding:0;font-size:14px;line-height:1.3;font-variant-numeric:tabular-nums}.bars td b{font-weight:400}.bars td span{color:var(--mute);font-size:12.5px}
-.bars i{display:block;height:12px;width:calc((100% - 132px)*var(--p));--p:calc(var(--v)/100%);flex:none;background:var(--bar);border-radius:0 3px 3px 0;min-width:2px}
+.bars i{display:block;height:12px;width:calc((100% - 132px)*var(--v));flex:none;background:var(--bar);border-radius:0 3px 3px 0;min-width:2px}
 .bars .me i{background:var(--red)}.bars .me th,.bars .me b{color:var(--redt)}.bars .lost i{background:repeating-linear-gradient(115deg,var(--bar) 0 2px,transparent 2px 5px);box-shadow:inset 0 0 0 1px var(--bar)}
 
 /* Text pages */
@@ -150,7 +150,7 @@ pre{margin:0;background:var(--box);color:#f7ebe7;padding:18px 20px;overflow-x:au
 dialog{border:1px solid var(--g2);background:var(--pa);color:var(--ink);padding:26px 28px;width:min(94vw,620px);max-height:88vh;overflow:auto}dialog::backdrop{background:#0008}dialog h2{font-size:30px;line-height:1.2}
 .nine{list-style:none;padding:0;margin:18px 0;display:grid;gap:9px}.nine li{display:grid;grid-template-columns:7.2em 1fr;gap:14px;color:var(--mute);font-size:15px}.nine li b{font-weight:400;border:1px dashed var(--g2);text-align:center;height:fit-content}.nine li.on{color:var(--ink)}.nine li.on b{background:var(--red);border:1px solid var(--red);color:var(--on)}
 #flat{position:fixed;inset:0;z-index:20;pointer-events:none;display:grid;align-content:center}#flat svg{width:100%;height:220px}#flat path{fill:none;stroke:var(--redt);stroke-width:3;vector-effect:non-scaling-stroke;stroke-linejoin:round}
-.wd{display:inline-block;will-change:transform}
+.wd{display:inline-block;text-decoration:inherit;will-change:transform}
 @media(prefers-reduced-motion:no-preference){.dia[data-mood=sleep] .bd,.dia[data-mood=sleep] .sh{animation:br 3.6s ease-in-out infinite;transform-origin:50% 100%}@keyframes br{50%{transform:scale(1.02,.975)}}.dia .zz text{animation:zz 3.6s ease-in-out infinite}.dia .zz text+text{animation-delay:.5s}@keyframes zz{50%{transform:translateY(-6px)}}}
 @media(prefers-reduced-motion:no-preference){.dread :is(.bt,.mv){transform-origin:84px 170px}.dread :is(.lid,.dr,.maw,.grin,.grit,.coin,.em circle){transform-box:fill-box;transform-origin:50% 50%}
 .dread .bt{animation:lub 2.2s ease-in-out infinite}@keyframes lub{0%,34%,to{transform:none}8%{transform:scale(1.045,.965)}15%{transform:none}22%{transform:scale(1.03,.98)}}
@@ -183,10 +183,14 @@ html::-webkit-scrollbar-thumb{min-height:90px;border:solid #0000;border-width:20
 .corpse .pu{transform:rotate(86deg) translate(var(--lx,0),var(--ly,0)) rotate(-86deg);transform-origin:58px 94px}
 /* The other Dia, looking out of the sleeping one. */
 .nap{position:relative}.nap .dread{position:absolute;left:0;bottom:0;z-index:9}.nap.snap .dia:not(.dread){visibility:hidden}.nap.snap+div .says{width:max-content;transform-origin:0 100%;transform:translate(138px,-10px) scale(2)}
+@media(max-width:520px){.nap.snap+div .says{width:auto;transform:none;text-align:right}}
 @media(prefers-reduced-motion:no-preference){.nap.snap .dread{transform-origin:20% 100%;animation:lunge 1.9s both}@keyframes lunge{0%{transform:scale(1)}9%{transform:scale(1.12,.72)}20%,66%{transform:scale(2.7)}80%{transform:scale(1.5,1.7)}90%{transform:scale(.9,1.12)}to{transform:scale(1)}}
 .corpse .tag{transform-origin:196px 104px;animation:sway 3.4s ease-in-out infinite}@keyframes sway{0%,to{transform:rotate(3deg)}50%{transform:rotate(-4deg)}}
 .corpse.beat .bd *{animation:flush 1.25s}@keyframes flush{12%,42%{fill:#c9142f}}.corpse.beat .jolt{transform-origin:116px 152px;animation:jolt 1.25s}@keyframes jolt{6%{transform:scale(1.05,.86)}20%{transform:translateY(-34px) scale(.97,1.08) rotate(-7deg)}34%{transform:scale(1.09,.84)}44%{transform:translateY(-9px) rotate(3deg)}54%{transform:scale(1.04,.93)}66%{transform:none}}
 .corpse.beat .gasp{animation:gasp 1.25s}@keyframes gasp{0%,7%{opacity:0}8%,40%{opacity:1}41%{opacity:0}}.corpse.beat .peek{animation:wide 1.25s}@keyframes wide{0%,5%{opacity:0}6%,52%{opacity:1}53%{opacity:0}}.corpse.beat .tag{animation:fling 1.25s}@keyframes fling{20%{transform:rotate(-64deg)}42%{transform:rotate(38deg)}60%{transform:rotate(-18deg)}80%{transform:rotate(8deg)}}}
 @media print{.spill{display:none}}
 @media(forced-colors:active){.bars i,.st,.kill{forced-color-adjust:none}}
-@media print{.blood,.blood-grip{display:none}.strip,.night,.sw,#toast{display:none}}
+@media print{.blood,.blood-grip,.strip,.bar,.mon,.live,.sw,.copy,.btns,.nap,.poke,#toast,#states{display:none!important}
+:root,.night{color-scheme:light!important}.night{background:none;color:var(--ink);--redt:#c9142f;--mute:#6b5a56;padding:0}.night .in{color:var(--soft)}
+.st,.bars i,.dia,.rhythm{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+pre,.cmd{background:none;color:#17110f;border:1px solid #b9aba6;white-space:pre-wrap;break-inside:avoid}pre span{color:#17110f!important}h2,h3{break-after:avoid}}

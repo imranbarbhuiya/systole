@@ -5,7 +5,7 @@ const SECONDS = 15;
 function split() {
   const words = [], undo = [];
   const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
-    acceptNode: (n) => (n.data.trim() && !n.parentElement.closest("script,style,svg,pre,button,dialog,.sr,.st,#toast,option") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT),
+    acceptNode: (n) => (n.data.trim() && !n.parentElement.closest("script,style,svg,pre,button,dialog,dl,.sr,.st,.says,#toast,option") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT),
   });
   const nodes = [];
   while (walk.nextNode()) nodes.push(walk.currentNode);
@@ -16,15 +16,18 @@ function split() {
     for (const part of node.data.split(/(\s+)/)) {
       if (!part) continue;
       if (!part.trim()) { const gap = document.createTextNode(part); holder.append(gap); made.push(gap); continue; }
-      const w = document.createElement("span");
-      w.className = "wd"; w.textContent = part;
-      holder.append(w); made.push(w); words.push(w);
+      // A line may break after a hyphen, so it still can.
+      for (const [i, piece] of part.split(/(?<=\p{L}-)(?=\p{L})/u).entries()) {
+        const w = document.createElement("span");
+        w.className = "wd"; w.textContent = piece; w.first = !i;
+        holder.append(w); made.push(w); words.push(w);
+      }
     }
     const from = node.data;
     node.replaceWith(holder);
     undo.push(() => { if (made[0]?.parentNode) { made[0].before(document.createTextNode(from)); for (const m of made) m.remove(); } });
   }
-  for (const el of document.querySelectorAll(".st")) words.push(el);
+  for (const el of document.querySelectorAll(".st")) { el.first = true; words.push(el); }
   return { words, restore() { for (const u of undo) u(); for (const w of words) w.style.transform = ""; } };
 }
 
@@ -34,7 +37,7 @@ let busy = false;
 export async function arrest(app, page = split(), finale = false) {
   if (busy) return;
   busy = true;
-  const { words } = page, n = words.length;
+  const { words } = page, n = words.filter((w) => w.first).length;
   const flat = document.createElement("div");
   flat.id = "flat"; flat.setAttribute("aria-hidden", "true");
   flat.innerHTML = '<svg viewBox="0 0 1000 220" preserveAspectRatio="none"><path d="M0 130H1000"/></svg>';
@@ -60,7 +63,7 @@ export async function arrest(app, page = split(), finale = false) {
   });
   flat.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 700, delay: 250, fill: "forwards" });
   await wait(1000);
-  const back = words.filter((w) => w.isConnected && w.textContent).length;
+  const back = words.filter((w) => w.first && w.isConnected && w.textContent).length;
   page.restore();
   flat.remove();
   busy = false;

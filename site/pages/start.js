@@ -9,7 +9,7 @@ export default () => `<div class="w page"><h1>Start</h1><p class="lead">You need
   { name: "Linux x86", html: get("linux") },
   { name: "Linux ARM", html: get("linux-arm") },
   { name: "Docker", note: "It listens to other machines there, so it needs a token. Send it as <code>Authorization: Bearer change-me</code>.", html: command("docker run -p 7717:7717 -v systole:/data -e SYSTOLE_TOKEN=change-me ghcr.io/imranbarbhuiya/systole:latest") },
-])}<p class="fine">It makes <code>systole.db</code> in the folder where you start it. That file is all it needs. The short address leads to <a href="${site.repo}/releases/latest">the newest release on GitHub</a>, which also has checksums.</p></div>
+])}<p class="fine">It makes <code>systole.db</code> in the folder where you start it. Your jobs live there, and in the small files SQLite keeps beside it. The short address leads to <a href="${site.repo}/releases/latest">the newest release on GitHub</a>, which also has checksums.</p></div>
 <div><h2>2. Look at the dashboard</h2><p>Open <a href="http://127.0.0.1:7717">127.0.0.1:7717</a>. It is empty, and that is about to change.</p></div>
 <div><h2>3. Add a job</h2><p>From a terminal, or from anything that can send a request.</p>${code(snippet("add.sh"), "sh")}<p class="fine">When the answer arrives, the job is on disk. Kill the server now if you like.</p></div>
 <div><h2>4. Run it</h2><p>A worker takes jobs from a queue. Write <code>sendWelcome</code> and <code>sendTips</code> yourself. They can only print something for now.</p>${workers()}</div>

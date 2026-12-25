@@ -10,7 +10,7 @@ import missing from "./pages/missing.js";
 import start from "./pages/start.js";
 import { readBench } from "./lib/bench.js";
 import { layout } from "./lib/layout.js";
-import { render } from "./lib/markdown.js";
+import { raw, render } from "./lib/markdown.js";
 import * as site from "./site.js";
 
 const here = import.meta.dirname, root = join(here, ".."), dist = join(here, "dist");
@@ -22,11 +22,23 @@ cpSync(join(here, "public"), dist, { recursive: true });
 
 const js = await Bun.build({ entrypoints: [join(here, "src/main.js")], outdir: join(dist, "a"), minify: true, splitting: true, target: "browser", naming: "[name]-[hash].[ext]" });
 if (!js.success) throw new AggregateError(js.logs, "The script didn't build");
+// The demo is the dashboard's own page, with a script before its script that plays the server.
+const play = await Bun.build({ entrypoints: [join(here, "src/demo.js")], outdir: join(dist, "a"), minify: true, format: "iife", target: "browser", naming: "[name]-[hash].[ext]" });
+if (!play.success) throw new AggregateError(play.logs, "The demo's script didn't build");
+const sha = (text) => `'sha256-${createHash("sha256").update(text).digest("base64")}'`;
+const dashboard = read("apps/systole/web/index.html").replace("url(anton.woff2)", "url(/fonts/anton.woff2)").split("<script>");
+if (dashboard.length !== 2) throw new Error("The dashboard has more than one script now, so the demo needs a look");
+write("demo.html", dashboard.join(`<script src="/a/${play.outputs[0].path.split("/").pop()}"></script>\n<script>`));
+const demoPolicy = `default-src 'none'; script-src 'self' ${sha(dashboard[1].split("</script>")[0])}; style-src ${sha(dashboard[0].match(/<style>(.*?)<\/style>/s)[1])}; img-src data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`;
 const script = "/a/" + js.outputs.find((o) => o.kind === "entry-point").path.split("/").pop();
-const theme = `try{const t=localStorage.getItem("systole-theme");if(t)document.documentElement.dataset.theme=t}catch{}if(matchMedia("(hover:hover) and (pointer:fine) and (forced-colors:none) and (prefers-reduced-motion:no-preference)").matches)document.documentElement.dataset.bleed=""`;
+const theme = `try{const t=localStorage.getItem("systole-theme");if(t)document.documentElement.dataset.theme=t}catch{}if(matchMedia("(hover:hover) and (pointer:fine) and (forced-colors:none) and (prefers-reduced-motion:no-preference)").matches){const d=document.documentElement;d.dataset.bleed="";addEventListener("load",()=>{if(!d.classList.contains("js"))delete d.dataset.bleed})}`;
 const styles = await Bun.build({ entrypoints: [join(here, "src/style.css")], minify: true, external: ["/fonts/*", "/*.svg"] });
 if (!styles.success) throw new AggregateError(styles.logs, "The styles didn't build");
-const css = (await styles.outputs[0].text()).trim();
+let css = (await styles.outputs[0].text()).trim();
+// Older browsers don't know light-dark(). They get the day. Bun 1.4, which Cloudflare builds with, already
+// rewrites it for them; Bun 1.5 leaves it in.
+const twofold = (css.match(/[^{}]+\{[^{}]*light-dark\([^{}]*\}/g) ?? []).map((r) => r.replace(/light-dark\(([^,()]+),[^()]+\)/g, "$1")).join("");
+if (twofold) css += `@supports not (color:light-dark(red,red)){${twofold}}`;
 
 // Apps keep a link's picture for long, so a new one needs a new address.
 const card = createHash("sha256").update(readFileSync(join(here, "public/card.png"))).digest("hex").slice(0, 8);
@@ -58,7 +70,7 @@ for (const d of docs) {
   const text = clean(read(d.file)).replace(/^# .*/, `# ${clients.includes(d) ? `${d.name} client` : d.name}`), { html, toc } = render(text, d.file, pages);
   const client = clients.includes(d);
   page(`/docs/${d.slug}`, client ? `${d.name} client` : d.name, `<div class="w page docs">${aside(toc)}<div class="prose">${html}${from(d.file)}</div></div>`, { description: client ? `Systole's ${d.name} package for background jobs. ${d.about}` : d.about });
-  write(`docs/${d.slug}.md`, text);
+  write(`docs/${d.slug}.md`, raw(text, d.file, pages));
 }
 const row = (d) => `<a href="/docs/${d.slug}"><b>${d.name}</b><span>${d.about}</span></a>`;
 page("/docs", "Docs", `<div class="w page"><h1>Docs</h1><p class="lead">New here? <a href="/start">Start</a> takes a minute. An agent can read <a href="/llms.txt">llms.txt</a>.</p>
@@ -91,18 +103,19 @@ write("curl.txt", `
 write("_redirects", Object.entries(site.targets).map(([k, t]) => `/${k} ${site.download}/systole-${t}.tar.gz 302\n`).join(""));
 write("robots.txt", `User-agent: *\nAllow: /\nSitemap: ${site.url}/sitemap.xml\n`);
 write("sitemap.xml", `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${paths.map((p) => `<url><loc>${site.url}${p}</loc></url>`).join("")}</urlset>`);
-const hash = createHash("sha256").update(theme).digest("base64");
 write("_headers", `/*
-  Content-Security-Policy: default-src 'none'; script-src 'self' 'sha256-${hash}' https://static.cloudflareinsights.com; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  Content-Security-Policy: default-src 'none'; script-src 'self' ${sha(theme)} https://static.cloudflareinsights.com; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=()
   Strict-Transport-Security: max-age=31536000
+/demo
+  ! Content-Security-Policy
+  Content-Security-Policy: ${demoPolicy}
+  X-Robots-Tag: noindex
 /a/*
   Cache-Control: public, max-age=31536000, immutable
 /fonts/*
   Cache-Control: public, max-age=31536000, immutable
-/*.md
-  Content-Type: text/markdown; charset=utf-8
-`);
+${docs.map((d) => `/docs/${d.slug}.md\n  Content-Type: text/markdown; charset=utf-8\n`).join("")}`);
 console.log(`${paths.length} pages, Systole ${bench.version}, script ${script}`);

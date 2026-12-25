@@ -16,14 +16,28 @@ export function resolve(href, file, pages) {
   return `${site.repo}/${/\.\w+$/.test(full) ? "blob" : "tree"}/main/${full}${end}`;
 }
 
+/** The Markdown itself, for agents: its relative links become full addresses. */
+export function raw(text, file, pages) {
+  let fenced = false;
+  return text.split("\n").map((l) => {
+    if (/^\s*(```|~~~)/.test(l)) fenced = !fenced;
+    return fenced ? l : l.replace(/\]\(([^)\s]+)/g, (all, href) => {
+      const to = resolve(href, file, pages);
+      return to.startsWith("/") ? `](${site.url}${to.replace(/^(\/docs\/[^#]+)/, "$1.md")}` : `](${to}`;
+    });
+  }).join("\n");
+}
+
 export function render(text, file, pages) {
   const seen = {}, toc = [];
+  let under = "";
   const marked = new Marked({
     gfm: true,
     renderer: {
       heading({ tokens, depth }) {
         const html = this.parser.parseInline(tokens), plain = this.parser.parseInline(tokens, this.parser.textRenderer).replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
         let id = slug(plain);
+        under = plain;
         if (id in seen) id += `-${++seen[id]}`; else seen[id] = 0;
         if (depth === 1) return `<h1 id="${id}">${html}</h1>`;
         if (depth < 4) toc.push({ id, html: html.replace(/<\/?a\b[^>]*>/g, ""), depth });
@@ -39,7 +53,7 @@ export function render(text, file, pages) {
       },
       table(token) {
         const row = (cells, tag) => `<tr>${cells.map((c) => `<${tag}${tag === "th" ? ' scope="col"' : ""}>${this.parser.parseInline(c.tokens)}</${tag}>`).join("")}</tr>`;
-        return `<div class="scroll" tabindex="0" role="group" aria-label="Table"><table><thead>${row(token.header, "th")}</thead><tbody>${token.rows.map((r) => row(r, "td")).join("")}</tbody></table></div>`;
+        return `<div class="scroll" tabindex="0" role="group" aria-label="${`Table: ${under || file}`.replaceAll("&", "&amp;").replaceAll('"', "&quot;")}"><table><thead>${row(token.header, "th")}</thead><tbody>${token.rows.map((r) => row(r, "td")).join("")}</tbody></table></div>`;
       },
     },
   });

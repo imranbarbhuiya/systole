@@ -1,15 +1,10 @@
+import { liquid } from "./liquid.js";
+
 // The page's scrollbar as running blood. It only draws and drags: the page still scrolls by itself, and without this file
 // (no script, no WebGL, reduced motion, touch) the browser's own scrollbar in style.css is there instead.
 const WIDE = 76, AXIS = WIDE - 13, TOP = 74, FLOOR = 30;
-const vertex = `attribute vec2 a;void main(){gl_Position=vec4(a,0,1);}`;
-// Everything is one liquid: distances to drops, runs and pool, melted together. The distance gives a thickness, and that
-// the light: thin blood lets it through, thick blood swallows all but the deepest red, and the surface mirrors a window.
-const fragment = `precision highp float;
-uniform vec2 size;uniform float ratio,time,flow,rush,fat,pull,fill,wave,night,reach,stain;uniform vec4 runs[4];uniform vec3 drops[8];
-float melt(float a,float b,float k){float h=max(k-abs(a-b),0.)/k;return min(a,b)-h*h*k*.25;}
-float hash(float n){return fract(sin(n)*43758.5453);}
-float noise(float y){float i=floor(y),f=fract(y);f=f*f*(3.-2.*f);return mix(hash(i),hash(i+1.),f);}
-float cloud(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);float n=i.x+i.y*57.;return mix(mix(hash(n),hash(n+1.),f.x),mix(hash(n+57.),hash(n+58.),f.x),f.y);}
+// Runs, the big drop, falling drops, beads that a run leaves on the wall, and the pool, all melted together.
+const shape = `uniform float fat,pull,fill,wave,reach,stain;uniform vec4 runs[4];uniform vec3 drops[8];
 float path(float y,float s){return (noise(y*.011+s)-.5)*9.+(noise(y*.037+s*2.)-.5)*3.;}
 float body(vec2 p){
   p.x+=(cloud(p*.11)-.5)*1.6;
@@ -28,55 +23,16 @@ float body(vec2 p){
   vec2 pool=vec2(20.+fill*22.,4.5+fill*13.);
   return melt(d,(length((p-vec2(${AXIS}.,size.y+1.+up))/pool)-1.)*pool.y,11.);
 }
-void main(){
-  vec2 p=vec2(gl_FragCoord.x,size.y*ratio-gl_FragCoord.y)/ratio;
-  float d=body(p);vec4 under=vec4(0);
-  // On paper it throws a soft shadow, and where it has been it leaves a stain that dries away.
-  under.a=(1.-night)*.3*smoothstep(3.5,-3.,body(p-vec2(1.6,2.6)));
-  float old=abs(p.x-runs[0].x-path(p.y,0.))-1.8*(.3+cloud(vec2(p.x*.5,p.y*.06))),dry=stain*smoothstep(.8,-.8,old)*step(p.y,reach)*smoothstep(.22,.6,cloud(p*vec2(.35,.09)+4.));
-  under=mix(under,vec4(.30,.01,.02,1.),dry*.62);
-  float edge=clamp(.5-d*ratio,0.,1.);if(edge<=0.){gl_FragColor=under;return;}
-  vec2 g=vec2(body(p+vec2(.6,0))-body(p-vec2(.6,0)),body(p+vec2(0,.6))-body(p-vec2(0,.6)))/1.2;
-  float t=clamp(-d/11.,.012,1.),dome=sqrt(t*(2.-t));
-  vec2 slope=g*(1.-t)/dome;
-  slope+=vec2(cloud(vec2(p.x*.16,(p.y-flow)*.05))-.5,cloud(vec2(p.x*.12+7.,(p.y-flow)*.07))-.5)*(.55+rush*.5)*min(1.,t*2.5);
-  vec3 n=normalize(vec3(slope,1.05));
-  vec3 c=vec3(.84,.035,.05)*exp(-dome*vec3(.62,2.3,2.0));
-  c*=.72+.42*dot(n,normalize(vec3(-.4,-.55,.75)));
-  // Light that went in at the window side comes out at the other, as in any drop.
-  c+=vec3(.62,.02,.03)*pow(clamp(dot(n.xy,vec2(.55,.83)),0.,1.),2.2)*dome;
-  vec3 m=vec3(2.*n.z*n.xy,2.*n.z*n.z-1.);
-  float skin=.03+.97*pow(1.-n.z,5.);
-  vec2 w=m.xy-vec2(-.50,-.62);w=vec2(w.x*.93-w.y*.36,w.x*.36+w.y*.93);
-  float pane=smoothstep(.2,.13,abs(w.x))*smoothstep(.3,.2,abs(w.y));
-  float torn=smoothstep(.3,.62,cloud(vec2(p.x*.1,(p.y-flow*.6)*.045)));
-  float strip=smoothstep(.12,.0,abs(m.x-.74))*smoothstep(.75,.1,abs(m.y));
-  float tall=smoothstep(.13,.03,abs(m.x+.52+.12*m.y))*smoothstep(.55,.15,abs(m.y))*torn;
-  c+=vec3(1.,.95,.92)*((pane*(.62+.3*cloud(p*.3))+tall*.5+strip*.15)*smoothstep(.7,2.2,-d)+skin*(.10+.22*smoothstep(.3,-.9,m.y)));
-  c=mix(c,c*.55,smoothstep(1.4,.0,-d)*(1.-night)*.5);
-  vec4 wet=vec4(clamp(c,0.,1.),1.)*mix(.86,1.,smoothstep(0.,2.5,-d));
-  gl_FragColor=mix(under,wet+under*(1.-wet.a),edge);
+// Where it has been it leaves a stain that dries away.
+float dried(vec2 p){
+  float old=abs(p.x-runs[0].x-path(p.y,0.))-1.8*(.3+cloud(vec2(p.x*.5,p.y*.06)));
+  return stain*smoothstep(.8,-.8,old)*step(p.y,reach)*smoothstep(.22,.6,cloud(p*vec2(.35,.09)+4.));
 }`;
 
 /** Draws the scrollbar into the page. Throws if the browser can't. `drip` is called when a drop lands in the pool. */
 export function open({ root, isNight, drip }) {
   const canvas = document.createElement("canvas"), grip = document.createElement("div");
-  const gl = canvas.getContext("webgl", { premultipliedAlpha: true, antialias: false });
-  if (!gl) throw new Error("no WebGL");
-  const program = gl.createProgram();
-  for (const [kind, text] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
-    const s = gl.createShader(kind);
-    gl.shaderSource(s, text); gl.compileShader(s); gl.attachShader(program, s);
-  }
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error("the shader didn't link");
-  gl.useProgram(program);
-  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-  const corner = gl.getAttribLocation(program, "a");
-  gl.enableVertexAttribArray(corner);
-  gl.vertexAttribPointer(corner, 2, gl.FLOAT, false, 0, 0);
-  const at = new Map(), u = (name) => at.get(name) ?? (at.set(name, gl.getUniformLocation(program, name)), at.get(name));
+  const wet = liquid(canvas, shape);
   canvas.className = "blood"; grip.className = "blood-grip";
   for (const e of [canvas, grip]) e.setAttribute("aria-hidden", "true"); // the page scrolls with the keyboard as ever
   document.body.append(canvas, grip);
@@ -84,13 +40,12 @@ export function open({ root, isNight, drip }) {
   // Each run follows the big drop, slower and less far.
   const runs = [[0, 1, 0, 3.9], [-6, 0.58, 12, 2.9], [5.5, 0.79, 4, 2.3], [-10, 0.27, 18, 2.2]].map(([x, far, plus, r]) => ({ x, far, plus, r, y: 0, v: 0 }));
   const drops = [];
-  let high = 0, room = 0, ratio = 1, last = 0, frame = 0, flow = 0, wave = 0, swell = 0, owed = 0, wait = 0, reach = 0, stain = 0, held = null, over = false;
+  let high = 0, room = 0, last = 0, frame = 0, flow = 0, wave = 0, swell = 0, owed = 0, wait = 0, reach = 0, stain = 0, held = null, over = false;
   const spot = () => TOP + (room ? Math.min(1, Math.max(0, scrollY / room)) : 0) * (high - TOP - FLOOR);
   function size() {
-    high = innerHeight; room = root.scrollHeight - high; ratio = Math.min(2, devicePixelRatio || 1);
+    high = innerHeight; room = root.scrollHeight - high;
     canvas.hidden = grip.hidden = room < 2;
-    const w = Math.round(WIDE * ratio), h = Math.round(high * ratio);
-    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; gl.viewport(0, 0, w, h); }
+    wet.size(WIDE, high);
     go();
   }
   function step(now) {
@@ -121,11 +76,10 @@ export function open({ root, isNight, drip }) {
   }
   function draw(time) {
     const far = room ? Math.min(1, Math.max(0, scrollY / room)) : 0, lead = runs[0], pull = Math.min(1, Math.abs(lead.v) / 1500);
-    gl.uniform2f(u("size"), WIDE, high);
-    for (const [name, v] of Object.entries({ ratio, time: time % 1000, flow: flow % 1e4, rush: Math.min(1, Math.abs(lead.v) / 500), reach, stain: reach - lead.y > 3 ? stain : 0, fat: 7.8 + swell * 1.5 + (over || held ? 1.6 : 0), pull: Math.max(pull, swell * 0.3), fill: far, wave, night: isNight() ? 1 : 0 })) gl.uniform1f(u(name), v);
-    gl.uniform4fv(u("runs"), runs.flatMap((r) => [AXIS + r.x, r.y, r.r, Math.min(1, Math.abs(r.v) / 500)]));
-    gl.uniform3fv(u("drops"), Array.from({ length: 8 }, (_, i) => (drops[i] ? [drops[i].x, drops[i].y, drops[i].r] : [0, 0, 0])).flat());
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    wet.draw({ time: time % 1000, flow: flow % 1e4, rush: Math.min(1, Math.abs(lead.v) / 500), reach, stain: reach - lead.y > 3 ? stain : 0, fat: 7.8 + swell * 1.5 + (over || held ? 1.6 : 0), pull: Math.max(pull, swell * 0.3), fill: far, wave, night: isNight() ? 1 : 0 }, {
+      runs: [4, runs.flatMap((r) => [AXIS + r.x, r.y, r.r, Math.min(1, Math.abs(r.v) / 500)])],
+      drops: [3, Array.from({ length: 8 }, (_, i) => (drops[i] ? [drops[i].x, drops[i].y, drops[i].r] : [0, 0, 0])).flat()],
+    });
   }
   function go() { if (!frame && !document.hidden && !canvas.hidden) { last = performance.now(); frame = requestAnimationFrame(step); } }
 

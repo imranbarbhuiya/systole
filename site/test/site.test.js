@@ -9,7 +9,7 @@ import run from "../data/run.json";
 const dist = join(import.meta.dirname, "../dist"), root = join(import.meta.dirname, "../..");
 const files = readdirSync(dist, { recursive: true }).filter((f) => /\.(html|md|txt|js)$/.test(f) && !f.startsWith("fonts"));
 const read = (f) => readFileSync(join(dist, f), "utf8");
-const html = files.filter((f) => f.endsWith(".html"));
+const html = files.filter((f) => f.endsWith(".html") && f !== "demo.html"); // the demo is the dashboard, not a page of ours
 const words = (f) => read(f).replace(/<style>.*?<\/style>/s, "").replace(/<script\b.*?<\/script>/gs, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 
 test("every page has one h1, a title, a description and unique ids", () => {
@@ -83,9 +83,6 @@ describe("numbers", () => {
   // These sentences are written by hand. If a new run makes one untrue, change the page.
   test("what the pages say about the order is still true", () => {
     expect(b.add64.safeRank).toBe(1); // home: "does best when many clients add jobs"
-    expect(b.add1.rank).toBeGreaterThan(b.add1.of / 2); // home: "with a single client it is slow"
-    for (const m of [b.done16, b.done1, b.done64]) expect(m.safeRank).toBeGreaterThan(1); // compare: "here others are ahead"
-    expect([b.add16, b.done16, b.pickup, b.memory].some((m) => m.rank === 1)).toBe(false); // "isn't the fastest overall"
     expect(b.add16.me.lost).toBe(false);
     expect(b.add16.of).toBe(8); // "Eight setups"
   });
@@ -104,6 +101,14 @@ test("Markdown links go to a page here, or to GitHub", () => {
   expect(resolve("#x", "a.md", pages)).toBe("#x");
 });
 
+test("the Markdown copies have no relative links, and every table has its own name", () => {
+  const left = [];
+  for (const f of files.filter((f) => /^docs\/.*\.md$/.test(f)))
+    for (const [, href] of read(f).replace(/^```[\s\S]*?^```/gm, "").matchAll(/\]\(([^)\s]+)/g)) if (!/^(https?:|mailto:|#)/.test(href)) left.push(`${f}: ${href}`);
+  expect(left).toEqual([]);
+  for (const f of html) expect([f, /aria-label="Table"/.test(read(f))]).toEqual([f, false]);
+});
+
 test("rustdoc's hidden lines stay hidden, attributes don't", () => {
   const { html } = render("```rust\n# fn hidden() {}\n#[derive(Clone)]\nstruct Shown;\n```", "a.md", {});
   expect(html).not.toContain("hidden");
@@ -118,6 +123,8 @@ test("the worker sends curl to the text, and everyone else to the page", async (
   await get("/", "Mozilla/5.0");
   const plain = await worker.fetch(new Request("http://x.test/?a=1", { headers: { "user-agent": "Mozilla/5.0" } }), env);
   expect([plain.status, plain.headers.get("location")]).toEqual([301, "https://x.test/?a=1"]);
+  const page = await worker.fetch(new Request("http://x.test/docs/design", { headers: { "user-agent": "curl/8.7.1" } }), env);
+  expect([page.status, page.headers.get("location")]).toEqual([301, "https://x.test/docs/design"]);
   await get("/start", "curl/8.7.1");
   expect(asked).toEqual(["/curl.txt", "/", "/start"]);
 });

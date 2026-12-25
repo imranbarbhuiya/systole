@@ -71,6 +71,6 @@ export function bars(m, heading, note = "") {
   const max = Math.max(...m.rows.map((r) => r.value));
   return `<figure class="bars"><figcaption><h3>${heading}</h3><p>${note}${m.lower ? "Lower is better." : "Higher is better."}</p></figcaption>
 <table><thead class="sr"><tr><th>System</th><th>${m.unit}</th></tr></thead><tbody>${m.rows
-    .map((r) => `<tr${r.id === "systole" ? ' class="me"' : r.lost ? ' class="lost"' : ""}><th scope="row">${esc(r.name)}${r.lost ? ' <small>lost jobs</small>' : ""}</th><td><i style="--v:${((r.value / max) * 100).toFixed(2)}%"></i><b>${show(r.value, m.digits)}</b> <span>${m.unit}</span></td></tr>`)
+    .map((r) => `<tr${r.id === "systole" ? ' class="me"' : r.lost ? ' class="lost"' : ""}><th scope="row">${esc(r.name)}${r.lost ? ' <small>lost jobs</small>' : ""}</th><td><i style="--v:${(r.value / max).toFixed(4)}"></i><b>${show(r.value, m.digits)}</b> <span>${m.unit}</span></td></tr>`)
     .join("")}</tbody></table></figure>`;
 }

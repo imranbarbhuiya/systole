@@ -5,6 +5,8 @@
 	"compatibility_date": "2026-12-01",
 	// To move the site, change this and `url` in site.js.
 	"routes": [{ "pattern": "systole.parbez.me", "custom_domain": true }],
+	// Else the local server calls itself systole.parbez.me, and the worker sends it to HTTPS.
+	"dev": { "host": "localhost" },
 	"workers_dev": false,
 	"preview_urls": false,
 	"assets": {
@@ -12,8 +14,8 @@
 		"binding": "ASSETS",
 		"html_handling": "drop-trailing-slash",
 		"not_found_handling": "404-page",
-		// Files are served without running the worker, except the home page, so curl gets text.
-		"run_worker_first": ["/"],
+		// The worker sees every page, to send http:// to https:// and to give curl text. Files don't need it.
+		"run_worker_first": ["/*", "!/a/*", "!/fonts/*", "!/*.svg", "!/*.png", "!/*.webp", "!/*.ico"],
 	},
 	"observability": { "enabled": true },
 }

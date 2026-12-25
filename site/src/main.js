@@ -10,6 +10,7 @@ const store = { get: (k) => { try { return localStorage.getItem(k); } catch { re
 // ---- Colours. Canvas needs plain values, so ask the browser what each token is right now.
 const probe = document.createElement("i");
 probe.hidden = true;
+probe.style.forcedColorAdjust = "none"; // a canvas keeps its own colours, also where the system chooses the others
 document.body.append(probe);
 let C = {};
 function colours() {
@@ -28,7 +29,15 @@ const tape = {
   V: 0, parts: [{ v: 0, t: FROM }],
   get t() { const p = this.parts.at(-1); return p.t + this.V - p.v; },
   step(ms) { this.V += ms; if (this.t > TO) this.cut(FROM); },
-  cut(t) { this.parts.push({ v: this.V, t }); if (this.parts.length > 6) this.parts.shift(); },
+  cut(t) {
+    // The counts go on over a jump. They never fall: that would look like lost jobs.
+    for (const c of tallies) {
+      const a = c.read(this.t), b = c.read(t);
+      c.before += Math.max(a.added - b.added, a.finished - b.finished, 0);
+    }
+    this.parts.push({ v: this.V, t });
+    while (this.parts.length > 2 && this.parts[1].v < this.V - 30000) this.parts.shift(); // off the paper
+  },
   at(v) {
     for (let i = this.parts.length - 1; i >= 0; i--) if (v >= this.parts[i].v) return this.parts[i].t + v - this.parts[i].v;
     const p = this.parts[0], t = p.t + v - p.v;
@@ -36,11 +45,16 @@ const tape = {
   },
 };
 const down = () => tape.t >= marks.kill && tape.t < marks.up;
-function counts(events) {
-  let added = 0, finished = 0;
-  for (const [at, , kind] of events) { if (at > tape.t) break; if (kind === "add") added++; else if (kind === "done") finished++; }
-  return { added, finished };
-}
+/** Counts one queue or all, plus what earlier replays have added. */
+const tally = (events) => ({
+  before: 0,
+  read(t = tape.t) {
+    let added = this.before, finished = this.before;
+    for (const [at, , kind] of events) { if (at > t) break; if (kind === "add") added++; else if (kind === "done") finished++; }
+    return { added, finished };
+  },
+});
+const tallies = [tally(mail), tally(ev)];
 const notes = [[marks.kill, "kill -9", 1], [marks.up, `back, ready in ${marks.up - marks.start} ms`, 1]];
 for (const [t, , kind, id] of mail) if (kind === "fail") {
   notes.push([t, `job ${id} fails`, 0]);
@@ -90,7 +104,9 @@ function drawStrip() {
       if (X === null || X < -W) continue;
       const y = red ? 26 : 52;
       x.fillStyle = red ? C.red : C.ink;
-      x.fillRect(X - 0.75, y, 1.5, (red ? h - 46 : base - 10) - y); x.fillRect(X, y - 12, W, 24);
+      x.fillRect(X - 0.75, y, 1.5, (red ? h - 46 : base - 10) - y);
+      if (i + 1 < tape.parts.length && (end - p.v - t + p.t) * PX < W + 60) continue; // the next jump's label needs the room
+      x.fillRect(X, y - 12, W, 24);
       x.fillStyle = red ? C.on : C.pa; x.fillText(text, X + 7, y + 1);
     }
   });
@@ -100,7 +116,7 @@ function drawStrip() {
     const text = "red ticks: jobs confirmed", W = x.measureText(text).width;
     x.fillStyle = C.pa; x.fillRect(w - W - 26, h - 27, W + 14, 22); x.fillStyle = C.mute; x.fillText(text, w - W - 19, h - 15);
   }
-  const c = counts(mail);
+  const c = tallies[0].read();
   set($("s-added"), c.added); set($("s-done"), c.finished); set($("s-wait"), c.added - c.finished); set($("s-lost"), down() ? "?" : 0);
 }
 
@@ -134,7 +150,7 @@ function drawMonitor() {
     x.font = "400 40px Anton, sans-serif"; x.textAlign = "center"; x.textBaseline = "middle";
     x.fillStyle = "#050505e0"; x.fillRect(w / 2 - 110, h / 2 - 38, 220, 76); x.fillStyle = "#f4566a"; x.fillText("KILL -9", w / 2, h / 2 + 2); x.textAlign = "left";
   }
-  const c = counts(ev);
+  const c = tallies[1].read();
   set($("m-added"), c.added); set($("m-done"), c.finished); set($("m-wait"), c.added - c.finished); set($("m-lost"), down() ? "?" : 0);
 }
 
@@ -147,7 +163,9 @@ function tick(now) {
   frame = 0;
   const dt = Math.min(60, now - last), was = tape.t;
   last = now;
+  const dead = down();
   tape.step(dt * pace.rate * (root.hasAttribute("data-rest") ? 0.5 : 1));
+  if (dead && !down()) wound?.heal();
   if (sound && !racing) {
     for (const e of mail) if (e[2] === "done" && e[0] > was && e[0] <= tape.t) sound.beep();
     sound.flat(down());
@@ -170,12 +188,21 @@ if (views.length) {
   document.fonts.ready.then(() => draw(true));
 }
 document.addEventListener("visibilitychange", () => { last = performance.now(); go(); });
-still.addEventListener("change", () => { last = performance.now(); go(); });
+still.addEventListener("change", () => { last = performance.now(); if (still.matches) wound?.clear(); go(); });
 function killServer() {
+  if (down() && !still.matches) return; // it is dead already
   tape.cut(marks.kill - 350);
   if (still.matches) { tape.step(5200); draw(true); }
 }
-for (const b of document.querySelectorAll(".kill")) b.addEventListener("click", killServer);
+// The button bleeds until the server is back.
+let bleed = null, wound = null;
+for (const b of document.querySelectorAll(".kill")) b.addEventListener("click", async () => {
+  killServer();
+  if (still.matches) return;
+  bleed ??= import("./wound.js").then(({ open }) => { wound = open({ button: b, strip: strip.parentElement, isDown: down, isNight }); }).catch(() => {});
+  await bleed;
+  wound?.hit();
+});
 
 // ---- Day and night, sound, copy
 const isNight = () => (root.dataset.theme ? root.dataset.theme === "night" : matchMedia("(prefers-color-scheme: dark)").matches);
@@ -188,17 +215,34 @@ const speaker = $("sound");
 speaker.addEventListener("click", async () => {
   if (sound) { sound.stop(); sound = null; } else { sound = (await import("./sound.js")).open(); }
   speaker.textContent = sound ? "Sound on" : "Sound off";
-  speaker.setAttribute("aria-pressed", String(!!sound));
 });
 
-for (const b of document.querySelectorAll(".cmd")) {
+const tell = (text) => { const s = $("tell"); s.textContent = ""; setTimeout(() => (s.textContent = text), 60); };
+for (const b of document.querySelectorAll(".copy")) {
   b.disabled = false;
   const label = b.querySelector("i");
-  label.textContent = "copy";
   b.addEventListener("click", async () => {
-    try { await navigator.clipboard.writeText(b.dataset.copy); label.textContent = "copied"; found("ready"); } catch { label.textContent = "can't copy"; }
+    try { await navigator.clipboard.writeText(b.dataset.copy); label.textContent = "copied"; tell("Copied."); found("ready"); } catch { label.textContent = "can't copy"; tell("The browser didn't allow copying."); }
     setTimeout(() => (label.textContent = "copy"), 1600);
   });
+}
+
+// ---- The dashboard: the picture gives way to the real one. A small screen follows the link to its own page.
+const demo = $("demo");
+if (demo) {
+  const open = demo.querySelector(".try"), [about, note] = demo.querySelectorAll("figcaption p"), [again, close] = note.querySelectorAll("button");
+  let frame = null;
+  open.addEventListener("click", (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || matchMedia("(max-width:900px)").matches) return;
+    e.preventDefault();
+    if (frame) return;
+    frame = Object.assign(document.createElement("iframe"), { src: "/demo", title: "Systole's dashboard, with made-up jobs" });
+    open.firstChild.textContent = "Starting";
+    frame.addEventListener("load", () => { demo.dataset.on = ""; about.hidden = true; note.hidden = false; frame.focus(); }, { once: true });
+    open.before(frame);
+  });
+  again.addEventListener("click", () => frame.contentWindow.location.replace("/demo"));
+  close.addEventListener("click", () => { frame.remove(); frame = null; delete demo.dataset.on; about.hidden = false; note.hidden = true; open.firstChild.textContent = "Try the dashboard"; open.focus({ preventScroll: true }); });
 }
 
 if (matchMedia("(min-width:1000px)").matches) for (const d of document.querySelectorAll("aside details")) d.open = true;
@@ -266,21 +310,69 @@ const lines = [
   "I'm Dia, short for diastole. The part between two beats.",
   "Systole does the pushing. I do the resting. A heart needs both.",
   "at rest, a heart spends more time on me than on the work. think about that.",
-  "I know somebody at blood-lang.org. hold → there too.",
+  "Dia knows somebody at blood-lang.org. hold → there too.",
   "I remember every job. it's only one file.",
   "zzz",
 ];
-let line = 0, dozing = 0;
+// An arrow in a line is drawn as the key to press.
+const key = Object.assign(document.createElement("kbd"), { innerHTML: '<span aria-hidden="true">→</span><span class="sr">right arrow</span>' });
+let line = 0, dozing = 0, pokes = 0, angry = false;
 nap.disabled = false;
+// Poke it too often and the other Dia looks out for a moment.
+async function snap() {
+  angry = true;
+  clearTimeout(dozing);
+  const { dread } = await import("../lib/dia.js");
+  nap.insertAdjacentHTML("beforeend", dread(""));
+  const beast = nap.lastElementChild;
+  beast.setAttribute("aria-hidden", "true"); beast.removeAttribute("role");
+  beast.getBoundingClientRect();
+  beast.dataset.mood = "no";
+  nap.classList.add("snap");
+  says.textContent = "WHAT.";
+  sound?.heart();
+  setTimeout(() => {
+    beast.remove(); nap.classList.remove("snap");
+    napper.dataset.mood = "sleep"; says.textContent = "zzz";
+    dozing = setTimeout(() => { says.textContent = ""; }, 4000);
+    pokes = 0; angry = false;
+  }, 1900);
+}
 nap.addEventListener("click", () => {
-  says.textContent = lines[line];
+  if (angry) return;
+  if (++pokes === 5 && !root.hasAttribute("data-rest")) { snap().catch(() => { angry = false; }); return; }
+  says.replaceChildren(...lines[line].split("→").flatMap((t, i) => (i ? [key, t] : [t])));
   napper.dataset.mood = line === lines.length - 1 ? "sleep" : line % 3 === 2 ? "happy" : "awake";
   line = (line + 1) % lines.length;
   found("waiting");
   clearTimeout(dozing);
-  dozing = setTimeout(() => { says.textContent = ""; napper.dataset.mood = root.hasAttribute("data-rest") ? "happy" : "sleep"; }, 9000);
+  dozing = setTimeout(() => { pokes = 0; says.textContent = ""; napper.dataset.mood = root.hasAttribute("data-rest") ? "happy" : "sleep"; }, 9000);
 });
 if (store.get("systole-rest") && have.size === 9) rest(true);
+
+// Its eyes follow the pointer, and the button that has the focus.
+function lookAt(face, x, y, reach = 6) {
+  const r = face.getBoundingClientRect(), dx = x - r.left - r.width / 2, dy = y - r.top - r.height / 2, far = Math.hypot(dx, dy) || 1, by = (Math.min(1, far / 160) * reach) / far;
+  face.style.setProperty("--lx", `${(dx * by).toFixed(1)}px`);
+  face.style.setProperty("--ly", `${(dy * by).toFixed(1)}px`);
+}
+
+// The dead one, on the page that isn't there. It looks while you move, and plays dead when you stop.
+const poke = $("poke");
+if (poke) {
+  const body = poke.querySelector(".corpse"), tells = $("poke-says");
+  const last = ["thump.", "that was gas. hearts do that.", "attempt 6 of 5. still no.", "put it in the list of failures and walk away.", "I'm on my break. it's a long one."];
+  let n = 0, lie = 0;
+  const peek = () => { body.classList.add("up"); clearTimeout(lie); lie = setTimeout(() => body.classList.remove("up"), 1500); };
+  poke.disabled = false;
+  addEventListener("pointermove", (e) => { lookAt(body, e.clientX, e.clientY, 5.5); peek(); });
+  poke.addEventListener("focus", peek);
+  poke.addEventListener("click", () => {
+    body.classList.remove("beat"); body.getBoundingClientRect(); body.classList.add("beat");
+    tells.textContent = last[n++ % last.length];
+    sound?.heart();
+  });
+}
 
 const card = $("held");
 if (card) {
@@ -292,12 +384,7 @@ if (card) {
     face.dataset.mood = name;
     face.setAttribute("aria-label", names[name]);
   };
-  // Its eyes follow the pointer, and the button that has the focus.
-  const look = (x, y) => {
-    const r = face.getBoundingClientRect(), dx = x - r.left - r.width / 2, dy = y - r.top - r.height / 2, far = Math.hypot(dx, dy) || 1, by = Math.min(1, far / 160);
-    face.style.setProperty("--lx", `${((dx / far) * by * 6).toFixed(1)}px`);
-    face.style.setProperty("--ly", `${((dy / far) * by * 6).toFixed(1)}px`);
-  };
+  const look = (x, y) => lookAt(face, x, y);
   card.closest("section").addEventListener("pointermove", (e) => look(e.clientX, e.clientY));
   buttons.addEventListener("focusin", (e) => { const r = e.target.getBoundingClientRect(); look(r.left + r.width / 2, r.top + r.height / 2); });
   buttons.addEventListener("click", (e) => {
@@ -331,6 +418,7 @@ addEventListener("keydown", (e) => {
     if (!holding) { holding = true; race(); }
   } else if (e.key.length === 1) {
     typed = (typed + e.key).slice(-7);
+    if (typed.endsWith("kill ")) e.preventDefault(); // or the space would scroll the page
     if (typed !== "kill -9") return;
     typed = "";
     e.preventDefault();

@@ -2,7 +2,7 @@ name: Site
 on:
   push:
     branches: [main]
-    paths: &paths [site/**, docs/**, sdk/*/README.md, CHANGELOG.md, bench/results/**, .github/workflows/site.yml]
+    paths: &paths [site/**, apps/systole/web/**, docs/**, sdk/*/README.md, CHANGELOG.md, bench/results/**, .github/workflows/site.yml]
   pull_request:
     paths: *paths
 permissions:
@@ -17,6 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        # The version Cloudflare builds the site with. Newer ones write different CSS.
+        with: { bun-version: 1.4.4 }
       - run: bun install --frozen-lockfile
       - run: bun run build
       - run: bun test

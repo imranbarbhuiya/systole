@@ -1,0 +1,39 @@
+// Pieces that more than one page uses.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { createHighlighter, createCssVariablesTheme } from "shiki";
+import * as site from "../site.js";
+
+const here = join(import.meta.dirname, "..");
+export const esc = (s) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+export const snippet = (name) => readFileSync(join(here, "snippets", name), "utf8").trimEnd();
+
+const langs = ["ts", "js", "json", "sh", "python", "rust", "yaml", "nginx", "sql", "docker"];
+const theme = createCssVariablesTheme({ name: "paper", variablePrefix: "--c-", fontStyle: false });
+const highlighter = await createHighlighter({ themes: [theme], langs });
+const alias = { bash: "sh", shell: "sh", typescript: "ts", tsx: "ts", javascript: "js", py: "python", rs: "rust", dockerfile: "docker" };
+export function code(text, lang = "") {
+  const name = alias[lang] ?? lang;
+  const html = highlighter.codeToHtml(text, { lang: langs.includes(name) ? name : "text", theme: "paper" });
+  return html.replace(/<pre[^>]*>/, '<pre tabindex="0">').replaceAll('<span class="line">', "<span>");
+}
+
+export const command = (text, shown = text) =>
+  `<button type="button" class="cmd" data-copy="${esc(text)}" disabled><code>${esc(shown)}</code><i aria-hidden="true"></i><span class="sr">Copy</span></button>`;
+
+let groups = 0;
+/** Tabs that need no JavaScript: radio buttons and CSS. */
+export function tabs(legend, list) {
+  const g = `t${++groups}`;
+  return `<div class="tabs" role="radiogroup" aria-label="${legend}">${list
+    .map((t, i) => `<input type="radio" name="${g}" id="${g}${i}"${i ? "" : " checked"}><label for="${g}${i}">${t.name}</label>`)
+    .join("")}<div class="panes">${list.map((t) => `<div>${t.note ? `<p class="pane-note">${t.note}</p>` : ""}${t.html}</div>`).join("")}</div></div>`;
+}
+export const workers = () => tabs("Language", [
+  { name: "TypeScript", note: "<code>npm install systole</code>, for Node 22+ and Bun.", html: code(snippet("worker.ts"), "ts") },
+  { name: "Python", note: "<code>pip install systole-client</code>, for functions and asyncio.", html: code(snippet("worker.py"), "python") },
+  { name: "Rust", note: "<code>cargo add systole</code>, for Tokio.", html: code(snippet("worker.rs"), "rust") },
+  { name: "Any language", note: "Steps and sleeps are routes too. <a href=\"/docs/design#http-api\">The HTTP API</a> has them all.", html: code(snippet("worker.sh"), "sh") },
+]);
+
+export const source = (b) => `<p class="fine">Medians of ${b.runs} runs on one GitHub Linux machine, ${b.date}, Systole ${b.version}. From <a href="${b.run}">this run</a> of <code>${esc(b.command)}</code>. <a href="${site.repo}/blob/main/${b.file}">Every number, with ranges</a>.</p>`;

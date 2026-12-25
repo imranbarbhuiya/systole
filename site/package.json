@@ -1,0 +1,16 @@
+{
+  "name": "systole-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build.js",
+    "dev": "bun run build && wrangler dev",
+    "test": "bun test",
+    "deploy": "bun run build && bun test && wrangler deploy"
+  },
+  "devDependencies": {
+    "marked": "^18.0.0",
+    "shiki": "^4.0.0",
+    "wrangler": "^4.169.1"
+  }
+}

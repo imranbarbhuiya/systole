@@ -50,7 +50,8 @@ priv fn for_an_app(route: u32, req: http.Request) -> bool {
 }
 
 priv layer Lane(reads: std.sync.Channel<Work>, lists: std.sync.Channel<Work>, writes: std.sync.Channel<Work>,
-                queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, handle: Control, door: Door): http.WorkerLane {
+                queries: http.OffloadQueue<http.Outcome>, mutations: http.OffloadQueue<http.Outcome>, handle: Control, door: Door,
+                ch: std.sync.Channel<Request>, bell: Bell, tls: bool): http.WorkerLane needs { std.sys.Random } {
     let owner: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     fn is_active() -> bool { true }
     fn is_closed() -> bool { mutations.is_closed() }
@@ -87,7 +88,16 @@ priv layer Lane(reads: std.sync.Channel<Work>, lists: std.sync.Channel<Work>, wr
         if meta.route_id == NEXT {
             std.sync.Mutex.with(door.waiting, |mut live: std.Map<u64,bool>| { live.insert(conn.raw(),true) })
         }
-        admit(mutations,writes,handle,512,conn,meta.route_id,move req)
+        // Avoid waking a decoder for a small request on an otherwise quiet
+        // reactor. Leave complex operations and bursts with the worker pool.
+        let route = meta.route_id
+        if mutations.in_flight() < 2 && req.body_bytes().len() <= 1024 &&
+           (route == ENQUEUE || route == CLAIM || route == NEXT || route == COMPLETE || route == COMPLETE_MANY) {
+            let job = mutations.try_submit(conn) catch { err => return .Err((err, move req)) }
+            decode_and_send(Work { route, req, job },ch,handle,door,bell,tls)
+            return .Ok(())
+        }
+        admit(mutations,writes,handle,512,conn,route,move req)
     }
 
     fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {

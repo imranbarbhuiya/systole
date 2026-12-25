@@ -447,3 +447,29 @@ test("a server that rejects claim in a completion is asked the old way from then
   assert.equal(refused, 1);
   assert.deepEqual(errors, []);
 });
+
+test("destructured context methods work and shared lease timer beats slow alongside fast jobs", async (t) => {
+  const client = connect();
+  const queue = newQueue();
+  const slow = await client.enqueue({ queue, name: "slow" });
+  const fastJobs = await client.enqueueMany(Array.from({ length: 10 }, () => ({ queue, name: "fast" })));
+  const { errors } = work(t, client, {
+    queues: [queue],
+    concurrency: 4,
+    leaseMs: 1_000,
+    handlers: {
+      slow: async (_, ctx) => {
+        const { progress, step } = ctx;
+        await progress(50);
+        const v = await step("s1", () => 42);
+        await abortableSleep(1_400, undefined, { signal: ctx.signal });
+        return v;
+      },
+      fast: () => "ok",
+    },
+  });
+  for (const { id } of fastJobs) assert.equal((await finished(client, id)).result, "ok");
+  const done = await finished(client, slow.id);
+  assert.deepEqual([done.state, done.attempt, done.progress, done.result], ["completed", 1, 50, 42]);
+  assert.deepEqual(errors, []);
+});

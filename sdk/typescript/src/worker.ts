@@ -3,7 +3,6 @@ import { Completer } from "./completer.ts";
 import {
   JobCancelledError,
   JobError,
-  LeaseLostError,
   ParkSignal,
   SwallowedParkError,
   SystoleError,
@@ -67,7 +66,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   readonly #tracing: Spans | undefined;
   readonly #api: LeaseApi;
   readonly #completer: Completer;
-  readonly #runs = new Map<Run, Promise<void>>();
+  readonly #runs = new Set<Run>();
   /** Aborts when `stop()` is called: no more claims. */
   readonly #stopping = new AbortController();
   #claiming: Promise<void> | undefined;
@@ -76,8 +75,12 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   #mayHaveWork = true;
   #lastClaim = 0;
   #waiting = false;
-  #pending: { jobs: Claimed[]; askedAt: number } | undefined;
+  #refilling = false;
   #wake: () => void = () => {};
+  #drainWaiters: (() => void)[] | undefined;
+  #leaseTimer: ReturnType<typeof setTimeout> | undefined;
+  #leaseTimerAt = Infinity;
+  readonly #scheduleLease = (at: number) => this.#armLeaseTimer(at);
 
   constructor(client: Systole<Jobs>, options: WorkerOptions<Jobs>) {
     this.#concurrency = whole("concurrency", options.concurrency ?? 10, 1, Number.MAX_SAFE_INTEGER);
@@ -91,7 +94,12 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     this.#transport = getTransport(client);
     this.#tracing = getTracing(client);
     this.#api = new LeaseApi(this.#transport, this.#leaseMs);
-    this.#completer = new Completer(this.#api, Math.min(this.#leaseMs / 2, 10_000), (n) => this.#refill(n));
+    this.#completer = new Completer(
+      this.#api,
+      Math.min(this.#leaseMs / 2, 10_000),
+      (n) => this.#refill(n),
+      () => this.#afterBatch(),
+    );
   }
 
   /** How many jobs are running here now. */
@@ -133,21 +141,71 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     // An open wait can already own a lease. Let it return, even for a zero timeout.
     if (this.#waiting) await this.#claiming;
     const idle = this.#idle();
-    if (await within(idle, timeoutMs)) return;
-    for (const run of this.#runs.keys()) run.interrupt();
-    if (await within(idle, GRACE_MS)) return;
-    for (const run of this.#runs.keys()) {
+    if (await within(idle, timeoutMs)) {
+      this.#clearLeaseTimer();
+      return;
+    }
+    for (const run of this.#runs) run.interrupt();
+    if (await within(idle, GRACE_MS)) {
+      this.#clearLeaseTimer();
+      return;
+    }
+    for (const run of this.#runs) {
       const then = run.holdsWhenLost ? "is held" : "runs again";
       this.#report(new WorkerStoppedError(`The handler did not stop in time. The job ${then} when its lease ends.`), run);
       run.close();
       run.span?.end("lease_lost"); // The process may end before the handler does.
     }
+    this.#clearLeaseTimer();
   }
 
   async #idle(): Promise<void> {
     await this.#claiming;
     // A claim sent with the last completions may still arrive. Wait for its put-backs too.
-    while (this.#runs.size > 0) await Promise.all(this.#runs.values());
+    while (this.#runs.size > 0) {
+      await new Promise<void>((resolve) => {
+        (this.#drainWaiters ??= []).push(resolve);
+      });
+    }
+  }
+
+  #checkDrain(): void {
+    if (this.#runs.size === 0) {
+      this.#clearLeaseTimer();
+      if (this.#drainWaiters) {
+        const waiters = this.#drainWaiters;
+        this.#drainWaiters = undefined;
+        for (const resolve of waiters) resolve();
+      }
+    }
+  }
+
+  #armLeaseTimer(at: number): void {
+    if (at >= this.#leaseTimerAt) return;
+    if (this.#leaseTimer !== undefined) clearTimeout(this.#leaseTimer);
+    this.#leaseTimerAt = at;
+    const wait = Math.max(0, Math.ceil(at - monotonic()));
+    this.#leaseTimer = setTimeout(() => this.#tickLeases(), wait);
+  }
+
+  #clearLeaseTimer(): void {
+    if (this.#leaseTimer !== undefined) {
+      clearTimeout(this.#leaseTimer);
+      this.#leaseTimer = undefined;
+      this.#leaseTimerAt = Infinity;
+    }
+  }
+
+  #tickLeases(): void {
+    this.#leaseTimer = undefined;
+    this.#leaseTimerAt = Infinity;
+    const now = monotonic();
+    let next = Infinity;
+    for (const run of this.#runs) {
+      if (run.nextTickAt <= now) run.onTimer(now);
+      if (run.nextTickAt < next) next = run.nextTickAt;
+    }
+    if (next < Infinity) this.#armLeaseTimer(next);
   }
 
   #look(): void {
@@ -160,7 +218,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     if (event !== "cancelled") return;
     try {
       const id = new Fields(data).string("id");
-      for (const run of this.#runs.keys()) if (run.id === id) void run.check();
+      for (const run of this.#runs) if (run.id === id) void run.check();
     } catch {
       // An event we can't read is a lost hint. The next heartbeat brings the same news.
     }
@@ -169,18 +227,28 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
   /** These completions still occupy their slots in #runs. The claim loop can
    * use other free slots, even while the server is finding replacements. */
   #refill(count: number) {
-    if (this.#pending || count > MAX_CLAIM || !this.#mayHaveWork || this.#stopping.signal.aborted) return;
+    if (this.#refilling || count > MAX_CLAIM || !this.#mayHaveWork || this.#stopping.signal.aborted) return;
     this.#mayHaveWork = false;
+    this.#refilling = true;
     const askedAt = monotonic();
     this.#lastClaim = askedAt;
     return {
       queues: this.#options.queues,
       worker: this.name,
       receive: (jobs: Claimed[] | undefined) => {
+        this.#refilling = false;
         if (!jobs || jobs.length === count) this.#mayHaveWork = true;
-        if (jobs?.length) this.#pending = { jobs: jobs.reverse(), askedAt };
+        if (jobs && jobs.length > 0) {
+          const now = monotonic();
+          for (let i = 0; i < jobs.length; i++) this.#begin(jobs[i]!, askedAt, now);
+        }
       },
     };
+  }
+
+  #afterBatch(): void {
+    this.#checkDrain();
+    this.#wake();
   }
 
   async #claimLoop(): Promise<void> {
@@ -195,7 +263,7 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       // Shorter custom poll intervals still use the event stream and the configured timer.
       const idle = !this.#mayHaveWork && !this.#runs.size && this.#pollMs >= Math.min(3_000, this.#leaseMs / 4);
       const wait = idle && monotonic() >= retryWaitAt;
-      if (free <= 0 || this.#pending || (!this.#mayHaveWork && !wait)) {
+      if (free <= 0 || (!this.#mayHaveWork && !wait)) {
         await this.#sleepUntilWoken(free > 0, idle ? retryWaitAt : Infinity);
         continue;
       }
@@ -216,7 +284,8 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
           retryWaitAt = retryWait();
           waitFailures = 0;
         }
-        for (const job of jobs) this.#begin(job, askedAt);
+        const now = monotonic();
+        for (let i = 0; i < jobs.length; i++) this.#begin(jobs[i]!, askedAt, now);
         if (jobs.length >= limit) this.#mayHaveWork = true;
       } catch (error) {
         if (wait && stopping.aborted) return;
@@ -246,25 +315,80 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     clearTimeout(timer);
   }
 
-  #begin(job: Claimed, askedAt: number): void {
-    const run = new Run(this.#api, job, this.#leaseMs, askedAt);
-    const done = (this.#stopping.signal.aborted ? this.#putBack(run) : this.#run(run, job))
-      .catch((error: unknown) => this.#report(error, run))
-      .finally(() => {
-        run.span?.end(run.outcome ?? (run.leaseSignal.reason instanceof JobCancelledError ? "cancelled" : "lease_lost"), run.failure);
-        run.close();
-        this.#runs.delete(run);
-        // Transfer this slot before waking the ordinary claim loop. At most one
-        // replacement per completion, so the last completion drains the batch.
-        if (this.#pending) {
-          const { jobs, askedAt } = this.#pending;
-          const next = jobs.pop()!;
-          if (!jobs.length) this.#pending = undefined;
-          this.#begin(next, askedAt);
+  #finishRun(run: Run, notify = true): void {
+    run.span?.end(run.outcome ?? (run.leaseReason instanceof JobCancelledError ? "cancelled" : "lease_lost"), run.failure);
+    run.dispose();
+    this.#runs.delete(run);
+    if (notify) {
+      this.#checkDrain();
+      this.#wake();
+    }
+  }
+
+  #begin(job: Claimed, askedAt: number, now: number): void {
+    const run = new Run(this.#api, job, this.#leaseMs, askedAt, now, this.#scheduleLease);
+    this.#runs.add(run);
+    this.#armLeaseTimer(run.nextTickAt);
+
+    if (this.#stopping.signal.aborted) {
+      void this.#putBack(run).catch((error: unknown) => this.#report(error, run)).finally(() => this.#finishRun(run));
+      return;
+    }
+
+    // Zero-promise fast path for normal jobs (fresh lease, no tracing, no schema validator, non-held).
+    if (!this.#tracing && !this.#definitions && !run.holdsWhenLost && run.isReadyFast(now)) {
+      const { handlers } = this.#options;
+      const handler = Object.hasOwn(handlers, job.name) ? (handlers as Readonly<Record<string, Handler<unknown> | undefined>>)[job.name] : undefined;
+      if (handler) {
+        let value: unknown;
+        try {
+          value = handler(job.payload, run.context);
+        } catch (error) {
+          void this.#afterOutcome(run, { error }, run.handlerAborted).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run));
+          return;
         }
-        this.#wake();
-      });
-    this.#runs.set(run, done);
+        if (value !== null && (typeof value === "object" || typeof value === "function") && typeof (value as PromiseLike<unknown>).then === "function") {
+          void (value as PromiseLike<unknown>).then(
+            (resolved) => this.#afterSyncOrAsyncSuccess(run, resolved),
+            (error) => void this.#afterOutcome(run, { error }, run.handlerAborted).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run)),
+          );
+          return;
+        }
+        this.#afterSyncOrAsyncSuccess(run, value);
+        return;
+      }
+    }
+
+    void this.#run(run, job).catch((error: unknown) => this.#report(error, run)).finally(() => this.#finishRun(run));
+  }
+
+  #afterSyncOrAsyncSuccess(run: Run, value: unknown): void {
+    if (run.hasWaiting() || run.leaseAborted) {
+      void this.#afterOutcome(run, { value }, run.handlerAborted).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run));
+      return;
+    }
+    run.markSettling();
+    let result: string | undefined;
+    try {
+      result = value === undefined ? undefined : encode(value);
+      if (result !== undefined && result.length > MAX_RESULT_BYTES / 3 && byteLength(result) > MAX_RESULT_BYTES) {
+        throw new JobError("The result is larger than 1 MiB");
+      }
+    } catch (error) {
+      void this.#refuseResult(run, error, run.leaseSignal).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run));
+      return;
+    }
+    this.#completer.complete(run, result, (error) => {
+      if (error === undefined) {
+        run.outcome = "completed";
+        this.#finishRun(run, false);
+      } else if (isBadRequest(error)) {
+        void this.#refuseResult(run, error, run.leaseSignal).catch((err: unknown) => this.#report(err, run)).finally(() => this.#finishRun(run));
+      } else {
+        this.#report(error, run);
+        this.#finishRun(run, false);
+      }
+    });
   }
 
   /** Gives a job back without using up its attempt, which only a wait does. */
@@ -272,14 +396,12 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     return this.#api.wait(run.lease, run.id, undefined, 1, run.leaseSignal);
   }
 
-  /** Runs the handler and tells the server how it ended. */
+  /** Full async path for traced, validated, held, or slow-claim jobs. */
   async #run(run: Run, job: Claimed): Promise<void> {
-    const { signal: handlerSignal } = run.context;
-    const lease = run.leaseSignal;
     try {
       await run.ready(); // The answer to the claim may have taken longer than the lease.
     } catch {
-      return lease.aborted ? this.#reportLost(run) : this.#putBack(run); // The handler never started.
+      return run.leaseAborted ? this.#reportLost(run) : this.#putBack(run); // The handler never started.
     }
     if (this.#tracing) {
       const { id, queue, name, attempt, traceparent } = job;
@@ -291,16 +413,21 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     } catch (error) {
       outcome = { error };
     }
-    const toldToStop = handlerSignal.aborted; // Not later: an abort from here on didn't cause the error.
-    await run.settle();
+    const toldToStop = run.handlerAborted; // Not later: an abort from here on didn't cause the error.
+    await this.#afterOutcome(run, outcome, toldToStop);
+  }
+
+  async #afterOutcome(run: Run, outcome: { value: unknown } | { error: unknown }, toldToStop: boolean): Promise<void> {
+    if (run.hasWaiting()) await run.settle();
+    else run.markSettling();
 
     const hold = "error" in outcome && asksToHold(outcome.error);
     // Work that is done, or may be, is still sent when only our own clock ended the lease: the server
     // decides. Any other error may come from the abort itself, so it says nothing about the work.
-    if (lease.aborted && (("error" in outcome && !hold) || !run.mayStillCount)) {
+    if (run.leaseAborted && (("error" in outcome && !hold) || !run.mayStillCount)) {
       // Whatever the handler made of it, the job is no longer ours to complete or fail.
-      if (lease.reason instanceof ParkSignal) {
-        if (!("error" in outcome) || !causedBy(outcome.error, lease.reason)) {
+      if (run.leaseReason instanceof ParkSignal) {
+        if (!("error" in outcome) || !causedBy(outcome.error, run.leaseReason)) {
           this.#report(
             new SwallowedParkError(
               "The handler went on after its job was parked, so its outcome is ignored. Rethrow the error in your catch block when isParkSignal(error) is true.",
@@ -320,14 +447,14 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
       const { error } = outcome;
       const { retry, retryInMs, note = "" } = retryOf(error);
       // Cut off in the middle. For a job that must not silently run twice, that is as good as lost.
-      if (hold || (toldToStop && retry && run.holdsWhenLost)) return this.#hold(run, error, lease);
-      if (toldToStop && causedBy(error, handlerSignal.reason)) {
+      if (hold || (toldToStop && retry && run.holdsWhenLost)) return this.#hold(run, error, run.leaseSignal);
+      if (toldToStop && causedBy(error, run.handlerReason)) {
         await this.#putBack(run);
         run.outcome = "released";
         return;
       }
       this.#report(error, run);
-      await this.#api.fail(run.lease, run.id, { error: describe(error) + note, ...(retry ? {} : { retry }), retryInMs }, lease);
+      await this.#api.fail(run.lease, run.id, { error: describe(error) + note, ...(retry ? {} : { retry }), retryInMs }, run.leaseSignal);
       run.outcome = "failed";
       run.failure = error;
       return;
@@ -336,23 +463,31 @@ export class Worker<Jobs extends JobDefinitions = UntypedJobs> {
     let result: string | undefined;
     try {
       result = outcome.value === undefined ? undefined : encode(outcome.value);
-      if (result !== undefined && byteLength(result) > MAX_RESULT_BYTES) throw new JobError("The result is larger than 1 MiB");
+      if (result !== undefined && result.length > MAX_RESULT_BYTES / 3 && byteLength(result) > MAX_RESULT_BYTES) {
+        throw new JobError("The result is larger than 1 MiB");
+      }
     } catch (error) {
-      return this.#refuseResult(run, error, lease);
+      return this.#refuseResult(run, error, run.leaseSignal);
     }
     const completion = { id: run.id, lease: run.lease, result };
     try {
       // The result of a job that waits for us is sent until the server answers, and must not hold up others.
-      await (run.holdsWhenLost ? this.#api.completeAlone(completion, lease) : this.#completer.complete(completion, lease));
+      if (run.holdsWhenLost) {
+        await this.#api.completeAlone(completion, run.leaseSignal);
+      } else {
+        await new Promise<void>((resolve, reject) => {
+          this.#completer.complete(run, result, (err) => (err === undefined ? resolve() : reject(err)));
+        });
+      }
     } catch (error) {
       if (!isBadRequest(error)) throw error;
-      return this.#refuseResult(run, error, lease);
+      return this.#refuseResult(run, error, run.leaseSignal);
     }
     run.outcome = "completed";
   }
 
   #reportLost(run: Run): void {
-    const { reason } = run.leaseSignal;
+    const reason = run.leaseReason;
     if (!(reason instanceof JobCancelledError)) this.#report(reason, run);
   }
 

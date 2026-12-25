@@ -52,13 +52,14 @@ jobs:
           npm ci --ignore-scripts
           go build -mod=readonly -o driver .
           go test -mod=readonly -p 2 .
-      - name: Build the Python and Rust clients
+      - name: Build the Python, Rust and Blood clients
         if: matrix.suite == 'clients'
         run: |
           pipx run uv==0.14.0 venv -p 3.14 .venv
           pipx run uv==0.14.0 pip install -p .venv/bin/python -r requirements.txt ../sdk/python
           rustup toolchain install 1.100.1 --profile minimal
           cargo +1.100.1 build --release --locked --manifest-path rust/Cargo.toml
+          blood build driver.main -o blood/driver
       - name: Run on a single host
         run: python3 run.py --suite ${{ matrix.suite }} ${{ github.event_name == 'workflow_dispatch' && '--official' || '' }}
       - name: Summarize

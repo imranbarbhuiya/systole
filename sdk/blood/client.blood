@@ -29,9 +29,10 @@ pub fn Config.from_vars(read: (str) -> Option<str>) -> Config {
 }
 
 /// Settings for `http.Client.Reactor` that let it reach a Systole server: `http`, also on a private
-/// network. [[Client.Live]] still refuses an `https` address unless you allow it.
+/// network. [[Client.Live]] still refuses an `https` address unless you allow it. It keeps enough
+/// connections for as many threads as usually call at the same time.
 pub fn http_config() -> http.ClientReactorConfig {
-    http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+    http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 64 }
 }
 
 /// Everything a program needs besides `http.Client.Reactor`, [[Client.Live]] and its own layers: the

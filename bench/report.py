@@ -77,17 +77,21 @@ def clients(folder, meta):
         table(f"Pickup at {cfg['rate']} jobs/s", ["p50", "p95", "p99"], [
             ("ms", [[percentile(r["pickup"]["worker"]["latency"], p) for r in group] for p in (50, 95, 99)])])
 
+    def finished(r, key, extract):
+        worker = r["timings"][key]["worker"]
+        return None if worker.get("limited") else extract(worker)
+
     def by_client(title, columns, extract):
         print("\n## By language: " + title)
         table("Client", columns, [(tool, zip(*map(extract, group), strict=True)) for tool, group in runs.items()])
 
     if runs:
         by_client("adding, jobs/s", adding, lambda r: [n / r["timings"][k]["producer"]["seconds"] for k in puts])
-        by_client("finishing, jobs/s", finishing, lambda r: [drained / r["timings"][k]["worker"]["seconds"] for k in works])
+        by_client("finishing, jobs/s", finishing, lambda r: [finished(r, k, lambda w: drained / w["seconds"]) for k in works])
         by_client("client CPU while adding, µs per job", adding,
                   lambda r: [r["timings"][k]["producer"]["cpu"] / n * 1e6 for k in puts])
         by_client("client CPU while finishing, µs per job", finishing,
-                  lambda r: [r["timings"][k]["worker"]["cpu"] / drained * 1e6 for k in works])
+                  lambda r: [finished(r, k, lambda w: w["cpu"] / drained * 1e6) for k in works])
         by_client(f"pickup at {cfg['rate']} jobs/s in ms, peak memory in MiB", ["p50", "p95", "p99", "Producer", "Worker"],
                   lambda r: [percentile(r["pickup"]["worker"]["latency"], p) for p in (50, 95, 99)]
                   + [r["timings"]["64"][role]["peak"] / 1024 for role in ("producer", "worker")])

@@ -67,7 +67,40 @@ jobs:
       - run: npm test
       - name: Check the published types as a strict project would
         run: npm run build && npx tsc --ignoreConfig --noEmit --strict --skipLibCheck false --types node --target es2023 --module nodenext dist/index.d.ts dist/outbox.d.ts dist/otel.d.ts
+
+  # The six SDK integration jobs all run on Ubuntu x64. Keep the server matrix
+  # independent, so an unavailable Mac cannot hold up the clients.
+  sdk-servers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-blood
+      - id: old
+        uses: ./.github/actions/old-servers
+      - name: Build for the processors on all the test runners
+        env:
+          BLOOD_CPU: generic
+          PATHS: ${{ steps.old.outputs.paths }}
+        run: |
+          dest="$RUNNER_TEMP/servers"
+          mkdir "$dest"
+          blood build systole.app.main -o "$dest/systole"
+          for old in ${PATHS//,/ }; do
+            version=$(basename "$(dirname "$old")")
+            cp "$old" "$dest/$version"
+            echo "$version" >> "$dest/versions"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-servers
+          path: ${{ runner.temp }}/servers
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
   rust:
+    needs: sdk-servers
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -79,16 +112,29 @@ jobs:
         working-directory: sdk/rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-blood
-      - run: blood build systole.app.main -o systole
-        working-directory: .
+      - &download-servers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdk-servers
+          path: ${{ runner.temp }}/servers
+      - &install-servers
+        id: old
+        name: Restore executable permissions and list the old servers in release order
+        run: |
+          cd "$RUNNER_TEMP/servers"
+          install -m 755 systole "$GITHUB_WORKSPACE/systole"
+          paths=
+          while read -r version; do
+            chmod +x "$version"
+            paths="$paths,$PWD/$version"
+          done < versions
+          test -n "$paths"
+          echo "paths=${paths#,}" >> "$GITHUB_OUTPUT"
       - run: rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt && rustup toolchain install 1.88.0 --profile minimal
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - run: cargo test --locked --all-features
-      - id: old
-        uses: ./.github/actions/old-servers
       - name: Test with every older server it supports, without the optional features
         env:
           PATHS: ${{ steps.old.outputs.paths }}
@@ -102,6 +148,7 @@ jobs:
         run: cargo +1.88.0 test --locked --all-features --lib --test it
 
   python:
+    needs: sdk-servers
     strategy:
       fail-fast: false
       matrix:
@@ -113,10 +160,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - uses: ./.github/actions/setup-blood
-      - run: blood build systole.app.main -o systole
-      - id: old
-        uses: ./.github/actions/old-servers
+      - *download-servers
+      - *install-servers
       - name: Build and test the Python wheel
         working-directory: sdk/python
         env:
@@ -129,14 +174,14 @@ jobs:
           SYSTOLE_BIN=../../systole python -m unittest
 
   blood:
+    needs: sdk-servers
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-blood
-      - run: blood build systole.app.main -o systole
-      - id: old
-        uses: ./.github/actions/old-servers
+      - *download-servers
+      - *install-servers
       - run: blood test --timeout 120 --slowest 5 sdk/blood
         env:
           SYSTOLE_OLD_BINS: ${{ steps.old.outputs.paths }}
@@ -144,6 +189,7 @@ jobs:
         run: bash sdk/blood/tests/install.sh ./systole
 
   outbox:
+    needs: sdk-servers
     strategy:
       fail-fast: false
       matrix:
@@ -164,8 +210,8 @@ jobs:
         options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-blood
-      - run: blood build systole.app.main -o systole
+      - *download-servers
+      - *install-servers
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
@@ -173,8 +219,6 @@ jobs:
         working-directory: sdk/typescript
       - run: node --test --test-concurrency=2 "test/outbox*.test.ts"
         working-directory: sdk/typescript
-      - id: old
-        uses: ./.github/actions/old-servers
       - name: Exercise the worker with Node HTTP and fetch
         run: |
           node --test --test-concurrency=2 test/worker.test.ts test/outcomes.test.ts

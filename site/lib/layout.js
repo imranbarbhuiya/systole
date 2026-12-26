@@ -27,7 +27,7 @@ ${path === "/" ? `<script type="application/ld+json">${JSON.stringify(about)}</s
 <body><svg width="0" height="0" style="position:absolute" aria-hidden="true"><pattern id="g1" width="6" height="6" patternUnits="userSpaceOnUse"><path class="gl1" d="M6 0H0V6" fill="none"/></pattern><pattern id="g2" width="30" height="30" patternUnits="userSpaceOnUse"><path class="gl2" d="M30 0H0V30" fill="none"/></pattern></svg><a class="skip" href="#main">Skip to content</a>
 <header class="w top"><a class="logo" href="/" aria-label="Systole, home">${mark}<b>SYSTOLE</b></a>
 <nav aria-label="Main">${nav.map(([href, name]) => `<a href="${href}"${path === href || path.startsWith(href + "/") ? ' aria-current="page"' : ""}>${name}</a>`).join("")}<a href="${site.repo}">GitHub</a></nav>
-<div class="sw"><button type="button" id="sound">Sound off</button><button type="button" id="theme">Night</button></div></header>
+<div class="sw"><button type="button" id="sound" aria-label="Sound" aria-pressed="false" title="Turn sound on"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="horn" d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path class="wv" d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.8 7.8 0 0 1 0 11"/><path class="no" d="M16 9.5l5 5M21 9.5l-5 5"/></svg></button><button type="button" id="theme">Night</button></div></header>
 <main id="main" tabindex="-1">${body}</main>
 <footer class="w foot"><button type="button" class="nap" id="nap" aria-describedby="nap-says" disabled><span class="sr">Wake Dia</span>${dia("sleep")}</button>
 <div><p id="nap-says" class="says" role="status"></p>

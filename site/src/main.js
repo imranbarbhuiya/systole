@@ -158,7 +158,7 @@ const shown = new Set();
 const views = [[strip, drawStrip], [monitor, drawMonitor]].filter(([el]) => el);
 const draw = (all) => { for (const [el, f] of views) if (all || shown.has(el)) f(); };
 const pace = { rate: 1 };
-let last = 0, frame = 0, sound = null;
+let last = 0, frame = 0, sound = null, player = null, wanted = false, steady = false, called = false;
 function tick(now) {
   frame = 0;
   const dt = Math.min(60, now - last), was = tape.t;
@@ -166,9 +166,11 @@ function tick(now) {
   const dead = down();
   tape.step(dt * pace.rate * (root.hasAttribute("data-rest") ? 0.5 : 1));
   if (dead && !down()) wound?.heal();
+  if (called && !racing && !down() && (tape.t > marks.up + 4000 || tape.t < marks.kill - 400)) called = false;
   if (sound && !racing) {
-    for (const e of mail) if (e[2] === "done" && e[0] > was && e[0] <= tape.t) sound.beep();
-    sound.flat(down());
+    const heard = steady || called;
+    if (heard) for (const e of mail) if (e[2] === "done" && e[0] > was && e[0] <= tape.t) sound.beep();
+    sound.flat(heard && down());
   }
   draw();
   go();
@@ -190,6 +192,7 @@ if (views.length) {
 document.addEventListener("visibilitychange", () => { last = performance.now(); go(); });
 still.addEventListener("change", () => { last = performance.now(); if (still.matches) wound?.clear(); go(); });
 function killServer() {
+  if (!still.matches) { called = true; cue(); }
   if (down() && !still.matches) return; // it is dead already
   tape.cut(marks.kill - 350);
   if (still.matches) { tape.step(5200); draw(true); }
@@ -211,9 +214,10 @@ theme.addEventListener("click", () => { root.dataset.theme = isNight() ? "day" :
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", paint);
 paint();
 
-// The choice is kept for the next page. `sound` is there only while something can be heard.
+// Whatever a visitor sets off themselves turns the sound on, unless they have turned it off before.
+// The steady beat of the paper is heard only by those who pressed the speaker, or for a while after a kill.
+// What they chose with the speaker is kept for the next page. `sound` is there only while something can be heard.
 const speaker = $("sound");
-let wanted = false, player = null;
 async function hear(on) {
   if (on === wanted) return;
   wanted = on;
@@ -226,8 +230,14 @@ async function hear(on) {
   await mine.ready;
   if (player === mine) sound = mine;
 }
-const recall = () => void hear(store.get("systole-sound") === "1").catch(() => {});
-speaker.addEventListener("click", () => { store.set("systole-sound", wanted ? "" : "1"); void hear(!wanted).catch(() => {}); });
+const choose = (on) => { steady = on; void hear(on).catch(() => {}); };
+const recall = () => { const v = store.get("systole-sound"); if (v) choose(v === "on"); };
+speaker.addEventListener("click", () => { const on = !wanted; store.set("systole-sound", on ? "on" : "off"); choose(on); });
+/** Plays something the visitor set off. The first time, the sound has to be loaded. */
+function cue(play) {
+  if (sound) return play?.(sound);
+  if (store.get("systole-sound") !== "off") void hear(true).then(() => { if (sound) play?.(sound); }).catch(() => {});
+}
 for (const type of ["pointerup", "click", "keydown"]) addEventListener(type, () => player?.wake(), true);
 addEventListener("storage", (e) => { if (e.key === "systole-sound") recall(); });
 addEventListener("pageshow", (e) => { if (e.persisted) recall(); });
@@ -266,7 +276,7 @@ if (matchMedia("(min-width:1000px)").matches) for (const d of document.querySele
 // ---- The scrollbar
 if ("bleed" in root.dataset) {
   const no = () => delete root.dataset.bleed; // the browser's own is back
-  import("./blood.js").then(({ open }) => { const bar = open({ root, isNight, drip: () => sound?.drip() }); theme.addEventListener("click", bar.redraw); }).catch(no);
+  import("./blood.js").then(({ open }) => { const bar = open({ root, isNight, drip: () => steady && sound?.drip() }); theme.addEventListener("click", bar.redraw); }).catch(no);
 }
 
 // ---- Messages
@@ -346,7 +356,7 @@ async function snap() {
   beast.dataset.mood = "no";
   nap.classList.add("snap");
   says.textContent = "WHAT.";
-  sound?.heart();
+  cue((s) => s.heart());
   setTimeout(() => {
     beast.remove(); nap.classList.remove("snap");
     napper.dataset.mood = "sleep"; says.textContent = "zzz";
@@ -386,7 +396,7 @@ if (poke) {
   poke.addEventListener("click", () => {
     body.classList.remove("beat"); body.getBoundingClientRect(); body.classList.add("beat");
     tells.textContent = last[n++ % last.length];
-    sound?.heart();
+    cue((s) => s.heart());
   });
 }
 
@@ -407,7 +417,7 @@ if (card) {
     const yes = e.target.dataset.paid;
     if (yes === undefined) return;
     mood(yes ? "yes" : "no");
-    sound?.heart();
+    cue((s) => s.heart());
     state.textContent = yes ? "completed" : "ready";
     out.innerHTML = yes ? "Good. <code>systole settle 1042</code> marks it completed, and nobody is charged again." : "Then <code>systole retry 1042</code> runs it again, with all its attempts.";
     found("held");
@@ -420,6 +430,7 @@ const context = { tape, marks, pace, toast, found, killServer, get sound() { ret
 async function race() {
   if (racing || loading || still.matches) return;
   loading = true;
+  cue();
   const { start } = await import("./eggs.js");
   loading = false;
   if (holding) racing = start(context);

@@ -1,4 +1,4 @@
-// All sounds are made here, in the browser. Nothing plays until the visitor turns sound on.
+// All sounds are made here, in the browser. Nothing plays until the visitor sets it off or turns sound on.
 export function open() {
   const ac = new AudioContext(), out = ac.createDynamicsCompressor(), main = ac.createGain();
   main.gain.value = 0.5;

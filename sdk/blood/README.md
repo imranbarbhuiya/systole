@@ -1,6 +1,6 @@
 # systole
 
-The Blood client and worker for [Systole](https://github.com/imranbarbhuiya/systole), a background job server. For Blood 0.0.20.
+The Blood client and worker for [Systole](https://github.com/imranbarbhuiya/systole), a background job server. Tested with Blood 0.0.20 and 0.0.23.
 
 A package gets no more rights than you give it. These `grants` go into your `package.blood` first. All of them are for Blood's own `http`, which the client is built on:
 
@@ -21,10 +21,12 @@ Package {
 Then add the client, from any [release](https://github.com/imranbarbhuiya/systole/releases) after 0.4.0. It needs the `--name`:
 
 ```sh
-blood pkg add github:imranbarbhuiya/systole@vX.Y.Z --name systole --path sdk/blood --caps Clock,Process,Random,Scheduler,Stdio
+blood pkg add github:imranbarbhuiya/systole@vX.Y.Z --name systole --path sdk/blood --caps Clock,Fs,Net,Process,Random,Scheduler,Stdio
 ```
 
-`Process` is for signals, which stop a worker, and `Stdio` for errors on standard error. The client itself can't read files or the environment.
+If a right is missing, this changes nothing and prints what to add.
+
+`Process` is for signals, which stop a worker, and `Stdio` for errors on standard error. The client itself doesn't use files or the network: `Fs` and `Net` are there because it has to have what it passes on to `http`. It can't read the environment.
 
 This is a whole program. `mail add ada@example.com` adds a job, and `mail work` runs the jobs:
 

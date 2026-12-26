@@ -2,8 +2,9 @@
 
 ## 0.5.0
 
-A client for Blood, and faster clients for TypeScript, Python and Rust. The server and the protocol are those of 0.4.0. With the same server on one Linux machine, a worker of each of the three finishes 1.2 to 1.5 times as many jobs with 64 slots as before, 64 Rust tasks add 1.7 times as many, and 64 Python threads 3.4 times. [The numbers before and after](https://github.com/imranbarbhuiya/systole/pull/7), and [those of 0.5.0](bench/results/v0.5.0.md).
+A new dashboard, a client for Blood, and faster clients for TypeScript, Python and Rust. In the server only the dashboard changed. With the same server on one Linux machine, a worker of each of the three finishes 1.2 to 1.5 times as many jobs with 64 slots as before, 64 Rust tasks add 1.7 times as many, and 64 Python threads 3.4 times. [The numbers before and after](https://github.com/imranbarbhuiya/systole/pull/7), and [those of 0.5.0](bench/results/v0.5.0.md).
 
+- **The dashboard is redesigned** for daily work. It starts with what needs a person: held jobs, failures grouped by their cause with one retry for all of them, paused queues and queues that fall behind. A job opens beside the list and tells what happened in order, a search box finds jobs by id or name, and each queue has its own chart.
 - **A client and worker for [Blood](sdk/blood/README.md)**, the language Systole is written in. It adds, reads and manages jobs, and runs them with typed handlers, steps, sleeps, signals and held jobs. It works with every server so far. Add it with `blood pkg add`: the README has the rights it needs.
 - **All workers get their next jobs in the answer to a finished one**, keep one claim open while they are idle, and use one timer for all leases. Before, only the TypeScript worker did the first two.
 - **TypeScript**: plain HTTP on Node and Bun uses a small connection pool of its own on `node:net`. Request mocks, proxy variables and APM hooks don't see these calls unless you pass `fetch`. HTTPS still uses `fetch`.

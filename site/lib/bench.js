@@ -60,6 +60,10 @@ export function readBench(root) {
     done16: metric("Claim", "16", { unit: "jobs/s" }),
     done64: metric("Claim", "64", { unit: "jobs/s" }),
     pickup: metric("Pickup", "p50", { unit: "ms", lower: true, digits: 1 }),
+    cpuAdd1: metric("Server CPU", "Adding, 1", { unit: "µs", lower: true }),
+    cpuDone1: metric("Server CPU", "Finishing, 1", { unit: "µs", lower: true }),
+    cpuAdd16: metric("Server CPU", "Adding, 16", { unit: "µs", lower: true }),
+    cpuDone16: metric("Server CPU", "Finishing, 16", { unit: "µs", lower: true }),
     memory: metric("Memory", "Server peak", { unit: "MiB", lower: true }),
     size: metric("Server and store", "Compressed", { unit: "MiB", lower: true, digits: 1 }),
   };

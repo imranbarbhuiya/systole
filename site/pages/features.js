@@ -18,7 +18,7 @@ const more = [
   ["tokens", "A token for each app", "For the queues you name, and only for what the app does there. All other queues don't exist for it. This needs a server with <code>SYSTOLE_TOKEN</code> set.", ["./systole token add shop --queue mail --queue 'billing-*' --access enqueue,read"]],
   ["backups", "Backups while it runs", 'One command downloads a checked copy of the database. Jobs go on meanwhile. It asks for <code>SYSTOLE_TOKEN</code>, since the copy holds everything. <a href="/docs/backups">Every night, and how to restore</a>.', ["./systole backup copy.db"]],
   ["private", "Private data goes away", "A queue can drop payloads and results the moment a job finishes, and delete the job later.", [put("queues/mail", '{"redact_after_ms":0,"keep_done_ms":3600000}')]],
-  ["metrics", "Metrics and traces", 'Prometheus metrics are built in, with <a href="/docs/metrics">queries and alerts to copy</a>. All three clients can send OpenTelemetry traces.', ["curl http://127.0.0.1:7717/metrics"]],
+  ["metrics", "Metrics and traces", 'Prometheus metrics are built in, with <a href="/docs/metrics">queries and alerts to copy</a>. The TypeScript, Python and Rust clients can send OpenTelemetry traces.', ["curl http://127.0.0.1:7717/metrics"]],
   ["agents", "For AI agents", "An MCP server is built in, over HTTP and stdio. An agent can look at queues, retry, settle and pause. Give it a token that can only read, and it only reads.", ["claude mcp add systole -- /path/to/systole mcp"]],
 ];
 const text = ([id, h, p, codes], strip = "") => `<section class="feat" id="${id}"><div>${strip}<h2>${h}</h2><p>${p}</p></div><div>${codes.map((c) => code(c, "sh")).join("")}</div></section>`;

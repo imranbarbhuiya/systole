@@ -1,0 +1,27 @@
+namespace mail
+
+@derive(std.Json)
+pub struct Welcome { to: str }
+
+@derive(systole.Jobs)
+pub shareable service Mail {
+    fn welcome(mut job: systole.Job, input: Welcome) fails { systole.Error }
+}
+
+pub layer Mail.Live: Mail needs { systole.Client } {
+    fn welcome(mut job: systole.Job, input: Welcome) fails { systole.Error } {
+        let _: str = job.step("send") { send_welcome(input.to) }?
+        job.sleep("a-day", std.time.seconds(24 * 60 * 60))?
+        let _: str = job.step("tips") { send_tips(input.to) }?
+    }
+}
+
+fn main() needs { std.sys.Env } fails { systole.Error, std.sys.IoError } {
+    let config = systole.Config.from_vars { name => std.sys.Env.var(name) }
+    provide {
+        systole.Host, http.Client.Reactor(systole.http_config()),
+        systole.Client.Live(config), Mail.Live, Mail.Handlers,
+    } {
+        systole.Worker { queues: ["mail"] }.run()?
+    }
+}

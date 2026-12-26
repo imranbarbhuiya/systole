@@ -50,7 +50,7 @@ function page(path, title, body, more = {}) {
 
 const bench = readBench(root), run = JSON.parse(readFileSync(join(here, "data/run.json"), "utf8"));
 page("/", site.title, home({ bench, run }));
-page("/start", "Start", start(), { description: "Download one program, add a job with curl, and run it from TypeScript, Python, Rust or any language." });
+page("/start", "Start", start(), { description: "Download one program, add a job with curl, and run it from TypeScript, Python, Rust, Blood or any language." });
 page("/features", "What it does", features(), { description: "Retries, workflows that sleep, schedules, limits per customer, held payments, webhooks, alerts, backups, metrics and MCP, with the command for each." });
 page("/compare", "How it compares", compare({ bench }), { description: "Systole measured beside BullMQ, River, Graphile Worker, pg-boss, Faktory and beanstalkd: the charts, the run the numbers come from, and what Systole doesn't do." });
 page("/credits", "Credits", credits(), { description: "Who made Systole and what it builds on: the language, the typefaces and the drawings. Also what this site counts." });

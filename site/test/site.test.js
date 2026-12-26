@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { readBench, show } from "../lib/bench.js";
 import { render, resolve } from "../lib/markdown.js";
+import { clients } from "../site.js";
 import run from "../data/run.json";
 
 const dist = join(import.meta.dirname, "../dist"), root = join(import.meta.dirname, "../..");
@@ -61,6 +62,10 @@ test("links to files in the repository exist", () => {
   expect(missing).toEqual([]);
 });
 
+test("every client is on the start page: a sample and a link", () => {
+  for (const c of clients) expect([c.name, read("start.html").includes(`>${c.name}</label>`), read("start.html").includes(`href="/docs/${c.slug}">${c.name}</a>`)]).toEqual([c.name, true, true]);
+});
+
 test("no page names a runtime that the client no longer supports", () => {
   for (const f of files) {
     if (f === "changes.html") continue;
@@ -88,6 +93,8 @@ describe("numbers", () => {
     expect(b.add64.safeRank).toBe(1); // home: "does best when many clients add jobs"
     expect(b.add16.me.lost).toBe(false);
     expect(b.add16.of).toBe(8); // "Eight setups"
+    expect(b.cpuAdd1.me.value).toBeGreaterThan(3 * b.cpuAdd16.me.value); // compare: "a single client needs much more"
+    expect(b.cpuDone1.me.value).toBeGreaterThan(3 * b.cpuDone16.me.value);
   });
   test("the recorded run lost nothing", () => {
     expect(run.marks.missing).toBe(0);

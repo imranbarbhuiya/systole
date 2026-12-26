@@ -1,4 +1,3 @@
 *
 !dist/linux-amd64/systole
 !dist/linux-arm64/systole
-!apps/systole/web/anton-OFL.txt

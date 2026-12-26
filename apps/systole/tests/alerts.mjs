@@ -119,7 +119,8 @@ try {
   await sleep(1100);
   await lose("mail");
   await eventually(() => to("/new").length === 4);
-  assert.match((await exchange(s, "GET", "/metrics")).body, /systole_alert_deliveries_total\{result="ok"\} [4-9]/);
+  // Counted once the answer is saved, which is after the receiver has it.
+  await eventually(async () => /systole_alert_deliveries_total\{result="ok"\} [4-9]/.test((await exchange(s, "GET", "/metrics")).body));
 
   // What it refuses.
   const good = { url: url("/x"), secret: key };

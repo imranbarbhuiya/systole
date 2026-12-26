@@ -190,7 +190,7 @@ class Run:
                 self.completion.cancel()
             # A thread blocked on the loop must be released before the client closes.
             if self.calls is not None:
-                self.calls.close()
+                self.calls.close(reason)
             if self._thread_calls:
                 current = asyncio.current_task(self.loop)
                 for task in self._thread_calls:

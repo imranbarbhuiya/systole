@@ -28,8 +28,10 @@ from systole_client import (
     Context,
     JobError,
     JobInfo,
+    LeaseLostError,
     Worker,
 )
+from systole_client.client import SyncCalls
 from systole_client.worker import _signals
 from tests.server import TOKEN, server
 from tests.test_server import BINARY, until
@@ -70,6 +72,38 @@ class Shutdown(unittest.TestCase):
         self.assertFalse(closer.is_alive())
         client.close()
 
+    def test_a_call_that_meets_a_closing_client_was_not_made(self) -> None:
+        client = Client()
+        client.close()
+        with patch.object(client._calls, "check"):  # As if it had closed right after the check.
+            for call in (client.list_queues, lambda: client.enqueue("q")):
+                with self.assertRaisesRegex(RuntimeError, "^Client closed$"):
+                    call()
+
+    def test_a_call_that_has_not_started_gets_the_reason_of_the_close(self) -> None:
+        async def run() -> None:
+            async def operation() -> None:
+                self.fail("it must not start")
+
+            calls = SyncCalls(asyncio.get_running_loop())
+            got: list[Exception] = []
+
+            def call() -> None:
+                try:
+                    calls.call(operation())
+                except Exception as error:
+                    got.append(error)
+
+            thread = threading.Thread(target=call)
+            thread.start()
+            time.sleep(0.1)  # The loop is busy, so the call waits for its start.
+            reason = LeaseLostError("taken back")
+            calls.close(reason)
+            await asyncio.to_thread(thread.join, 5)
+            self.assertEqual(got, [reason])
+
+        asyncio.run(run())
+
     @unittest.skipUnless(hasattr(signal, "setitimer"), "requires setitimer")
     def test_exceptions_from_signals_never_freeze_the_client(self) -> None:
         """Python 3.14 can leave a `with lock:` locked when a signal handler raises."""
@@ -98,8 +132,11 @@ class Shutdown(unittest.TestCase):
         class Interrupted(BaseException):
             pass
 
+        armed = False
+
         def interrupt(*_: object) -> None:
-            raise Interrupted
+            if armed:
+                raise Interrupted
 
         http = ThreadingHTTPServer(("127.0.0.1", 0), Reply)
         http.daemon_threads = True
@@ -117,11 +154,14 @@ class Shutdown(unittest.TestCase):
             while time.monotonic() < end:
                 i += 1
                 try:
+                    armed = True
                     signal.setitimer(signal.ITIMER_REAL, random.uniform(0.00001, 0.0008))
                     wrong += client.enqueue("q", f"main-{i}").id != f"main-{i}"
                     client.list_queues()
-                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    # Not a call: an alarm that comes now would raise after the `try`.
+                    armed = False
                 except Interrupted:
+                    armed = False
                     interrupts += 1
         finally:
             signal.signal(signal.SIGALRM, signal.SIG_IGN)

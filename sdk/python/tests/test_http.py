@@ -1244,8 +1244,11 @@ class Fake(unittest.IsolatedAsyncioTestCase):
                 c._enqueue_queues = (InterruptAfterAppend(), c._enqueue_queues[1])
                 with self.assertRaises(KeyboardInterrupt):
                     c.enqueue("q", "interrupted")
-                # Give the background loop time to resolve the queued waiter and release its old lock.
-                time.sleep(0.05)
+                # It was queued, so it goes out without waiting for the next call.
+                deadline = time.monotonic() + 0.9
+                while not any(b.get("payload") == "interrupted" for b in self.bodies) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(any(b.get("payload") == "interrupted" for b in self.bodies))
                 # Subsequent calls on this exact same thread must wait for their own answers.
                 for i in range(4):
                     ans = c.enqueue("q", f"ok-{i}")

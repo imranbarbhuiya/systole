@@ -5,6 +5,7 @@ import os
 import threading
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
+from contextlib import suppress
 from contextvars import Context as ContextVars
 from datetime import datetime
 from functools import wraps
@@ -309,15 +310,16 @@ class SyncCalls:
     def __init__(self, loop: asyncio.AbstractEventLoop):
         self.loop = loop
         self._pid = os.getpid()
-        self._closed = False
+        self._closed: BaseException | None = None
 
     @property
     def inherited(self) -> bool:
         return os.getpid() != self._pid
 
-    def close(self) -> None:
+    def close(self, reason: BaseException | None = None) -> None:
+        """Refuse calls that have not started yet."""
         if not self.inherited:
-            self._closed = True
+            self._closed = reason or RuntimeError("Client closed")
 
     def check(self) -> None:
         """May this thread make a call now?"""
@@ -325,23 +327,29 @@ class SyncCalls:
             raise RuntimeError("Create a new client after fork")
         if asyncio._get_running_loop() is self.loop:
             raise RuntimeError("A blocking call would stop the client's event loop")
-        if self._closed or self.loop.is_closed():
+        if self._closed is not None:
+            raise self._closed
+        if self.loop.is_closed():
             raise RuntimeError("Client closed")
 
     def call(self, operation: Coroutine[Any, Any, T]) -> T:
         try:
             self.check()
-            waiter: SyncWaiter[T] = SyncWaiter()
+        except BaseException:
+            operation.close()
+            raise
+        waiter: SyncWaiter[T] = SyncWaiter()
+        try:
             self.loop.call_soon_threadsafe(self._start, operation, waiter)
         except RuntimeError:
             operation.close()
-            raise
+            raise RuntimeError("Client closed") from None
         return waiter.wait(self.loop)
 
     def _start(self, operation: Coroutine[Any, Any, T], waiter: SyncWaiter[T]) -> None:
-        if self._closed:
+        if self._closed is not None:
             operation.close()
-            waiter.fail(RuntimeError("Client closed"))
+            waiter.fail(self._closed)
             return
 
         def over(task: asyncio.Task[T]) -> None:
@@ -442,14 +450,18 @@ class Client:
             def wake() -> None:
                 self._loop.call_soon_threadsafe(self._client._batches[keyed]._start, context=ContextVars())
 
-            self._enqueue_queues[keyed].append(waiter)
-            if not self._enqueue_wake[keyed]:
-                try:
+            try:
+                self._enqueue_queues[keyed].append(waiter)
+                if not self._enqueue_wake[keyed]:
                     self._enqueue_wake[keyed] = True
                     wake()
-                except BaseException:
-                    self._enqueue_wake[keyed] = False
-                    raise
+            except RuntimeError:
+                raise RuntimeError("Client closed") from None
+            except BaseException:
+                # The job may be in the queue already, and others may rely on this wake-up.
+                with suppress(RuntimeError):
+                    wake()
+                raise
             answer = waiter.wait(self._loop, wake)
         except BaseException as error:
             if span is not None:

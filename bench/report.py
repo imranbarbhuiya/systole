@@ -48,11 +48,10 @@ def clients(folder, meta):
     profile = cfg[meta["mode"]]
     runs, invalid = load(folder, meta, profile)
     n, drained = profile["jobs"], profile["jobs"] + profile["warm"]
-    producers, slots = cfg["full"]["producers"], cfg["full"]["slots"]
+    producers = cfg["full"]["producers"]
     plain = list(map(str, cfg["concurrency"]))
-    puts, works = [*plain, "batch", "full"], [*plain, "full"]
+    puts = [*plain, "batch", "full"]
     adding = [*plain, "Batch × 100", f"Batch × 100, {producers} at once"]
-    finishing = [*plain, str(slots)]
 
     def table(first, columns, rows):
         print(f"\n| {first} | " + " | ".join(columns) + " |\n|" + "---|" * (len(columns) + 1))
@@ -70,36 +69,24 @@ def clients(folder, meta):
             ("Jobs/s", each(puts, lambda t: n / t["producer"]["seconds"])),
             ("Server CPU, µs per job", each(puts, lambda t: t["producer"]["serverCpu"] / drained * 1e6)),
         ])
-        table("Finishing, jobs per request", finishing, [
-            ("Jobs/s", each(works, lambda t: drained / t["worker"]["seconds"])),
-            ("Server CPU, µs per job", each(works, lambda t: t["worker"]["serverCpu"] / drained * 1e6)),
+        table("Finishing, jobs per request", plain, [
+            ("Jobs/s", each(plain, lambda t: drained / t["worker"]["seconds"])),
+            ("Server CPU, µs per job", each(plain, lambda t: t["worker"]["serverCpu"] / drained * 1e6)),
         ])
         table(f"Pickup at {cfg['rate']} jobs/s", ["p50", "p95", "p99"], [
             ("ms", [[percentile(r["pickup"]["worker"]["latency"], p) for r in group] for p in (50, 95, 99)])])
-
-    def finished(r, key, extract):
-        worker = r["timings"][key]["worker"]
-        return None if worker.get("limited") else extract(worker)
 
     def by_client(title, columns, extract):
         print("\n## By language: " + title)
         table("Client", columns, [(tool, zip(*map(extract, group), strict=True)) for tool, group in runs.items()])
 
-    def why_dash():
-        for tool, group in runs.items():
-            if any(t["worker"].get("limited") for r in group for t in r["timings"].values()):
-                print(f"\n—: `{tool}` can't run {slots} jobs at once. It finished them {cfg['clients'][tool]['maxSlots']} at a time, "
-                      "so there is no figure to compare.")
-
     if runs:
         by_client("adding, jobs/s", adding, lambda r: [n / r["timings"][k]["producer"]["seconds"] for k in puts])
-        by_client("finishing, jobs/s", finishing, lambda r: [finished(r, k, lambda w: drained / w["seconds"]) for k in works])
-        why_dash()
+        by_client("finishing, jobs/s", plain, lambda r: [drained / r["timings"][k]["worker"]["seconds"] for k in plain])
         by_client("client CPU while adding, µs per job", adding,
                   lambda r: [r["timings"][k]["producer"]["cpu"] / n * 1e6 for k in puts])
-        by_client("client CPU while finishing, µs per job", finishing,
-                  lambda r: [finished(r, k, lambda w: w["cpu"] / drained * 1e6) for k in works])
-        why_dash()
+        by_client("client CPU while finishing, µs per job", plain,
+                  lambda r: [r["timings"][k]["worker"]["cpu"] / drained * 1e6 for k in plain])
         by_client(f"pickup at {cfg['rate']} jobs/s in ms, peak memory in MiB", ["p50", "p95", "p99", "Producer", "Worker"],
                   lambda r: [percentile(r["pickup"]["worker"]["latency"], p) for p in (50, 95, 99)]
                   + [r["timings"]["64"][role]["peak"] / 1024 for role in ("producer", "worker")])
@@ -153,22 +140,17 @@ def report(folder):
                        for k in keys + ["batch"]], max)
     metrics("Claim through confirmed completion, jobs/s", keys,
             lambda r: [(n + profile["warm"]) / r["timings"][k]["worker"]["seconds"] for k in keys], max)
-    metrics(f"Pickup at {cfg['rate']} jobs/s, ms", ["p50", "p95", "p99", "Max send lag"],
-            lambda r: [percentile(r["pickup"]["worker"]["latency"], p) for p in (50, 95, 99)]
-            + [r["pickup"]["producer"]["lagMs"]])
+    metrics(f"Pickup at {cfg['rate']} jobs/s, ms", ["p50", "p95", "p99"],
+            lambda r: [percentile(r["pickup"]["worker"]["latency"], p) for p in (50, 95, 99)])
     drained = n + profile["warm"]
     metrics("Server CPU, µs per job", [f"Adding, {k}" for k in keys] + ["Adding, batch × 100"] + [f"Finishing, {k}" for k in keys],
             lambda r: [r["timings"][k]["producer"]["serverCpu"] / drained * 1e6 if k in r["timings"] else None for k in keys + ["batch"]]
             + [r["timings"][k]["worker"]["serverCpu"] / drained * 1e6 for k in keys])
-    metrics("Memory, MiB", ["Server idle", "Server peak", "Producer idle", "Producer peak",
-                            "Worker idle", "Worker peak"],
-            lambda r: [v / 1024 for v in [r["resources"]["memory"][0], max(r["resources"]["memory"])]
-                       + [r["resources"][role][key] for role in ("producer", "worker") for key in ("idle", "peak")]])
-    metrics(f"Data volume after {profile['disk']:,} finished jobs, MiB", ["Empty", "After", "Growth"],
-            lambda r: [v / 1024 for v in [r["resources"]["before"], r["resources"]["after"],
-                                          r["resources"]["after"] - r["resources"]["before"]]])
+    metrics("Memory, MiB", ["Server idle", "Server peak"],
+            lambda r: [v / 1024 for v in (r["resources"]["memory"][0], max(r["resources"]["memory"]))])
     metrics("Server and store distribution, MiB", ["Compressed", "Installed"],
             lambda r: [r["size"][key] / 2**20 for key in ("download", "installed")])
+    print("\nRedis, Postgres and Faktory are images with an operating system in them. beanstalkd and Systole are single programs.")
     table("SIGKILL during single enqueues", ["Confirmed", "Missing", "Damaged", "Missing / confirmed per run", "Flush policy"],
           lambda t, group: [summary([r["crash"][k] for r in group]) for k in ("confirmed", "missing", "corrupt")]
           + [", ".join(f"{r['crash']['missing']}/{r['crash']['confirmed']}" for r in group), cfg["tools"][t]["flush"]])

@@ -62,20 +62,17 @@ def timings(s, profile, rng):
     for case in cases:
         batch = cfg["batch"] if case in ("batch", "full") else 1
         c = {"batch": 1, "full": cfg["full"]["producers"]}.get(case, case)
-        slots = {"batch": aux, "full": cfg["full"]["slots"]}.get(case, case)
-        limit = s.config.get("maxSlots", slots)
+        slots = aux if case in ("batch", "full") else case
         if n % batch or warm % batch:
             raise ValueError("job counts must be multiples of batch size")
         producer = s.run("put", n + warm, c, batch=batch, warm=warm)
-        # A client that can't have that many still has to drain the queue. The report leaves it out.
-        worker = s.run("work", n + warm, min(slots, limit)) | {"limited": slots > limit}
+        worker = s.run("work", n + warm, slots)
         results[str(case)] = dict(producer=producer, worker=worker)
     return results
 
 
 def resources(s, profile):
-    n = profile["disk"]
-    before = s.disk()
+    n = profile["memory"]
     idle = s.memory()
     stop = threading.Event()
 
@@ -93,7 +90,7 @@ def resources(s, profile):
             worker = s.run("work", n, aux)
         finally:
             stop.set()
-        return dict(before=before, after=s.disk(), memory=samples.result(), producer=producer, worker=worker)
+        return dict(memory=samples.result(), producer=producer, worker=worker)
 
 
 def crash(s, profile):

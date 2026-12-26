@@ -129,6 +129,10 @@ jobs:
           SYSTOLE_BIN=../../systole python -m unittest
 
   blood:
+    strategy:
+      fail-fast: false
+      matrix:
+        blood: [0.0.20, 0.0.23]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -137,6 +141,11 @@ jobs:
       - run: blood build systole.app.main -o systole
       - id: old
         uses: ./.github/actions/old-servers
+      - name: Go on with the version that is tested
+        if: matrix.blood != '0.0.20'
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ matrix.blood }}
       - run: blood test --timeout 120 --slowest 5 sdk/blood
         env:
           SYSTOLE_OLD_BINS: ${{ steps.old.outputs.paths }}

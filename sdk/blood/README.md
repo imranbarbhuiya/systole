@@ -204,7 +204,7 @@ Approve it from anywhere with `systole.Client.signal(id, "approval", "ada")?`.
 - Give each step and sleep its own key. In a loop, add the index.
 - A wait that timed out stays `.None`, even if the signal comes later.
 - The work of a step can fail with one type of error.
-- A handler with steps can't return a bare `str`: Blood 0.0.20 then says `a closure is second-class`. Return a struct.
+- A handler with steps can't return a bare `str`: Blood then refuses the step's closure. Return a struct.
 
 ## Not there
 

@@ -173,9 +173,10 @@ fn a_refused_batch_loses_no_result() needs { Parts } fails { Wrong } {
     let ids: Vec<str> = [add(Work.Job.echo("q", 1))?, add(Work.Job.follow("q"))?, add(Work.Job.follow("q"))?, add(Work.Job.follow("q"))?]
     World.add_fault(Fault { path: "/v1/complete", times: 1, kind: .Slow { ms: 2_000 } })
     let no = "{\"error\":{\"code\":\"too_large\",\"message\":\"no\"}}"
-    World.add_fault(Fault { path: "/v1/complete", times: 1, kind: .Instead { status: 413, body: no } })
+    // The batch may go with a claim first and then without, so it is refused every time.
+    World.add_fault(Fault { path: "/v1/complete", times: 1_000_000_000, kind: .InsteadOfBatch { status: 413, body: no } })
     during(systole.Worker { queues: ["q"], concurrency: 4 }) { try all_complete(ids) }?
-    check(count_notes("sent /v1/complete") == 5, "the batch was not taken apart: ${World.notes()}")?
+    check(has_note("sent /v1/complete", SECOND_JOB), "there was no batch to refuse: ${World.notes()}")?
     check(count_notes("start") == 4, "a job ran twice")?
 }
 

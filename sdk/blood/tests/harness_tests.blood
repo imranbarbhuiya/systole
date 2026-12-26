@@ -98,9 +98,14 @@ enum FaultKind {
     Slow { ms: u64 }
     /// The server never sees it, and this comes back.
     Instead { status: u16, body: str }
+    /// The same, but only for more than one result at once.
+    InsteadOfBatch { status: u16, body: str }
     /// The answer comes with `from` replaced by `to`.
     Garbled { from: str, to: str }
 }
+
+/// Only a request with several jobs has this.
+const SECOND_JOB: str = "},{\"id\":"
 
 /// What the test and its worker both know: the faults to come, the requests sent, and what the
 /// handlers and the log said.
@@ -175,6 +180,9 @@ layer Faulty: systole.Client needs { systole.Client, World } {
                 systole.Reply { status: reply.status, body: std.bytes.of_str(text.replace(from, to)) }
             },
             .Some(.Instead { status, body }) => systole.Reply { status, body: std.bytes.of_str(body) },
+            .Some(.InsteadOfBatch { status, body }) => {
+                if (req.body ?? "").contains(SECOND_JOB) { systole.Reply { status, body: std.bytes.of_str(body) } } else { systole.Client.send(req)? }
+            },
         }
     }
     ..

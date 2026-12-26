@@ -3,7 +3,10 @@ export function open() {
   const ac = new AudioContext(), out = ac.createDynamicsCompressor(), main = ac.createGain();
   main.gain.value = 0.5;
   main.connect(out).connect(ac.destination);
-  void ac.resume();
+  // A browser may keep it silent until the first click or key on this page.
+  const wake = () => { if (ac.state !== "running" && ac.state !== "closed") ac.resume().catch(() => {}); };
+  const ready = new Promise((go) => { const look = () => ac.state === "running" && go(); ac.addEventListener("statechange", look); look(); });
+  wake();
   const note = (type, freq, at, length, gain, to = freq) => {
     const o = ac.createOscillator(), g = ac.createGain();
     o.type = type;
@@ -29,6 +32,7 @@ export function open() {
   // D minor, one chord a bar. The bass and the tune follow it.
   const chords = [[146.8, 174.6, 220], [116.5, 146.8, 174.6], [130.8, 164.8, 196], [110, 138.6, 164.8]];
   return {
+    wake, ready,
     beep() { note("sine", 784, ac.currentTime, 0.07, 0.12); },
     flat(on) {
       if (on === !!line) return;

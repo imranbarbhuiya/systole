@@ -211,11 +211,27 @@ theme.addEventListener("click", () => { root.dataset.theme = isNight() ? "day" :
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", paint);
 paint();
 
+// The choice is kept for the next page. `sound` is there only while something can be heard.
 const speaker = $("sound");
-speaker.addEventListener("click", async () => {
-  if (sound) { sound.stop(); sound = null; } else { sound = (await import("./sound.js")).open(); }
-  speaker.textContent = sound ? "Sound on" : "Sound off";
-});
+let wanted = false, player = null;
+async function hear(on) {
+  if (on === wanted) return;
+  wanted = on;
+  speaker.setAttribute("aria-pressed", on);
+  speaker.title = on ? "Turn sound off" : "Turn sound on";
+  if (!on) { player?.stop(); player = sound = null; return; }
+  const { open } = await import("./sound.js");
+  if (!wanted || player) return;
+  const mine = player = open();
+  await mine.ready;
+  if (player === mine) sound = mine;
+}
+const recall = () => void hear(store.get("systole-sound") === "1").catch(() => {});
+speaker.addEventListener("click", () => { store.set("systole-sound", wanted ? "" : "1"); void hear(!wanted).catch(() => {}); });
+for (const type of ["pointerup", "click", "keydown"]) addEventListener(type, () => player?.wake(), true);
+addEventListener("storage", (e) => { if (e.key === "systole-sound") recall(); });
+addEventListener("pageshow", (e) => { if (e.persisted) recall(); });
+recall();
 
 const tell = (text) => { const s = $("tell"); s.textContent = ""; setTimeout(() => (s.textContent = text), 60); };
 for (const b of document.querySelectorAll(".copy")) {

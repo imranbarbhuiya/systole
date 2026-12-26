@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
-from concurrent.futures import CancelledError
+from contextlib import suppress
 from contextvars import Context as ContextVars
 from datetime import datetime
 from functools import wraps
@@ -300,48 +301,67 @@ class AsyncClient:
 
 
 class SyncCalls:
-    """Serialize the last submission from another thread with shutting down the loop."""
+    """Run coroutines on the loop for callers in other threads.
+
+    The loop's thread must not share a lock with them. When a signal handler raises, Python 3.14 can leave
+    a `with lock:` locked, and the loop would wait for it forever.
+    """
 
     def __init__(self, loop: asyncio.AbstractEventLoop):
         self.loop = loop
-        self._lock = threading.Lock()
         self._pid = os.getpid()
-        self._closed = False
+        self._closed: BaseException | None = None
 
     @property
     def inherited(self) -> bool:
         return os.getpid() != self._pid
 
-    def close(self) -> bool:
+    def close(self, reason: BaseException | None = None) -> None:
+        """Refuse calls that have not started yet."""
+        if not self.inherited:
+            self._closed = reason or RuntimeError("Client closed")
+
+    def check(self) -> None:
+        """May this thread make a call now?"""
         if self.inherited:
-            return False
-        with self._lock:
-            if self._closed:
-                return False
-            self._closed = True
-            return True
+            raise RuntimeError("Create a new client after fork")
+        if asyncio._get_running_loop() is self.loop:
+            raise RuntimeError("A blocking call would stop the client's event loop")
+        if self._closed is not None:
+            raise self._closed
+        if self.loop.is_closed():
+            raise RuntimeError("Client closed")
 
     def call(self, operation: Coroutine[Any, Any, T]) -> T:
         try:
-            if self.inherited:
-                raise RuntimeError("Create a new client after fork")
-            try:
-                current = asyncio.get_running_loop()
-            except RuntimeError:
-                current = None
-            if current is self.loop:
-                raise RuntimeError("A blocking call would stop the client's event loop")
-            with self._lock:
-                if self._closed or self.loop.is_closed():
-                    raise RuntimeError("Client closed")
-                future = asyncio.run_coroutine_threadsafe(operation, self.loop)
+            self.check()
         except BaseException:
             operation.close()
             raise
+        waiter: SyncWaiter[T] = SyncWaiter()
         try:
-            return future.result()
-        except CancelledError as error:
-            raise SystoleError("network", "Client closed before receiving a reply") from error
+            self.loop.call_soon_threadsafe(self._start, operation, waiter)
+        except RuntimeError:
+            operation.close()
+            raise RuntimeError("Client closed") from None
+        return waiter.wait(self.loop)
+
+    def _start(self, operation: Coroutine[Any, Any, T], waiter: SyncWaiter[T]) -> None:
+        if self._closed is not None:
+            operation.close()
+            waiter.fail(self._closed)
+            return
+
+        def over(task: asyncio.Task[T]) -> None:
+            if task.cancelled():
+                waiter.fail(SystoleError("network", "Client closed before receiving a reply"))
+            elif (error := task.exception()) is not None:
+                waiter.fail(error)
+            else:
+                waiter.resolve(task.result())
+
+        waiter.task = self.loop.create_task(operation)
+        waiter.task.add_done_callback(over)
 
 
 def _blocking(
@@ -373,11 +393,10 @@ class Client:
         self._loop = asyncio.new_event_loop()
         self._calls = SyncCalls(self._loop)
         self._shutdown = asyncio.Event()
-        self._enqueue_queues: list[list[SyncWaiter[Enqueued]]] = [[], []]
+        self._enqueue_queues: tuple[deque[SyncWaiter[Enqueued]], ...] = (deque(), deque())
         self._enqueue_wake = [False, False]
         self._client._batches[0]._drain_sync = lambda: self._drain_sync_queue(0)
         self._client._batches[1]._drain_sync = lambda: self._drain_sync_queue(1)
-        self._local = threading.local()
         self._thread = threading.Thread(target=self._serve, name="systole", daemon=True)
         self._thread.start()
 
@@ -392,24 +411,19 @@ class Client:
                 self._reject_pending_enqueues()
 
     def _reject_pending_enqueues(self) -> None:
-        with self._calls._lock:
-            q0, q1 = self._enqueue_queues
-            self._enqueue_queues = [[], []]
-            self._enqueue_wake[0] = False
-            self._enqueue_wake[1] = False
-        if q0 or q1:
-            error = SystoleError("network", "Client closed before receiving a reply")
-            for waiter in (*q0, *q1):
-                waiter.fail(error)
+        error = SystoleError("network", "Client closed before receiving a reply")
+        for queue in self._enqueue_queues:
+            while queue:
+                queue.popleft().fail(error)
 
     def _drain_sync_queue(self, keyed: int) -> list[SyncWaiter[Enqueued]] | None:
-        with self._calls._lock:
-            q = self._enqueue_queues[keyed]
-            if not q:
-                self._enqueue_wake[keyed] = False
+        queue = self._enqueue_queues[keyed]
+        if not queue:
+            # A caller appends first and looks at the flag second, so look at the queue again after this.
+            self._enqueue_wake[keyed] = False
+            if not queue:
                 return None
-            self._enqueue_queues[keyed] = []
-            return q
+        return [queue.popleft() for _ in range(len(queue))]
 
     def enqueue(self, queue: str, payload: object = None, **options: Unpack[JobOptions]) -> Enqueued:
         """Add a job. Concurrent calls share requests and each gets its own answer.
@@ -420,10 +434,7 @@ class Client:
         W3C trace context the job belongs to. With tracing it is set for you, and one that you give wins.
         These need server 0.3.
         """
-        if self._calls.inherited:
-            raise RuntimeError("Create a new client after fork")
-        if threading.current_thread() is self._thread:
-            raise RuntimeError("A blocking call would stop the client's event loop")
+        self._calls.check()
         body = self._client._job_for_enqueue(queue, payload, options)
         span = None
         if self._client._tracing is not None:
@@ -433,35 +444,25 @@ class Client:
                 if traceparent is not None and body.get("traceparent") is None:
                     body["traceparent"] = traceparent
         try:
-            raw = encode(body)
-            lock: threading.Lock | None = getattr(self._local, "lock", None)
-            if lock is None:
-                lock = threading.Lock()
-                lock.acquire()
-                self._local.lock = lock
-            waiter: SyncWaiter[Enqueued] = SyncWaiter(raw, lock)
+            waiter: SyncWaiter[Enqueued] = SyncWaiter(encode(body))
             keyed = 1 if body.get("unique_key") is not None else 0
+
+            def wake() -> None:
+                self._loop.call_soon_threadsafe(self._client._batches[keyed]._start, context=ContextVars())
+
             try:
-                with self._calls._lock:
-                    if self._calls._closed or self._loop.is_closed():
-                        raise RuntimeError("Client closed")
-                    if not self._enqueue_wake[keyed]:
-                        self._loop.call_soon_threadsafe(self._client._batches[keyed]._start, context=ContextVars())
-                        self._enqueue_wake[keyed] = True
-                    self._enqueue_queues[keyed].append(waiter)
-                while not waiter.done:
-                    lock.acquire()
+                self._enqueue_queues[keyed].append(waiter)
+                if not self._enqueue_wake[keyed]:
+                    self._enqueue_wake[keyed] = True
+                    wake()
+            except RuntimeError:
+                raise RuntimeError("Client closed") from None
             except BaseException:
-                # The waiter may already be queued with this lock; give this thread a fresh one.
-                fresh = threading.Lock()
-                fresh.acquire()
-                self._local.lock = fresh
+                # The job may be in the queue already, and others may rely on this wake-up.
+                with suppress(RuntimeError):
+                    wake()
                 raise
-            if waiter.error is not None:
-                raise waiter.error
-            if waiter.result is None:
-                raise SystoleError("network", "Client received no answer for enqueued job")
-            answer = waiter.result
+            answer = waiter.wait(self._loop, wake)
         except BaseException as error:
             if span is not None:
                 span.failed(error)
@@ -481,8 +482,11 @@ class Client:
             return
         if threading.current_thread() is self._thread:
             raise RuntimeError("Cannot close a client from its event loop")
-        if self._calls.close():
+        self._calls.close()
+        try:
             self._loop.call_soon_threadsafe(self._shutdown.set)
+        except RuntimeError:
+            pass  # It has stopped already.
         self._thread.join()
 
     enqueue_many = _blocking(AsyncClient.enqueue_many)

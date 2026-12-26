@@ -4,7 +4,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
 from contextvars import Context as ContextVars
 from dataclasses import dataclass
-from typing import Generic, TypeVar
+from typing import Generic, TypeVar, cast
 
 from ._http import Transport, backoff
 from ._wire import claim, enqueued, enqueued_many, fields, items as wire_items, refusal, unexpected
@@ -18,17 +18,49 @@ def _never() -> bool:
     return False
 
 
+_locks = threading.local()
+
+
 class SyncWaiter(Generic[T]):
-    """Lightweight cross-thread waiter for `Client.enqueue`, avoiding per-call Futures and Tasks."""
+    """An answer that the loop gives to a caller in another thread.
 
-    __slots__ = ("body", "done", "error", "lock", "result")
+    The caller waits on a lock that only the two of them know. The lock is reused for the thread's next
+    call, but not if this wait was interrupted, because its release may still come. A signal handler that
+    makes a call in the middle of a wait gets a lock of its own.
+    """
 
-    def __init__(self, body: bytes, lock: threading.Lock):
+    __slots__ = ("body", "done", "error", "lock", "result", "task")
+
+    def __init__(self, body: bytes = b""):
         self.body = body
+        lock: threading.Lock | None = getattr(_locks, "free", None)
+        if lock is None:
+            lock = threading.Lock()
+            lock.acquire()
+        else:
+            _locks.free = None
         self.lock = lock
+        self.task: asyncio.Task[T] | None = None
         self.done = False
         self.result: T | None = None
         self.error: BaseException | None = None
+
+    def wait(self, loop: asyncio.AbstractEventLoop, wake: Callable[[], object] | None = None) -> T:
+        """Every second it calls `wake`, in case another caller was interrupted before it woke the loop."""
+        while not self.done:
+            if self.lock.acquire(timeout=1) or self.done:
+                continue
+            if loop.is_closed():
+                raise SystoleError("network", "Client closed before receiving a reply")
+            if wake is not None:
+                try:
+                    wake()
+                except RuntimeError:
+                    pass  # Closed just now.
+        _locks.free = self.lock
+        if self.error is not None:
+            raise self.error
+        return cast(T, self.result)
 
     def resolve(self, value: T) -> None:
         if self.done:

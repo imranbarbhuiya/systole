@@ -223,6 +223,26 @@ priv fn close_channels(desk: Desk) {
 
 priv fn ring(bell: std.sync.Channel<bool>) { let _ = bell.try_send(true) }
 
+/// Waits for the next item, and is `.None` once the channel is closed. The threads of the worker end in
+/// order, also when its scope is cancelled. A plain `recv` would end then in Blood 0.0.23, but not in a
+/// `defer`.
+priv fn next<T: std.Portable>(ch: std.sync.Channel<T>) -> Option<T> {
+    let got: Option<T> = .None
+    {
+        defer { got = (try ch.recv()).ok() }
+    }
+    got
+}
+
+/// The same, but not for longer than `ns`.
+priv fn next_within<T: std.Portable>(ch: std.sync.Channel<T>, ns: u64) -> Result<T, std.sync.RecvTimeoutError> {
+    let got: Result<T, std.sync.RecvTimeoutError> = .Err(.Timeout)
+    {
+        defer { got = ch.recv_timeout(ns) }
+    }
+    got
+}
+
 priv fn hex32(value: u64) -> str {
     let out = ""
     for i in 0..8 {
@@ -238,7 +258,7 @@ const HEX_LOWER: str = "0123456789abcdef"
 
 priv fn run_lane(desk: Desk, lane: u64) needs { Client, Handlers, std.Log, std.tasks.Tasks } {
     loop {
-        let delivery = desk.todo.recv() catch { std.sync.ChannelClosed {} => return }
+        let delivery = next(desk.todo) ?? return
         let serial = delivery.serial
         look_after(desk, lane, move delivery)
         let over = desk.board.with_mutex { mut b =>
@@ -257,7 +277,7 @@ priv fn leave(desk: Desk, serial: u64) { desk.board.with_mutex { mut b => handle
 /// Cancels the handler's scope if the timer says so before the handler is over.
 priv fn watch(cuts: std.sync.Channel<Watch>, serial: u64, token: std.tasks.CancelToken) needs { std.tasks.Tasks } {
     loop {
-        let heard = cuts.recv() catch { std.sync.ChannelClosed {} => return }
+        let heard = next(cuts) ?? return
         // Something may be left over from an earlier job.
         if heard.serial != serial { continue }
         if !heard.cut { return }
@@ -280,7 +300,7 @@ priv fn run_timer(desk: Desk) needs { Client, std.Log } {
             .Some(at) => at_most(at.saturating_sub(now), TICK),
             .None => TICK * 4,
         }
-        if desk.timer_bell.recv_timeout(if rest == 0 { 1 } else { rest }) is .Err(.Closed) { return }
+        if next_within(desk.timer_bell, if rest == 0 { 1 } else { rest }) is .Err(.Closed) { return }
     }
 }
 
@@ -288,7 +308,7 @@ priv fn run_timer(desk: Desk) needs { Client, std.Log } {
 /// heartbeat never waits for the answer to another job's.
 priv fn send_beats(desk: Desk) needs { Client } {
     loop {
-        let serial = desk.beats.recv() catch { std.sync.ChannelClosed {} => return }
+        let serial = next(desk.beats) ?? return
         let asked_at = Client.now()
         let due = desk.board.with_mutex { mut b => begin_beat(mut b, serial, asked_at) }
         if due is .Some(beat) {
@@ -319,7 +339,7 @@ priv fn claim_jobs(desk: Desk) needs { Client, std.Log } {
                     .Some(at) => at.saturating_sub(now) + 1,
                     .None => TICK * 4,
                 }
-                let _ = desk.claim_bell.recv_timeout(rest)
+                let _ = next_within(desk.claim_bell, rest)
             },
             .Claim { limit, wait } => claim_once(desk, mut claims, limit, wait),
         }
@@ -435,7 +455,7 @@ priv struct CompleteAnswer { results: Vec<Verdict>, @std.Json(raw: true) jobs: s
 /// has ended.
 priv fn complete(desk: Desk, lane: u64, move item: Item) -> Result<(), Error> {
     let _ = desk.results.send(item)
-    desk.answers[lane].recv() catch { _ => return .Err(Error.Stopped(.Shutdown)) }
+    next(desk.answers[lane]) ?? .Err(Error.Stopped(.Shutdown))
 }
 
 /// Sends results in batches without ever waiting to fill one: whatever finishes while a request is out
@@ -444,7 +464,7 @@ priv fn send_results(desk: Desk) needs { Client, std.Log } {
     let waiting: Vec<Item> = []
     let failures: u64 = 0
     loop {
-        if waiting.is_empty() { waiting.push(desk.results.recv() catch { std.sync.ChannelClosed {} => return }) }
+        if waiting.is_empty() { waiting.push(next(desk.results) ?? return) }
         let _ = desk.results.drain(mut waiting)
         let batch = take_batch(mut waiting)
         let unsure = for item in batch { if item.unsure { break true } } else { false }
@@ -593,7 +613,7 @@ priv fn listen(desk: Desk) needs { Client, std.Log, std.tasks.Tasks } {
 }
 
 priv fn cancel_after(bell: std.sync.Channel<bool>, token: std.tasks.CancelToken) needs { std.tasks.Tasks } {
-    let _ = bell.recv() catch { std.sync.ChannelClosed {} => true }
+    let _ = next(bell)
     token.cancel()
 }
 
@@ -693,6 +713,6 @@ priv fn all_done_within(desk: Desk, ms: u64) -> bool needs { Client } {
         if done { return true }
         let now = Client.now()
         if now >= until { return false }
-        let _ = desk.over_bell.recv_timeout(until - now)
+        let _ = next_within(desk.over_bell, until - now)
     }
 }

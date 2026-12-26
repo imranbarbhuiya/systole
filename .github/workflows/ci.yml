@@ -175,11 +175,17 @@ jobs:
 
   blood:
     needs: sdk-servers
+    strategy:
+      fail-fast: false
+      matrix:
+        blood: [0.0.20, 0.0.23]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ matrix.blood }}
       - *download-servers
       - *install-servers
       - run: blood test --timeout 120 --slowest 5 sdk/blood

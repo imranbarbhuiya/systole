@@ -2,6 +2,9 @@
 Package {
     name: "systole"
     version: "0.4.0"
+    // `blood pkg add` makes users grant these. `.Fs` and `.Net` are only for `http`: a package has to
+    // have what it passes on.
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

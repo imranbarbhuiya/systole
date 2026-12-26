@@ -13,8 +13,22 @@ trap 'kill -9 $server $worker 2>/dev/null || true; rm -rf "$dir"' EXIT
 # The first two examples: the package file and the program.
 mkdir "$dir/mail" && cd "$dir/mail"
 awk '/^```blood$/ { n++; on = 1; next } /^```$/ { on = 0 } on { print > (n == 1 ? "package.blood" : n == 2 ? "main.blood" : "/dev/null") }' "$repo/sdk/blood/README.md"
-blood pkg add "file://$repo" --rev "$(git -C "$repo" rev-parse HEAD)" --name systole --path sdk/blood \
-  --caps Clock,Process,Random,Scheduler,Stdio
+add() { blood pkg add "file://$repo" --rev "$(git -C "$repo" rev-parse HEAD)" --name systole --path sdk/blood "$@"; }
+caps=$(sed -n 's/^blood pkg add .* --caps //p' "$repo/sdk/blood/README.md")
+
+# Without any rights it is refused, and what that prints is what the README says.
+mv package.blood granted.blood
+sed '/^    grants:/,/^    ]/d' granted.blood > package.blood
+status=0
+add > refused.txt 2>&1 || status=$?
+cat refused.txt
+[[ $status == 3 ]]
+grep -q -- "--caps $caps\$" refused.txt
+diff <(grep -o 'Grant {.*' granted.blood) <(grep -o 'Grant {.*' refused.txt)
+rm refused.txt
+mv granted.blood package.blood
+
+add --caps "$caps"
 cat package.blood
 blood build mail.main -o mail
 

@@ -18,10 +18,10 @@ Package {
 }
 ```
 
-Then add the client, from any [release](https://github.com/imranbarbhuiya/systole/releases) after 0.4.0. It needs the `--name`:
+Then add the client, from [release](https://github.com/imranbarbhuiya/systole/releases) 0.5.0 or later. It needs the `--name`:
 
 ```sh
-blood pkg add github:imranbarbhuiya/systole@vX.Y.Z --name systole --path sdk/blood --caps Clock,Fs,Net,Process,Random,Scheduler,Stdio
+blood pkg add github:imranbarbhuiya/systole@v0.5.0 --name systole --path sdk/blood --caps Clock,Fs,Net,Process,Random,Scheduler,Stdio
 ```
 
 If a right is missing, this changes nothing and prints what to add.

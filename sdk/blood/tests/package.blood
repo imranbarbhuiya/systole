@@ -4,7 +4,7 @@
 /// `SYSTOLE_OLD_BINS` lists released servers, with commas between, for the tests with older ones.
 Package {
     name: "systole_tests"
-    version: "0.4.0"
+    version: "0.5.0"
     deps: [
         Dep { name: "systole", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

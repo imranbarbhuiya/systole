@@ -148,18 +148,18 @@ Medians of five runs on one GitHub Linux machine, with 16 clients or workers:
 
 | | Enqueue/s | Complete/s | Pickup p50 | Server memory, peak | Download | Confirmed jobs lost after `kill -9` |
 |---|---:|---:|---:|---:|---:|---:|
-| Systole 0.4.0 | 16,990 | 8,344 | 0.9 ms | 99 MiB | 4.3 MiB | 0 |
-| BullMQ, Redis flushing every write | 🛡️ **20,720** | 13,012 | 1.0 ms | 132 MiB | 56 MiB | 0 |
-| BullMQ, Redis defaults | 35,732 | 🏆 **20,250** | 0.7 ms | 91 MiB | 56 MiB | all |
-| Faktory | 🏆 **39,578** | 12,199 | 0.3 ms | 🏆 **58 MiB** | 13 MiB | all |
-| beanstalkd, flushing every write | 18,596 | 🛡️ **17,164** | 🏆 **0.3 ms** | 🛡️ **83 MiB** | 🏆 **0.1 MiB** | 0 |
-| River | 8,419 | 8,365 | 1.2 ms | 719 MiB | 162 MiB | 0 |
-| Graphile Worker | 3,949 | 5,508 | 1.5 ms | 332 MiB | 162 MiB | 0 |
-| pg-boss | 2,882 | 4,857 | 2.5 ms | 467 MiB | 162 MiB | 0 |
+| Systole 0.5.0 | 🛡️ **14,278** | 🛡️ **7,923** | 0.9 ms | 99 MiB | 4.3 MiB | 0 |
+| BullMQ, Redis flushing every write | 9,971 | 6,330 | 1.3 ms | 135 MiB | 56 MiB | 0 |
+| BullMQ, Redis defaults | 13,978 | 🏆 **8,945** | 0.8 ms | 89 MiB | 56 MiB | all |
+| Faktory | 🏆 **16,035** | 5,037 | 0.5 ms | 🏆 **60 MiB** | 13 MiB | all |
+| beanstalkd, flushing every write | 7,208 | 5,746 | 🏆 **0.5 ms** | 🛡️ **83 MiB** | 🏆 **0.1 MiB** | 0 |
+| River | 4,417 | 6,811 | 1.8 ms | 721 MiB | 162 MiB | 0 |
+| Graphile Worker | 2,549 | 3,048 | 1.7 ms | 334 MiB | 162 MiB | 0 |
+| pg-boss | 1,897 | 3,735 | 3.0 ms | 468 MiB | 162 MiB | 0 |
 
 🏆 is the best. If that one lost jobs, 🛡️ is the best that lost none.
 
-"All" means about 1,150 jobs in each run, added seconds before the kill: those setups save to disk only now and then. Memory and download are the server with its store, so Postgres or Redis for most. With 64 clients Systole adds 38,044/s, the most of those that lost nothing. [Every number, with ranges](bench/results/v0.4.0.md), and [how to run it yourself](bench/README.md).
+"All" means about 1,080 jobs in each run, added seconds before the kill: those setups save to disk only now and then. Memory and download are the server with its store, so Postgres or Redis for most. With 64 clients Systole adds 33,548/s, the most of all. [Every number, with ranges and for each client](bench/results/v0.5.0.md), and [how to run it yourself](bench/README.md).
 
 **What it doesn't do.** Systole is one process on one machine, so there is no failover. It can't commit a job in the same transaction as your Postgres data by itself, but the TypeScript client has [an outbox](sdk/typescript/README.md#postgres-outbox) for that.
 

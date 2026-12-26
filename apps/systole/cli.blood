@@ -1,6 +1,6 @@
 namespace systole.app
 
-priv const VERSION: str = "0.4.0"
+priv const VERSION: str = "0.5.0"
 
 priv fn usage() -> Stop {
     Stop { message: "Usage: systole serve | enqueue <queue> [json] [--group G] [--name N] [--key K] [--on-duplicate keep|replace] [--delay 5m] [--on-lost retry|hold] [--after ID,ID] [--when completed|finished] | queues | jobs [--queue Q] [--group G] [--key K] [--state S] | job <id> | run <id> | retry <id> | cancel <id> | settle <id> [json] | redact <id> | token add <name> --access A,A [--queue Q]... [--renew] | token list | token remove <name> | backup <file> [--force] | mcp | version" }

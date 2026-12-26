@@ -1,15 +1,19 @@
 # Changes
 
-## Unreleased
+## 0.5.0
+
+A client for Blood, and faster clients for TypeScript, Python and Rust. The server and the protocol are those of 0.4.0. With the same server on one Linux machine, a worker of each of the three finishes 1.2 to 1.5 times as many jobs with 64 slots as before, 64 Rust tasks add 1.7 times as many, and 64 Python threads 3.4 times. [The numbers before and after](https://github.com/imranbarbhuiya/systole/pull/7), and [those of 0.5.0](bench/results/v0.5.0.md).
 
 - **A client and worker for [Blood](sdk/blood/README.md)**, the language Systole is written in. It adds, reads and manages jobs, and runs them with typed handlers, steps, sleeps, signals and held jobs. It works with every server so far. Add it with `blood pkg add`: the README has the rights it needs.
-- **TypeScript client and worker**: plain HTTP calls and event streams on Node and Bun use a persistent `node:net` HTTP/1.1 pool instead of `node:http` or `fetch` (so request mocks, proxy variables and APM hooks won't see plain-HTTP calls unless you pass `fetch`). Lazy per-job `Run` state, a single shared worker lease timer, a zero-promise completion fast path, and direct wire reading improve throughput and pickup latency.
-- **TypeScript worker context**: `ctx` methods (`step`, `sleep`, `waitForSignal`, `progress`) and `signal` moved to the prototype — destructure or pass `ctx`, don't spread it (`{ ...ctx }`).
-- **TypeScript client**: Deno is no longer supported or tested; Node 22+, Bun and fetch-based runtimes stay supported.
-- **Python client and worker**: `Worker` adds complete+refill, `POST /v1/next` waiting claims, lazy `Run` state and a single shared lease timer; the threaded `Client` and sync worker handlers coalesce across a thread-safe queue instead of waking the event loop per job. A sync handler that still runs when the program ends without `stop()` is cut off; before, the program waited for it.
-- **Python client**: an exception from a signal handler, such as Ctrl+C, no longer freezes a threaded `Client` that you go on using. On Python 3.14 it could freeze for good.
-- **Rust client and worker**: enables `TCP_NODELAY`, pre-parses hot request URLs, merges concurrent `Client::enqueue` calls into `/v1/jobs/batch` while sending directly on the caller's task when idle, and adds complete+refill, `POST /v1/next` waiting claims and a single shared lease timer to `Worker`.
-- **The TypeScript, Python and Rust clients**: a job refused as `forbidden` in a merged enqueue batch no longer fails jobs added at the same moment.
+- **All workers get their next jobs in the answer to a finished one**, keep one claim open while they are idle, and use one timer for all leases. Before, only the TypeScript worker did the first two.
+- **TypeScript**: plain HTTP on Node and Bun uses a small connection pool of its own on `node:net`. Request mocks, proxy variables and APM hooks don't see these calls unless you pass `fetch`. HTTPS still uses `fetch`.
+- **TypeScript**: `ctx` can't be spread any more (`{ ...ctx }`). Destructure it or pass it on.
+- **TypeScript**: Deno is no longer supported or tested. Node 22 and newer, Bun and runtimes with `fetch` are.
+- **Python**: threads that add jobs at the same time share one request, and so do sync handlers that finish together.
+- **Python**: a program that ends without `stop()` cuts off sync handlers that still run. Before, it waited for them.
+- **Python**: an exception from a signal handler, such as Ctrl+C, no longer freezes a threaded `Client` that you go on using. On Python 3.14 it could freeze for good.
+- **Rust**: jobs added at the same moment go to the server in one request. A `Client` now belongs to one Tokio runtime.
+- **TypeScript, Python and Rust**: a job refused as `forbidden` no longer fails the jobs added at the same moment.
 
 ## 0.4.0
 

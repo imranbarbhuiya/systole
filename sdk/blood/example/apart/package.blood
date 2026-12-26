@@ -2,7 +2,7 @@
 /// because a package has one `main`.
 Package {
     name: "apart"
-    version: "0.4.0"
+    version: "0.5.0"
     entry: "apart.main"
     deps: [
         Dep { name: "systole", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

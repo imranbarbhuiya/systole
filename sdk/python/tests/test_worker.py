@@ -1,15 +1,19 @@
 import asyncio
 import functools
 import gc
+import json
 import os
+import random
 import signal
 import sys
 import threading
+import time
 import unittest
 import warnings
 from collections import Counter
 from collections.abc import Awaitable
 from concurrent.futures import CancelledError as FutureCancelled
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from unittest.mock import patch
 
@@ -65,6 +69,78 @@ class Shutdown(unittest.TestCase):
                 closer.join(5)
         self.assertFalse(closer.is_alive())
         client.close()
+
+    @unittest.skipUnless(hasattr(signal, "setitimer"), "requires setitimer")
+    def test_exceptions_from_signals_never_freeze_the_client(self) -> None:
+        """Python 3.14 can leave a `with lock:` locked when a signal handler raises."""
+
+        class Reply(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                self.answer({"queues": []})
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                jobs = [{"id": job["payload"], "duplicate": False} for job in body.get("jobs", [body])]
+                self.answer({"jobs": jobs} if "jobs" in body else jobs[0])
+
+            def answer(self, value: object) -> None:
+                data = json.dumps(value).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        class Interrupted(BaseException):
+            pass
+
+        def interrupt(*_: object) -> None:
+            raise Interrupted
+
+        http = ThreadingHTTPServer(("127.0.0.1", 0), Reply)
+        http.daemon_threads = True
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        self.addCleanup(http.server_close)
+        self.addCleanup(http.shutdown)
+        client = Client(f"http://127.0.0.1:{http.server_port}", retries=0)
+        interrupts = wrong = 0
+        self.enterContext(warnings.catch_warnings())
+        warnings.simplefilter("ignore", RuntimeWarning)  # A call that never started was never awaited.
+        old = signal.signal(signal.SIGALRM, interrupt)
+        try:
+            end = time.monotonic() + 1.5
+            i = 0
+            while time.monotonic() < end:
+                i += 1
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, random.uniform(0.00001, 0.0008))
+                    wrong += client.enqueue("q", f"main-{i}").id != f"main-{i}"
+                    client.list_queues()
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                except Interrupted:
+                    interrupts += 1
+        finally:
+            signal.signal(signal.SIGALRM, signal.SIG_IGN)
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+        self.assertGreater(interrupts, 50)
+        self.assertEqual(wrong, 0)
+        after: list[str] = []
+
+        def use() -> None:
+            after.append(client.enqueue("q", "other").id)
+            client.list_queues()
+            client.close()
+            after.append("closed")
+
+        other = threading.Thread(target=use, daemon=True)
+        other.start()
+        other.join(5)
+        self.assertEqual(after, ["other", "closed"])
 
     @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
     def test_client_in_a_forked_child(self) -> None:

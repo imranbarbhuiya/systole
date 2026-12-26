@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import unittest
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import CancelledError
 from contextvars import ContextVar
@@ -1230,9 +1230,7 @@ class Fake(unittest.IsolatedAsyncioTestCase):
 
                 # 2. Inject KeyboardInterrupt after queuing and before lock.acquire():
                 #    the thread's lock must be replaced so later calls never see stale release / None.
-                orig_queues = c._enqueue_queues[0]
-
-                class InterruptAfterAppend(list):  # type: ignore[type-arg]
+                class InterruptAfterAppend(deque):  # type: ignore[type-arg]
                     def __init__(self) -> None:
                         super().__init__()
                         self.armed = True
@@ -1243,7 +1241,7 @@ class Fake(unittest.IsolatedAsyncioTestCase):
                             self.armed = False
                             raise KeyboardInterrupt("injected between append and acquire")
 
-                c._enqueue_queues[0] = InterruptAfterAppend()
+                c._enqueue_queues = (InterruptAfterAppend(), c._enqueue_queues[1])
                 with self.assertRaises(KeyboardInterrupt):
                     c.enqueue("q", "interrupted")
                 # Give the background loop time to resolve the queued waiter and release its old lock.
@@ -1252,7 +1250,6 @@ class Fake(unittest.IsolatedAsyncioTestCase):
                 for i in range(4):
                     ans = c.enqueue("q", f"ok-{i}")
                     self.assertEqual(ans, Enqueued(f"id-ok-{i}", False))
-                _ = orig_queues
 
         await asyncio.to_thread(run_checks)
 

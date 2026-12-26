@@ -22,9 +22,7 @@ fn start(program: str) -> Server needs { std.sys.Process, std.sys.Env, std.sys.F
     let dir = std.r#test.TempDir.with_prefix("systole-blood-")?
     errdefer std.r#test.TempDir.close_quiet(move dir)
     let port = free_port()?
-    let child = launch(program, dir.path(), port)?
-    errdefer kill_child(move child)
-    healthy(port)?
+    let child = boot(program, dir.path(), port)?
     Server { program: program.clone(), child, dir, port }
 }
 
@@ -51,22 +49,30 @@ fn launch(program: str, dir: str, port: u16) -> std.sys.IoChild needs { std.sys.
     std.sys.spawn_io(command, options)?
 }
 
-fn healthy(port: u16) needs { std.sys.Net, std.sys.Clock } fails { Wrong } {
+/// Starts a server and waits until it takes connections. Says what the server logged if it gives up.
+fn boot(program: str, dir: str, port: u16) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Wrong } {
+    let child = launch(program, dir, port) catch { error => fail Wrong { what: "$error" } }
+    errdefer kill_child(move child)
+    let at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
     for _ in 0..500 {
-        let at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+        let ended = std.sys.IoChild.try_wait(mut child) catch { error => fail Wrong { what: "$error" } }
+        if ended.is_some() { break }
         let connected = try std.sys.Net.connect(at, .None)
         if move connected is .Ok(fd) {
             std.sys.Net.close_quiet(move fd)
-            return
+            return child
         }
         std.sys.Clock.sleep(std.time.millis(20))
     }
-    fail Wrong { what: "the server does not start" }
+    let log = std.sys.Fs.read_text("$dir/log") ?? "it left no log"
+    fail Wrong { what: "the server does not start: $log" }
 }
 
-/// `kill -9`: the server gets no chance to tidy up.
+/// `kill -9`: the server gets no chance to tidy up. One that has ended is left alone, since its pid may
+/// belong to another program by now.
 fn kill_child(move child: std.sys.IoChild) needs { std.sys.Process } {
-    let _ = try std.sys.Process.kill(child.pid().to_u64(), 9)
+    let ended = (try std.sys.IoChild.try_wait(mut child)) is .Ok(.Some(_))
+    if !ended { let _ = try std.sys.Process.kill(child.pid().to_u64(), 9) }
     let _ = try std.sys.IoChild.wait(move child)
 }
 

@@ -27,7 +27,7 @@ code,pre,kbd{font-family:var(--mono)}
 .logo{display:flex;align-items:center;gap:10px;text-decoration:none;margin-right:auto}.logo:hover{color:inherit}
 .logo b{font:400 27px/1 var(--head);letter-spacing:.02em}.logo svg{width:44px;height:28px}.logo path{fill:none;stroke:var(--redt);stroke-width:3;stroke-linejoin:round;stroke-linecap:round}
 nav{display:flex;flex-wrap:wrap;gap:0 22px;font-size:15px}nav a{text-decoration:none;padding:5px 0}nav a:hover{text-decoration:underline}nav a[aria-current]{box-shadow:inset 0 -2px var(--redt)}
-.sw{display:flex;gap:16px;font-size:15px}.sw button{background:none;border:0;padding:5px 0;color:var(--mute);min-width:5.4em;text-align:left}.sw button:hover{color:var(--redt)}.sw #sound{min-width:9ch}.sw #theme{text-align:right}
+.sw{display:flex;gap:16px;font-size:15px}.sw button{background:none;border:0;padding:5px 0;color:var(--mute);min-width:5.4em;text-align:left}.sw button:hover{color:var(--redt)}.sw #sound{min-width:0;padding:4px;margin:-4px 0;display:grid;place-items:center}#sound svg{width:23px;height:23px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}#sound .horn{fill:currentColor}#sound[aria-pressed=true]{color:var(--redt)}#sound[aria-pressed=true] .no,#sound[aria-pressed=false] .wv{display:none}.sw #theme{text-align:right;min-width:5ch}
 @media(max-width:760px){nav{order:3;width:100%;gap:0 6px;font-size:13px;justify-content:space-between}.sw{font-size:14px;gap:10px}.sw button{min-width:0!important}}
 
 /* Hero */

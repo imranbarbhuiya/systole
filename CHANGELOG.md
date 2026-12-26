@@ -7,6 +7,7 @@
 - **TypeScript worker context**: `ctx` methods (`step`, `sleep`, `waitForSignal`, `progress`) and `signal` moved to the prototype — destructure or pass `ctx`, don't spread it (`{ ...ctx }`).
 - **TypeScript client**: Deno is no longer supported or tested; Node 22+, Bun and fetch-based runtimes stay supported.
 - **Python client and worker**: `Worker` adds complete+refill, `POST /v1/next` waiting claims, lazy `Run` state and a single shared lease timer; the threaded `Client` and sync worker handlers coalesce across a thread-safe queue instead of waking the event loop per job. A sync handler that still runs when the program ends without `stop()` is cut off; before, the program waited for it.
+- **Python client**: an exception from a signal handler, such as Ctrl+C, no longer freezes a threaded `Client` that you go on using. On Python 3.14 it could freeze for good.
 - **Rust client and worker**: enables `TCP_NODELAY`, pre-parses hot request URLs, merges concurrent `Client::enqueue` calls into `/v1/jobs/batch` while sending directly on the caller's task when idle, and adds complete+refill, `POST /v1/next` waiting claims and a single shared lease timer to `Worker`.
 - **The TypeScript, Python and Rust clients**: a job refused as `forbidden` in a merged enqueue batch no longer fails jobs added at the same moment.
 
